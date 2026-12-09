@@ -52,9 +52,11 @@ Try a working copy without installing it: `claude --plugin-dir plugins/copilot`,
 installed copy's runs, settings and engine are never touched. Every change under `plugins/copilot/` bumps `version`
 in `plugins/copilot/.claude-plugin/plugin.json` and adds the matching heading to `plugins/copilot/CHANGELOG.md`; CI
 checks this on every pull request and tags `copilot-vX.Y.Z` after the merge. Pull requests are squash-merged (one
-commit per pull request on `main`), which the tagging relies on. On a pull request CI runs the offline suite on Python 3.11 only;
-after the merge it runs on 3.11–3.15, so run it locally on a newer version too (`(cd plugins/copilot &&
-python3.15 -m unittest discover -s tests)` from the repository root).
+commit per pull request on `main`), which the tagging relies on. CI runs the offline suite on one Python version per
+event: 3.11 on a pull request, 3.15 after the merge. When that run passes, it tags every version still missing a tag
+in its history, so a back-filled version's commit need not have passed its own run. Run the suite locally on a
+version in between too, e.g. `(cd plugins/copilot && python3.13 -m unittest discover -s tests)` from the repository
+root.
 
 ## License
 

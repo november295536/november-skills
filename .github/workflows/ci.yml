@@ -11,17 +11,15 @@ permissions:
 jobs:
   suite:
     name: Offline suite (Python ${{ matrix.python }})
-    runs-on: macos-15
+    # Intel: hosted macOS arm64 jobs were repeatedly not acquired for lack of capacity; Intel has its own pool.
+    runs-on: macos-15-intel
     # The suite takes about 10 minutes; a hung test should not hold a runner for the 6-hour default.
     timeout-minutes: 30
+    # One macOS suite job per event (hosted macOS capacity is scarce): pull requests the oldest supported version (branch
+    # protection requires that job's name), pushes to main the newest. Release tags only after this run succeeds.
     strategy:
-      fail-fast: false
-      # Hosted macOS arm64 jobs that wait too long for a runner are cancelled; dispatch only two at a time.
-      max-parallel: 2
-      # Pull requests: the oldest supported version only (branch protection requires that job's name).
-      # Push to main: every supported version, as a post-merge signal.
       matrix:
-        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11"]' || '["3.11", "3.12", "3.13", "3.14", "3.15"]') }}
+        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11"]' || '["3.15"]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -39,7 +37,7 @@ jobs:
 
   manifests:
     name: Manifests
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -60,7 +58,7 @@ jobs:
   release-rules:
     name: Version and changelog
     if: github.event_name == 'pull_request'
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

@@ -7,8 +7,8 @@ check_release.py --tag   after merge: create and push the tag <name>-vX.Y.Z on t
                          version in plugin.json's history that has no tag yet (a queued release run may have been
                          skipped).
 
-Assumes squash-only merging: each pull request is one first-parent commit on main, the commit the release suite
-tested, so the first commit of a version is the one tagged."""
+Assumes squash-only merging: each pull request is one first-parent commit on main, the commit CI tested
+before Release ran, so the first commit of a version is the one tagged."""
 import json
 import os
 import re

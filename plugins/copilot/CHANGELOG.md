@@ -3,6 +3,11 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 0.0.3
+
+- Docs only: the plan's Release CI paragraph describes one suite job per event (3.11 on pull requests, 3.15 after a
+  merge) and tagging by the Release workflow after CI succeeds.
+
 ## 0.0.2
 
 - Tests only: the two leftover-cleanup tests no longer assume that `/bin/sleep` hides its environment from `ps -E`
