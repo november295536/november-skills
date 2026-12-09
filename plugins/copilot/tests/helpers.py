@@ -17,6 +17,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "lib"))
+sys.dont_write_bytecode = True  # no lib/__pycache__ from the tests either
 import copilot_delegate as cd  # noqa: E402
 
 FIXTURES = os.path.join(HERE, "fixtures")

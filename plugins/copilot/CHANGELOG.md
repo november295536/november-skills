@@ -3,6 +3,41 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 0.2.0
+
+`models` and `doctor` on the SDK engine (`--engine sdk`, or `COPILOT_DELEGATE_ENGINE=sdk`). Runs still use the CLI
+engine.
+
+- `models --engine sdk [--refresh]` starts the engine's pinned Copilot runtime (through `lib/runtime_shim.py`, in its
+  own session, with a dedicated home under the state directory, never `~/.copilot`) and lists the models:
+  `{models: [{id, name, multiplier, category}], cached_at, source: "sdk", cached}`. `multiplier` is a number; a model
+  without billing data has no `multiplier` and `"unpriced": true` instead (never `0`, which is a real price). The
+  list is cached for 24 hours per account and engine, and the cache is served only after the runtime has confirmed
+  the account. The call is bounded at 30 s end to end, stopping the runtime included. A cache file that cannot be
+  read is refetched.
+- Before anything else, every SDK-engine call checks the SDK, runtime and protocol versions against the pin
+  (`engine_mismatch`) and that Copilot is logged in as the expected account with a user login (`account_mismatch`);
+  either failure exits 2 with `{error, failure_reason, kind: "engine"}`. No account recorded and no Copilot login to
+  record it from exits 3. Without a complete engine the installer is started and the command exits 1 with
+  `kind: "setup"`.
+- The runtime gets a cleared environment: `HOME`, `USER`, `PATH` (the plugin's `bin/` first; relative entries and
+  entries inside the run's roots or tmp dropped), `LANG`, `TERM`, `TMPDIR`, `COPILOT_HOME`,
+  `NODE_DISABLE_COMPILE_CACHE=1`, the pager and prompt variables, `COPILOT_BASH_PATH=/bin/bash` and
+  `COPILOT_DISABLE_LOGIN_SHELL_ENV=1`, plus what the SDK adds (`COPILOT_HOME`, `COPILOT_RUNTIME_PROCESS_FILE_LOGGING`).
+  A token variable in it stops the call before the runtime starts.
+- `doctor --engine sdk` also starts the runtime and runs the same checks (`runtime`: version, protocol and the login it
+  reports). A missing account, or a last Copilot login that is not the expected account, is now a problem with
+  `--engine sdk` (a warning with the CLI engine).
+- `--env` and policy `env` take variable names only: an entry such as `NAME=value` is refused (exit 3) and never
+  echoed or saved.
+- `--env` and policy `env` refuse, on every engine, `COPILOT_SDK_AUTH_TOKEN` (like the other token variables), any
+  other `COPILOT_*` or `GITHUB_COPILOT_*` name except the ones the wrapper sets itself (`COPILOT_HOME`,
+  `COPILOT_BASH_PATH`, `COPILOT_DISABLE_LOGIN_SHELL_ENV`, `COPILOT_DELEGATE_RUN`; the wrapper's value, or on the
+  CLI engine its absence, wins), and `CDPATH`, `BASH_ENV` and `ENV` (exit 3). `resume` checks a run's saved names
+  again: a run recorded by 0.1.0 with a name now refused exits 3. The CLI engine's Copilot never gets a token
+  variable, whatever was passed.
+- `doctor` compares the last login's host with the account's ignoring case and a trailing `/`, as the gates do.
+
 ## 0.1.0
 
 Engine cache and setup for the coming Copilot SDK engine. Runs still use the CLI engine; nothing is downloaded unless

@@ -1,0 +1,100 @@
+"""The SDK contract (plan §1 Tests): every SDK attribute and wire method the engine and the fake runtime rely on exists
+in the installed SDK, and the SDK still adds exactly the environment variables the engine expects. Runs in the SDK
+venv; part of the pin upgrade checklist."""
+from sdk_helpers import PIN, require_sdk, sdk_python
+
+import json
+import os
+import subprocess
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+CHECK = r'''
+import dataclasses, inspect, json, os, re, sys
+import copilot
+from copilot import CopilotClient, RuntimeConnection
+from copilot._cli_version import CLI_VERSION
+from copilot._sdk_protocol_version import get_sdk_protocol_version
+from copilot.client import GetAuthStatusResponse, GetStatusResponse
+from copilot._generated.rpc import Model, ModelBilling, ModelPickerPriceCategory
+
+out = {"sdk": copilot.__version__, "cli": CLI_VERSION, "protocol": get_sdk_protocol_version()}
+out["client_kw"] = sorted(inspect.signature(CopilotClient.__init__).parameters)
+out["stdio_kw"] = sorted(inspect.signature(RuntimeConnection.for_spawned_stdio).parameters)
+out["client_methods"] = {m: inspect.iscoroutinefunction(getattr(CopilotClient, m, None))
+                         for m in ("start", "stop", "force_stop", "get_status", "get_auth_status", "list_models")}
+fields = lambda cls: sorted(f.name for f in dataclasses.fields(cls))
+out["status_fields"] = fields(GetStatusResponse)
+out["auth_fields"] = fields(GetAuthStatusResponse)
+out["model_fields"] = fields(Model)
+out["billing_fields"] = fields(ModelBilling)
+out["price_categories"] = sorted(c.value for c in ModelPickerPriceCategory)
+src = ""
+root = os.path.dirname(copilot.__file__)
+for top, _, files in os.walk(root):
+    for name in files:
+        if name.endswith(".py"):
+            with open(os.path.join(top, name), encoding="utf-8") as f:
+                src += f.read()
+out["wire"] = {m: f'"{m}"' in src for m in json.loads(sys.argv[1])}
+with open(os.path.join(root, "client.py"), encoding="utf-8") as f:
+    client_src = f.read()
+start = client_src.index("async def _start_cli_server")
+body = client_src[start:client_src.index("\n    async def ", start + 1)]
+out["env_set"] = sorted(set(re.findall(r'env\["([A-Z_]+)"\]\s*=', body)))
+out["appended_flags"] = sorted(set(re.findall(r'"(--[a-z-]+)"', body)))
+print(json.dumps(out))
+'''
+
+# Every method tests/fake_runtime.py answers: each must be one the SDK can send.
+FAKE_METHODS = ["connect", "ping", "status.get", "auth.getStatus", "models.list", "runtime.shutdown"]
+
+
+class Contract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        require_sdk(cls)
+        proc = subprocess.run([sdk_python(), "-I", "-c", CHECK, json.dumps(FAKE_METHODS)], capture_output=True,
+                              text=True, cwd=HERE)
+        if proc.returncode:
+            raise AssertionError(proc.stderr)
+        cls.got = json.loads(proc.stdout)
+
+    def test_versions_match_the_pin(self):
+        self.assertEqual((self.got["sdk"], self.got["cli"], self.got["protocol"]),
+                         (PIN["sdk"], PIN["cli"], PIN["protocol"]))
+
+    def test_client_construction(self):
+        self.assertLessEqual({"mode", "runtime", "github", "observability"}, set(self.got["client_kw"]))
+        self.assertLessEqual({"path", "args", "env", "working_directory", "base_directory"},
+                             set(self.got["stdio_kw"]))
+        self.assertEqual(self.got["client_methods"], dict.fromkeys(
+            ("start", "stop", "force_stop", "get_status", "get_auth_status", "list_models"), True))
+
+    def test_response_fields(self):
+        self.assertLessEqual({"version", "protocol_version"}, set(self.got["status_fields"]))
+        self.assertLessEqual({"is_authenticated", "auth_type", "host", "login"}, set(self.got["auth_fields"]))
+        self.assertLessEqual({"id", "name", "billing", "model_picker_price_category"}, set(self.got["model_fields"]))
+        self.assertIn("multiplier", self.got["billing_fields"])
+        self.assertLessEqual({"low", "medium", "high"}, set(self.got["price_categories"]))
+
+    def test_the_fake_answers_only_methods_the_sdk_sends(self):
+        self.assertEqual(self.got["wire"], dict.fromkeys(FAKE_METHODS, True))
+
+    def test_what_the_sdk_adds_to_the_runtime_environment(self):
+        """Only COPILOT_HOME and COPILOT_RUNTIME_PROCESS_FILE_LOGGING apply to this client: the token variable needs
+        github.token, COPILOT_DISABLE_KEYTAR mode "empty", COPILOT_CONNECTION_TOKEN TCP. A new name here must be
+        checked against the token assertion and the exact-environment test."""
+        self.assertEqual(self.got["env_set"], ["COPILOT_CONNECTION_TOKEN", "COPILOT_DISABLE_KEYTAR", "COPILOT_HOME",
+                                               "COPILOT_RUNTIME_PROCESS_FILE_LOGGING", "COPILOT_SDK_AUTH_TOKEN"])
+
+    def test_flags_the_sdk_appends(self):
+        """The shim forwards these to the runtime; --auth-token-env and --no-auto-login never apply (no token,
+        use_logged_in_user)."""
+        self.assertLessEqual({"--headless", "--no-auto-update", "--stdio", "--auth-token-env", "--no-auto-login"},
+                             set(self.got["appended_flags"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

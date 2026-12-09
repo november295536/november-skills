@@ -60,7 +60,13 @@ SHELL_TOOLS = ["bash", "read_bash", "stop_bash", "list_bash"]
 AGENT_TOOLS = ["task", "read_agent", "write_agent", "list_agents"]
 OUTWARD_DENY = ["git push", "gh:*", "aws:*", "terraform:*", "kubectl:*", "npm publish", "yarn npm"]
 ALWAYS_FLAGS = ["--disable-builtin-mcps", "--no-ask-user", "--no-auto-update"]
-REFUSED_ENV = {"GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN"}
+# Each replaces Copilot's stored login when set, so none may reach the runtime.
+TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN", "COPILOT_SDK_AUTH_TOKEN")
+# The COPILOT_* names the wrapper decides itself: --env may name them, but the wrapper's value (or absence) wins.
+OWN_COPILOT_VARS = ("COPILOT_HOME", "COPILOT_BASH_PATH", "COPILOT_DISABLE_LOGIN_SHELL_ENV", "COPILOT_DELEGATE_RUN")
+ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# Non-interactive bash sources $BASH_ENV (and sh $ENV); CDPATH would break the policy's tracking of `cd`.
+SHELL_STARTUP_VARS = ("CDPATH", "BASH_ENV", "ENV")
 LARGE_BRIEF = 64 * 1024
 CONTENT_FILTER = "The model returned no content because the response was blocked by content filtering"
 INVALID_REQUEST = re.compile(r'Model "[^"]*" from --model flag is not available'
@@ -211,6 +217,25 @@ def policy_path(value):
     return path
 
 
+def check_env_names(names):
+    """--env and policy `env`: names that would switch the account or change how the runtime or its shell behaves."""
+    malformed = [n for n in names if not (isinstance(n, str) and ENV_NAME_RE.fullmatch(n))]
+    if malformed:
+        # Never echoed: `NAME=value` may carry a secret.
+        raise UsageError(f"--env and policy `env` take variable names, not NAME=value or other text "
+                         f"({len(malformed)} entr{'y' if len(malformed) == 1 else 'ies'} refused)")
+    tokens = sorted({n for n in names if n in TOKEN_VARS})
+    if tokens:
+        raise UsageError(f"--env may not pass {tokens} (they would switch the Copilot account)")
+    runtime = sorted({n for n in names if n.startswith(("COPILOT_", "GITHUB_COPILOT_")) and n not in OWN_COPILOT_VARS})
+    if runtime:
+        raise UsageError(f"--env may not pass {runtime} (COPILOT_* and GITHUB_COPILOT_* variables change the Copilot "
+                         "runtime itself)")
+    shell = sorted({n for n in names if n in SHELL_STARTUP_VARS})
+    if shell:
+        raise UsageError(f"--env may not pass {shell} (they change what the runtime's shell runs)")
+
+
 def resolve_options(args):
     """Merge --policy JSON with flags (flags win, lists merge) and validate."""
     opts = dict(DEFAULTS)
@@ -236,9 +261,7 @@ def resolve_options(args):
         raise UsageError("--allow-shell is only valid with --tools edit")
     if opts["deny_paths"] and not opts["sandbox"]:
         raise UsageError("--deny-path is only valid with --sandbox")
-    refused = REFUSED_ENV.intersection(opts["env"])
-    if refused:
-        raise UsageError(f"--env may not pass {sorted(refused)} (they would switch the Copilot account)")
+    check_env_names(opts["env"])
     opts["cwd"] = os.path.realpath(opts["cwd"] or os.getcwd())
     if not os.path.isdir(opts["cwd"]):
         raise UsageError(f"--cwd is not a directory: {opts['cwd']}")
@@ -316,9 +339,61 @@ def build_env(opts, home, tmpdir, run_id=None):
     env.update({"HOME": os.environ["HOME"], "USER": os.environ.get("USER", ""), "PATH": os.environ.get("PATH", ""),
                 "LANG": os.environ.get("LANG", "en_US.UTF-8"), "TERM": "xterm", "TMPDIR": tmpdir,
                 "COPILOT_HOME": home})
+    # The CLI engine leaves the CLI's own shell settings; a token would replace the login.
+    for name in (*TOKEN_VARS, "COPILOT_BASH_PATH", "COPILOT_DISABLE_LOGIN_SHELL_ENV", RUN_MARKER):
+        env.pop(name, None)
     if run_id:
         env[RUN_MARKER] = run_id
     return env
+
+
+# The SDK engine's runtime environment (AC-C9): the wrapper's values, which no --env name replaces.
+RUNTIME_FIXED = {"AWS_PAGER": "", "GH_PAGER": "cat", "PAGER": "cat", "GH_PROMPT_DISABLED": "1",
+                 "GH_NO_UPDATE_NOTIFIER": "1", "COPILOT_BASH_PATH": "/bin/bash",
+                 # The runtime otherwise captures a login shell's environment for tool commands: a profile could
+                 # export a token or change PATH.
+                 "COPILOT_DISABLE_LOGIN_SHELL_ENV": "1"}
+
+
+def inside(path, roots):
+    return any(path == r or path.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
+
+
+def runtime_path(roots):
+    """The plugin's bin/ first, then the caller's PATH without relative entries and entries inside `roots` (the
+    read roots and the run's tmp), where the model could place a binary."""
+    real_roots = [os.path.realpath(r) for r in roots]
+    keep = [e for e in os.environ.get("PATH", "").split(os.pathsep)
+            if e and os.path.isabs(e) and not inside(os.path.realpath(e), real_roots)]
+    return os.pathsep.join([os.path.join(engine_setup.PLUGIN, "bin"), *keep])
+
+
+def build_runtime_env(passed, home, tmpdir, run_id=None, roots=()):
+    """The SDK engine's cleared environment: defaults, then the names passed with --env or policy `env` (checked by
+    check_env_names), then the wrapper's own values. The SDK adds COPILOT_HOME (the same home) and
+    COPILOT_RUNTIME_PROCESS_FILE_LOGGING."""
+    env = {"NODE_DISABLE_COMPILE_CACHE": "1"}
+    env.update({name: os.environ[name] for name in passed if name in os.environ})
+    env.update({"HOME": os.environ["HOME"], "USER": os.environ.get("USER", ""), "PATH": runtime_path([*roots, tmpdir]),
+                "LANG": os.environ.get("LANG", "en_US.UTF-8"), "TERM": "xterm", "TMPDIR": tmpdir,
+                "COPILOT_HOME": home, **RUNTIME_FIXED})
+    if run_id:
+        env[RUN_MARKER] = run_id
+    else:
+        env.pop(RUN_MARKER, None)
+    assert_runtime_env(env)
+    return env
+
+
+class TokenInEnv(Exception):
+    pass
+
+
+def assert_runtime_env(env):
+    leaked = [name for name in TOKEN_VARS if name in env]
+    if leaked:
+        raise TokenInEnv(f"the runtime environment holds {', '.join(leaked)}; refusing to start the runtime (a token "
+                         "would replace the Copilot login)")
 
 
 def copilot_version():
@@ -1188,6 +1263,13 @@ def cmd_resume(args):
     try:
         resume = resume_source(args.run)
         opts = dict(resume["options"])
+        try:
+            saved = opts.get("env", [])
+            check_env_names(saved if isinstance(saved, list) else [None])
+        except UsageError as e:
+            # Recorded by an older version, whose rules were looser.
+            raise UsageError(f"run {args.run} cannot be resumed with its saved options ({e}); start a new run") \
+                from None
         if args.timeout is not None:
             opts["timeout"] = args.timeout
         if args.followup is False:
@@ -1820,7 +1902,16 @@ def compress_stream(rdir):
     return saved
 
 
+def engine_kind(args):
+    engine = getattr(args, "engine", None) or os.environ.get("COPILOT_DELEGATE_ENGINE") or "cli"
+    if engine not in ("cli", "sdk"):
+        raise UsageError(f"--engine must be cli or sdk, not {engine!r}")
+    return engine
+
+
 def cmd_models(args):
+    if engine_kind(args) == "sdk":
+        return cmd_models_sdk(args)
     cache = os.path.join(state_dir(), "models.json")
     cached = read_json(cache)
     if cached and not args.refresh and time.time() - cached["fetched"] < 86400:
@@ -1879,12 +1970,197 @@ def cmd_models(args):
     return EXIT_OK
 
 
+# --- SDK engine calls (models, doctor) --------------------------------------------------------------------------------
+
+SDK_ENGINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sdk_engine.py")
+# End-to-end bound of one `models` or doctor check, stopping the runtime included (AC-A11).
+SDK_CALL_TIMEOUT = 30
+# The engine gets the bound minus this, so it can stop the runtime itself before the hard kill.
+SDK_ENGINE_MARGIN = 3
+MODELS_TTL = 86400
+
+
+def sdk_call_timeout():
+    """SDK_CALL_TIMEOUT; tests lower it."""
+    return float(os.environ.get("COPILOT_DELEGATE_SDK_TIMEOUT", SDK_CALL_TIMEOUT))
+
+
+class EngineFailed(Exception):
+    """An SDK engine call failed: `reason` is a failure_reason (account_mismatch, engine_mismatch, timeout,
+    copilot_error)."""
+
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
+def require_account():
+    account, _ = expected_account()
+    if account is None:
+        raise UsageError("no Copilot account is recorded and there is no Copilot login to record it from: run "
+                         "`copilot login`, or `copilot-delegate doctor --set-account LOGIN [--host H]`")
+    return account
+
+
+def killpg_quietly(pgid):
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def kill_runtime(pid_file):
+    try:
+        with open(pid_file) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return
+    killpg_quietly(pid)
+
+
+def sdk_call(command, eng, info, account):
+    """Run `sdk_engine.py command` in the engine's venv against the pinned runtime, with the dedicated models home
+    (never ~/.copilot); its reply, or EngineFailed. SIGTERM ends the call through the same cleanup as an interrupt."""
+    def terminated(signum, frame):
+        raise SystemExit(128 + signum)
+
+    try:
+        previous = signal.signal(signal.SIGTERM, terminated)
+    except ValueError:  # not the main thread
+        previous = None
+    try:
+        return run_sdk_call(command, eng, info, account)
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+
+
+def run_sdk_call(command, eng, info, account):
+    root = state_dir()
+    home = os.path.join(root, "models-home")
+    prepare_home(home, {"includeCoAuthoredBy": False})
+    calls = os.path.join(root, "sdk-calls")
+    os.makedirs(calls, exist_ok=True)
+    call_dir = in_use = proc = None
+    finished = False
+    try:
+        call_dir = tempfile.mkdtemp(prefix="call-", dir=calls)
+        tmpdir = os.path.join(call_dir, "tmp")
+        os.makedirs(tmpdir)
+        try:
+            env = build_runtime_env([], home, tmpdir)
+        except TokenInEnv as e:
+            raise EngineFailed("account_mismatch", str(e)) from None
+        pid_file, stderr_log = os.path.join(call_dir, "runtime.pid"), os.path.join(call_dir, "stderr.log")
+        timeout = sdk_call_timeout()
+        pin = engine_setup.load_pin()
+        req = {"runtime": os.environ.get("COPILOT_DELEGATE_RUNTIME") or info["runtime"], "env": env, "home": home,
+               "cwd": tmpdir, "pid_file": pid_file, "stderr_log": stderr_log, "expected": account,
+               "pin": {k: pin[k] for k in ("sdk", "cli", "protocol")},
+               "timeout": max(timeout - SDK_ENGINE_MARGIN, 1)}
+        # The engine process itself gets no token and nothing of the caller's Python or Copilot settings.
+        proc_env = {"HOME": os.environ["HOME"], "PATH": os.environ.get("PATH", ""), "TMPDIR": tmpdir,
+                    "LANG": os.environ.get("LANG", "en_US.UTF-8")}
+        in_use = engine_setup.acquire_in_use(eng["dir"])
+        proc = subprocess.Popen([info["venv_python"], "-I", SDK_ENGINE, command], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=tmpdir,
+                                env=proc_env, start_new_session=True)
+        try:
+            out, err = proc.communicate(json.dumps(req), timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise EngineFailed("timeout", f"the SDK engine did not finish within {timeout:g} s") from None
+        finished = proc.returncode == 0
+        try:
+            reply = json.loads(out.strip().splitlines()[-1])
+        except (IndexError, ValueError):
+            reply = None
+        if not isinstance(reply, dict):
+            raise EngineFailed("engine_mismatch", f"the SDK engine failed (exit {proc.returncode}): "
+                                                  f"{err.strip()[-500:] or out.strip()[-200:]}")
+        if not reply.get("ok"):
+            error = reply.get("error") or "the SDK engine failed"
+            tail = engine_setup.tail(stderr_log, 500).strip()
+            if reply.get("failure_reason") in ("copilot_error", "timeout") and tail:
+                error += f"; runtime stderr: {tail}"
+            raise EngineFailed(reply.get("failure_reason") or "copilot_error", error)
+        return reply
+    finally:
+        # Both process groups go before the lock and the pid file, on every way out (timeout, interrupt, crash).
+        # SIGTERM waits until the cleanup is done (sdk_call's handler then raises).
+        masked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        try:
+            if proc is not None and not finished:
+                killpg_quietly(proc.pid)
+                proc.wait()
+                kill_runtime(pid_file)
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            if in_use is not None:
+                os.close(in_use)
+            if call_dir is not None:
+                shutil.rmtree(call_dir, ignore_errors=True)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, masked)
+
+
+def norm_host(host):
+    return str(host).rstrip("/").lower()
+
+
+def models_cache_key(account, eng):
+    return {"host": norm_host(account["host"]), "login": account["login"].lower(), "engine": eng["hash"]}
+
+
+def usable_models_cache(path, key):
+    try:
+        cached = read_json(path)
+    except (OSError, ValueError):
+        return None
+    if not (isinstance(cached, dict) and cached.get("key") == key and isinstance(cached.get("fetched"), (int, float))
+            and isinstance(cached.get("models"), list) and all(isinstance(m, dict) for m in cached["models"])):
+        return None
+    return cached if time.time() - cached["fetched"] < MODELS_TTL else None
+
+
+def cmd_models_sdk(args):
+    eng = engine_setup.current()
+    try:
+        info = engine_setup.require_engine(eng)
+    except engine_setup.SetupNeeded as e:
+        emit(e.args[0])
+        return EXIT_INTERNAL
+    account = require_account()
+    cache = os.path.join(state_dir(), "models-sdk.json")
+    key = models_cache_key(account, eng)
+    cached = None if args.refresh else usable_models_cache(cache, key)
+    fresh = cached is not None
+    try:
+        # The cache is served only once the runtime confirms the account, like a fresh listing.
+        reply = sdk_call("check" if fresh else "models", eng, info, account)
+    except EngineFailed as e:
+        emit({"error": str(e), "failure_reason": e.reason, "kind": "engine"})
+        return EXIT_RUN_FAILED
+    if fresh:
+        emit({"models": cached["models"], "cached_at": cached["fetched"], "source": "sdk", "cached": True})
+        return EXIT_OK
+    models, seen = [], set()
+    for m in reply["models"]:
+        if m["id"] not in seen:
+            seen.add(m["id"])
+            models.append(m)
+    now = time.time()
+    write_json_atomic(cache, {"key": key, "fetched": now, "models": models})
+    emit({"models": models, "cached_at": now, "source": "sdk", "cached": False})
+    return EXIT_OK
+
+
 # --- user config and doctor ----------------------------------------------------------------------------------------
 
 DEFAULT_HOST = "https://github.com"
 DEFAULT_SANDBOX_READ_PATHS = ["~/.config/gh", "~/.aws"]
-# Each replaces Copilot's stored login when set, so none may reach the runtime.
-TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN", "COPILOT_SDK_AUTH_TOKEN")
 LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 HOST_RE = re.compile(r"https://[A-Za-z0-9.-]+(:[0-9]+)?")
 
@@ -1977,7 +2253,7 @@ def doctor_engine(engine, problems, warnings):
         eng = engine_setup.current()
     except OSError as e:
         problems.append(f"cannot read the engine pins: {e}")
-        return {"dir": None, "hash": None, "complete": False, "setup_failed": None}, None
+        return {"dir": None, "hash": None, "complete": False, "setup_failed": None}, None, None, None
     st = engine_setup.status(eng)
     out = {"dir": eng["dir"], "hash": eng["hash"], "complete": st["complete"], "installing": st["installing"],
            "setup_failed": st["setup_failed"], "log": st["log"], "platform": eng["platform"]}
@@ -1985,6 +2261,7 @@ def doctor_engine(engine, problems, warnings):
     sdk = {"pinned": pin.get("sdk"), "installed": None}
     cli = {"pinned": pin.get("cli"), "path": None, "installed_cli": shutil.which(copilot_bin())}
     report = problems if engine == "sdk" else warnings
+    usable = None
     supported = eng["platform"] in (pin.get("runtime_manifest_sha256") or {})
     if not supported:
         report.append(f"no pinned Copilot runtime for {eng['platform']}: the SDK engine supports macOS only")
@@ -1999,6 +2276,8 @@ def doctor_engine(engine, problems, warnings):
             if mismatched:
                 report.append(f"the engine's SDK reports {', '.join(f'{k} {got.get(k)!r}' for k in mismatched)}, "
                               f"unlike the pin; remove {eng['dir']} and run copilot-delegate-setup --wait")
+            else:
+                usable = info
         except (engine_setup.SetupFailed, OSError, ValueError, subprocess.TimeoutExpired) as e:
             report.append(f"the engine does not work ({e}); remove {eng['dir']} and run copilot-delegate-setup --wait")
         finally:
@@ -2013,15 +2292,13 @@ def doctor_engine(engine, problems, warnings):
                       "retry with copilot-delegate-setup --wait")
     elif supported:
         report.append("the engine is not installed; run copilot-delegate-setup --wait")
-    return out, (sdk, cli)
+    return out, (sdk, cli), eng, usable
 
 
 def cmd_doctor(args):
     if args.host is not None and args.set_account is None:
         raise UsageError("--host needs --set-account")
-    engine = args.engine or os.environ.get("COPILOT_DELEGATE_ENGINE") or "cli"
-    if engine not in ("cli", "sdk"):
-        raise UsageError(f"--engine must be cli or sdk, not {engine!r}")
+    engine = engine_kind(args)
     problems, warnings = [], []
     out = {"ok": False, "python": {"executable": sys.executable, "version": platform.python_version()},
            "plugin_version": plugin_version(), "engine_kind": engine}
@@ -2029,7 +2306,7 @@ def cmd_doctor(args):
         out["state"] = {"dir": state_dir(), "adopted": adopt_state()}
     if args.set_account is not None:
         set_account(args.set_account, args.host or DEFAULT_HOST)
-    eng, versions = doctor_engine(engine, problems, warnings)
+    eng, versions, current_eng, usable = doctor_engine(engine, problems, warnings)
     out["engine"] = eng
     out["sdk"], out["cli"] = versions or ({"pinned": None, "installed": None}, {"pinned": None, "path": None,
                                                                                "installed_cli": None})
@@ -2039,14 +2316,31 @@ def cmd_doctor(args):
     current = copilot_last_login()
     out["account"] = {"expected": account, "source": source, "login": (current or {}).get("login"),
                       "host": (current or {}).get("host")}
+    # With --engine sdk the account is required (AC-I6); for the CLI engine it only concerns later SDK runs.
+    report = problems if engine == "sdk" else warnings
     if account is None:
-        warnings.append("no account recorded and no Copilot login to record: run `copilot login`, or "
-                        "`copilot-delegate doctor --set-account LOGIN`")
-    elif current and (current["host"] != account.get("host")
+        report.append("no account recorded and no Copilot login to record: run `copilot login`, or "
+                      "`copilot-delegate doctor --set-account LOGIN`")
+    elif current and (norm_host(current["host"]) != norm_host(account.get("host"))
                       or current["login"].lower() != str(account.get("login")).lower()):
-        warnings.append(f"Copilot's last login ({current['login']} on {current['host']}) is not the expected account "
-                        f"({account.get('login')} on {account.get('host')}); SDK-engine runs will refuse to start")
+        report.append(f"Copilot's last login ({current['login']} on {current['host']}) is not the expected account "
+                      f"({account.get('login')} on {account.get('host')}); SDK-engine runs will refuse to start")
     out["env"] = {"refused_present": [v for v in TOKEN_VARS if v in os.environ]}
+    try:
+        build_runtime_env([], os.path.join(state_dir(), "models-home"), tempfile.gettempdir())
+    except TokenInEnv as e:
+        problems.append(str(e))
+    out["runtime"] = None
+    if engine == "sdk" and usable and account is not None:
+        try:
+            reply = sdk_call("check", current_eng, usable, account)
+            out["runtime"] = {"version": reply["status"]["version"], "protocol": reply["status"]["protocol"],
+                              "auth": reply["auth"]}
+        except EngineFailed as e:
+            out["runtime"] = {"failure_reason": e.reason, "error": str(e)}
+            problems.append(f"the runtime check failed ({e.reason}): {e}")
+        except UsageError as e:
+            problems.append(f"the runtime check could not start: {e}")
     out["platform"] = {"system": sys.platform, "machine": platform.machine(), "runtime": engine_setup.runtime_platform()}
     paths = read_config().get("sandbox_read_paths", DEFAULT_SANDBOX_READ_PATHS)
     out["sandbox"] = {"supported": None, "features": None, "read_paths": paths, "git_grants": None}
@@ -2348,6 +2642,7 @@ def make_parser():
     p = sub.add_parser("status"); p.add_argument("run", nargs="?")
     p = sub.add_parser("stop"); p.add_argument("run")
     p = sub.add_parser("models"); p.add_argument("--refresh", action="store_true")
+    p.add_argument("--engine", choices=["cli", "sdk"])
     p = sub.add_parser("gc"); p.add_argument("--older-than", dest="older_than", type=float, default=7)
     p.add_argument("--purge-after", dest="purge_after")
     p = sub.add_parser("doctor"); p.add_argument("--set-account", dest="set_account", metavar="LOGIN")
