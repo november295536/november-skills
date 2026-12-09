@@ -3,6 +3,16 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 0.0.2
+
+- Tests only: the two leftover-cleanup tests no longer assume that `/bin/sleep` hides its environment from `ps -E`
+  (it does locally, but the hosted macOS runner showed it). The sleeper now runs without the test directory in its
+  environment, so the tests exercise discovery by descendant on every machine.
+- Tests only: `Resumes.test_running_runs_and_a_second_resume_are_refused` waits until the resumed run's Copilot
+  has started before stopping it. Under load the stop could land first, and that run then never reached Copilot.
+- Docs: the plan's Release CI paragraph says which Python versions CI runs the suite on (3.11 on pull requests,
+  3.11–3.15 after a merge).
+
 ## 0.0.1
 
 First release as a plugin, on the existing Copilot CLI engine. Behaviour is unchanged apart from paths:

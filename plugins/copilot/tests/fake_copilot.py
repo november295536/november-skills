@@ -2,7 +2,8 @@
 """Stand-in for the copilot binary in tests. Behaviour comes from FAKE_MODE (comma-separated):
 replay (default) prints FAKE_FIXTURE; sleep waits FAKE_SLEEP seconds first; ignore_term ignores SIGTERM;
 crash exits 1 without output; badmodel prints the bad-model error; grandchild starts a setsid sleeper and writes
-its pid to FAKE_GRANDCHILD; orphan leaves a TERM-ignoring sleeper re-parented away but still in this process group,
+its pid to FAKE_GRANDCHILD (with bare_env, in an environment of PATH only);
+orphan leaves a TERM-ignoring sleeper re-parented away but still in this process group,
 pid in FAKE_GRANDCHILD; daemon double-forks a new-session sleeper and returns at once, pid in FAKE_GRANDCHILD;
 gitconfig adds a clean filter to the repo's .git/config that would create PWNED; edit appends to FAKE_EDIT (relative to cwd); create writes FAKE_CREATE.
 stop_request creates the run's stop-requested file (the run dir is TMPDIR's parent) just before exiting;
@@ -73,7 +74,8 @@ if conversation and not modes & {"crash", "badmodel"}:
 if "ignore_term" in modes:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 if "grandchild" in modes:
-    p = subprocess.Popen(["/bin/sleep", "300"], start_new_session=True)
+    p = subprocess.Popen(["/bin/sleep", "300"], start_new_session=True,
+                         env={"PATH": "/usr/bin:/bin"} if "bare_env" in modes else None)
     with open(os.environ["FAKE_GRANDCHILD"], "w") as f:
         f.write(str(p.pid))
 if "orphan" in modes:

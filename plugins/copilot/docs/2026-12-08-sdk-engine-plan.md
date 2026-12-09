@@ -1224,12 +1224,14 @@ has only a local bare remote, whose refs are checked after the run (R3-17).
 premium requests (including the per-vendor `read` runs, R6-01), cutover about 3, post-cutover AC-I10 about 1. Judge
 calls at `auto` may add cost that `get_metrics()` does not show (measured in phase 9).
 
-**Release CI (B3, from phase 0):** on every pull request, macOS: offline suite, `claude plugin validate --strict`
+**Release CI (B3, from phase 0):** on every pull request, macOS: offline suite (on Python 3.11, the oldest
+supported version; local runs cover 3.12 and 3.15), `claude plugin validate --strict`
 (passes on the root; on the plugin, passes except for the single accepted claude.ai `bin/` warning, and any other
 warning or error fails), the personal-data test, from phase 2 the contract test (R2-26), and the version check (a diff under
 `plugins/copilot/**`
 must bump `plugin.json` and add the matching `CHANGELOG.md` heading). After merge to the protected default branch,
-CI re-runs the suite and creates the tag `copilot-vX.Y.Z`. The marketplace follows the manifest on the default
+CI re-runs the suite on every supported version (3.11–3.15, at most two jobs at a time; a post-merge signal only) and
+creates the tag `copilot-vX.Y.Z`. The marketplace follows the manifest on the default
 branch, so the pull request check is the gate.
 
 **Offline checks run during this revision:**

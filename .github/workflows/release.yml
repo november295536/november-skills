@@ -15,6 +15,7 @@ jobs:
   suite:
     name: Offline suite before tagging
     runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -35,6 +36,7 @@ jobs:
     name: Tag new plugin versions
     needs: suite
     runs-on: macos-15
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
