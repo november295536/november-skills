@@ -3,6 +3,17 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 0.4.0
+
+SDK engine, phase 4a: the event analysis, not yet wired to any command (the CLI engine is unchanged).
+
+- `lib/sdk_events.py` (stdlib only): `analyse_sdk` and `decide_state_sdk` derive every summary fact of an SDK-engine
+  run from `events.jsonl` (answer, models, tool calls, commands, denials, decisions, subagents, disabled tools,
+  premium requests as the high-water mark minus the baseline, interrupts, questions, control requests); the `tail`
+  digest; the throttled, atomic `progress.json` writer.
+- Synthetic SDK event fixtures (`tests/fixtures/sdk/`, built by `tests/tools/make_sdk_fixtures.py`) and
+  `tests/test_sdk_events.py`, including a parity check against the CLI engine's analyser on the CLI fixtures.
+
 ## 0.3.0
 
 Adds `lib/policy.py`, the tool-call policy the SDK engine will use (shell parser, decision functions, the

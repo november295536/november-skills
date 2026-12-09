@@ -1,0 +1,1 @@
+{"type": "copilot_delegate.engine_error", "timestamp": "2026-01-01T00:00:00.010Z", "data": {"reason": "account_mismatch", "message": "logged in as another account on github.com, expected the recorded one"}}

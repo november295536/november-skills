@@ -1,0 +1,7 @@
+{"type": "session.start", "data": {"copilotVersion": "1.0.122", "producer": "copilot-agent", "sessionId": "672c2cf7-0000-4000-8000-000000000001", "startTime": "2026-01-01T00:00:00.000Z", "version": 1, "selectedModel": "no-such-model", "remoteSteerable": false}, "id": "672c2cf7-0000-4000-8000-000000000002", "timestamp": "2026-01-01T00:00:00.010Z", "parentId": null}
+{"type": "copilot_delegate.usage", "timestamp": "2026-01-01T00:00:00.020Z", "data": {"stage": "baseline", "value": 0}}
+{"type": "copilot_delegate.send", "timestamp": "2026-01-01T00:00:00.030Z", "data": {"kind": "initial", "request_id": null}}
+{"type": "user.message", "data": {"content": "Lorem ipsum dolor sit amet consectetur.", "source": "user"}, "id": "672c2cf7-0000-4000-8000-000000000003", "timestamp": "2026-01-01T00:00:00.040Z", "parentId": "672c2cf7-0000-4000-8000-000000000002"}
+{"type": "session.error", "data": {"errorType": "query", "message": "Model \"no-such-model\" is not available."}, "id": "672c2cf7-0000-4000-8000-000000000004", "timestamp": "2026-01-01T00:00:00.050Z", "parentId": "672c2cf7-0000-4000-8000-000000000003"}
+{"type": "session.idle", "data": {}, "ephemeral": true, "id": "672c2cf7-0000-4000-8000-000000000005", "timestamp": "2026-01-01T00:00:00.060Z", "parentId": "672c2cf7-0000-4000-8000-000000000004"}
+{"type": "copilot_delegate.usage", "timestamp": "2026-01-01T00:00:00.070Z", "data": {"stage": "idle", "value": null, "error": "metrics unavailable"}}
