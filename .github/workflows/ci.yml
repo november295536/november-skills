@@ -13,8 +13,9 @@ jobs:
     name: Offline suite (Python ${{ matrix.python }})
     # Intel: hosted macOS arm64 jobs were repeatedly not acquired for lack of capacity; Intel has its own pool.
     runs-on: macos-15-intel
-    # The suite takes about 10 minutes; a hung test should not hold a runner for the 6-hour default.
-    timeout-minutes: 30
+    # The suite plus the SDK venv build takes about 20-25 minutes on Intel; a hung test should not hold a runner for
+    # the 6-hour default.
+    timeout-minutes: 45
     # One macOS suite job per event (hosted macOS capacity is scarce): pull requests the oldest supported version (branch
     # protection requires that job's name), pushes to main the newest. Release tags only after this run succeeds.
     strategy:
@@ -32,6 +33,14 @@ jobs:
         run: |
           python -m pip install --require-hashes --only-binary :all: -r .github/ci-uv.lock
           uv --version
+      # The SDK-dependent tests run the real SDK from a venv built from the lock (hash-checked), outside the plugin
+      # directory; in CI they fail rather than skip without it.
+      - name: Build the SDK venv from requirements.lock
+        run: |
+          python -m venv "$RUNNER_TEMP/sdk-venv"
+          "$RUNNER_TEMP/sdk-venv/bin/python" -m pip install --require-hashes --only-binary :all: \
+            -r plugins/copilot/requirements.lock
+          echo "COPILOT_DELEGATE_TEST_SDK_PYTHON=$RUNNER_TEMP/sdk-venv/bin/python" >> "$GITHUB_ENV"
       - name: Run the offline suite with an empty HOME and no tokens
         working-directory: plugins/copilot
         run: |

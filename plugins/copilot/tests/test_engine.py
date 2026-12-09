@@ -450,12 +450,15 @@ class Setup(EngineTest):
 
     def test_tokens_never_reach_the_engine(self):
         """The fake SDK refuses to import when a token variable or COPILOT_SKIP_CLI_DOWNLOAD reaches it: the install
-        and doctor's probe both still work with all of them set."""
+        and doctor's probe both still work with all of them set. The runtime check's engine process imports it too
+        (and then fails only because the fake SDK has no client)."""
         os.environ.update({name: "dummy" for name in LEAK_CHECKED})
         plugin = self.plugin()
         self.assertEqual(self.install(plugin)[1]["status"], "installed")
         code, out = self.tool(plugin, "doctor", "--engine", "sdk")
-        self.assertEqual((code, out["sdk"]["installed"], out["problems"]), (0, "2.0.9", []), out)
+        self.assertEqual((out["sdk"]["installed"], len(out["problems"])), ("2.0.9", 1), out)
+        self.assertIn("cannot import name 'CopilotClient'", out["problems"][0])
+        self.assertNotIn("leaked", out["problems"][0])
         proc = subprocess.run([load_engine_setup(plugin).complete(load_engine_setup(plugin).current())["venv_python"],
                                "-I", "-c", "import copilot"], capture_output=True, text=True)
         self.assertIn("leaked into the engine: GH_TOKEN", proc.stderr)  # the check itself works
@@ -842,12 +845,16 @@ class Hook(EngineTest):
 
 
 class Doctor(EngineTest):
-    def test_ok_with_a_complete_engine(self):
+    def test_a_complete_engine(self):
+        """The engine section of a complete engine. The fake SDK has no client, so the runtime check (done with the
+        real SDK in test_sdk_engine) is the only problem."""
         plugin = self.plugin()
         self.assertEqual(self.install(plugin)[1]["status"], "installed")
         before = tree(plugin)
         code, out = self.tool(plugin, "doctor", "--engine", "sdk")
-        self.assertEqual((code, out["ok"], out["problems"]), (0, True, []), out)
+        self.assertEqual((code, out["ok"], out["runtime"]["failure_reason"]), (1, False, "engine_mismatch"), out)
+        self.assertEqual(len(out["problems"]), 1, out)
+        self.assertIn("cannot import name 'CopilotClient'", out["problems"][0])
         mod = load_engine_setup(plugin)
         eng = mod.current()
         self.assertEqual(out["engine"]["dir"], eng["dir"])

@@ -26,6 +26,7 @@ import time
 import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+sys.dont_write_bytecode = True  # no lib/__pycache__ from the tests
 from copilot_delegate import FOLLOWUP_PROMPT  # noqa: E402
 
 record = os.environ.get("FAKE_RECORD")
