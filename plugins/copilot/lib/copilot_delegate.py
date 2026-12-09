@@ -7,6 +7,7 @@ import fcntl
 import json
 import lzma
 import os
+import platform
 import re
 import select
 import shlex
@@ -20,6 +21,9 @@ import time
 import uuid
 from datetime import datetime
 
+sys.dont_write_bytecode = True  # nothing may be written under the plugin directory (lib/__pycache__)
+import engine_setup  # noqa: E402 (stdlib only, beside this file)
+
 # --- environment-overridable locations (tests point these at temp dirs) -------------------------------------------
 
 def state_dir():
@@ -32,6 +36,10 @@ def copilot_bin():
 
 def user_copilot_home():
     return os.environ.get("COPILOT_DELEGATE_USER_HOME", os.path.expanduser("~/.copilot"))
+
+
+def config_path():
+    return os.environ.get("COPILOT_DELEGATE_CONFIG", os.path.expanduser("~/.config/copilot-delegate/config.json"))
 
 
 def followup_min_seconds():
@@ -1458,10 +1466,23 @@ def cmd_gc(args):
         warnings, freed = empty_trash()
         out["warnings"] += warnings
         out["freed_bytes"] += freed
+        engines, warnings, freed = gc_engines()
+        out["warnings"] += warnings
+        out["freed_bytes"] += freed
+        if engines:
+            out["engines_removed"] = engines
     finally:
         os.close(guard)
     emit(out)
     return EXIT_OK
+
+
+def gc_engines():
+    """Engines of other pins or Pythons, unused for 14 days and held by nobody (engine_setup.gc_engines)."""
+    try:
+        return engine_setup.gc_engines(engine_setup.current()["hash"])
+    except OSError as e:
+        return [], [f"engine gc skipped: {e}"], 0
 
 
 def purge_after_days(value, name, older_days):
@@ -1664,15 +1685,7 @@ def rmtree_writable(path):
     shutil.rmtree(path, **{"onexc" if sys.version_info >= (3, 12) else "onerror": retry})
 
 
-def tree_bytes(path):
-    """The bytes deleting a file, or the files under a directory, frees, counting only files without other hard links
-    (a local git clone links its objects to the repository's: deleting them frees nothing). Symlinks are not
-    followed."""
-    if not os.path.isdir(path) or os.path.islink(path):
-        files = [path]
-    else:
-        files = [os.path.join(d, f) for d, _, names in os.walk(path) for f in names]
-    return sum(st.st_size for st in map(os.lstat, files) if st.st_nlink == 1)
+tree_bytes = engine_setup.tree_bytes  # one accounting rule for runs and engines
 
 
 # What a prune drops from a run's directory (its stdout.raw is compressed instead) and from an archived session's,
@@ -1864,6 +1877,186 @@ def cmd_models(args):
     write_json_atomic(cache, {"fetched": time.time(), "models": models})
     emit({"models": models, "cached_at": time.time(), "source": "acp"})
     return EXIT_OK
+
+
+# --- user config and doctor ----------------------------------------------------------------------------------------
+
+DEFAULT_HOST = "https://github.com"
+DEFAULT_SANDBOX_READ_PATHS = ["~/.config/gh", "~/.aws"]
+# Each replaces Copilot's stored login when set, so none may reach the runtime.
+TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN", "COPILOT_SDK_AUTH_TOKEN")
+LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
+HOST_RE = re.compile(r"https://[A-Za-z0-9.-]+(:[0-9]+)?")
+
+
+def read_config():
+    try:
+        cfg = read_json(config_path(), {})
+    except ValueError as e:
+        raise UsageError(f"{config_path()} is not valid JSON ({e})") from None
+    if not isinstance(cfg, dict):
+        raise UsageError(f"{config_path()} is not a JSON object")
+    return cfg
+
+
+def write_config(cfg):
+    """Atomic, file 0600; a directory we create is 0700."""
+    d = os.path.dirname(os.path.abspath(config_path()))
+    if not os.path.isdir(d):
+        os.makedirs(d, mode=0o700)
+        os.chmod(d, 0o700)  # makedirs' mode is masked by the umask
+    write_json_atomic(config_path(), cfg)
+    os.chmod(config_path(), 0o600)
+
+
+def copilot_last_login():
+    """{host, login} of Copilot's last login (~/.copilot/config.json), or None."""
+    try:
+        user = load_commented_json(os.path.join(user_copilot_home(), "config.json")).get("lastLoggedInUser")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if isinstance(user, dict) and isinstance(user.get("login"), str) and isinstance(user.get("host"), str):
+        return {"host": user["host"], "login": user["login"]}
+    return None
+
+
+def expected_account():
+    """The account SDK-engine commands require, recorded from Copilot's last login the first time one finds none
+    recorded, and never overwritten afterwards. (account, source); (None, None) while there is nothing to record."""
+    cfg = read_config()
+    if isinstance(cfg.get("account"), dict):
+        return cfg["account"], cfg.get("account_source")
+    login = copilot_last_login()
+    if login is None:
+        return None, None
+    cfg.update(account=login, account_source="lastLoggedInUser")
+    write_config(cfg)
+    return login, "lastLoggedInUser"
+
+
+def set_account(login, host):
+    if not LOGIN_RE.fullmatch(login):
+        raise UsageError(f"--set-account: {login!r} is not a GitHub login")
+    if not HOST_RE.fullmatch(host):
+        raise UsageError(f"--host must be an https:// URL without a path, not {host!r}")
+    cfg = read_config()
+    cfg.update(account={"host": host, "login": login}, account_source="set-account")
+    write_config(cfg)
+
+
+def adopt_state():
+    """doctor --adopt-state: take over a state directory that holds runs (the cutover step)."""
+    root = state_dir()
+    marker = os.path.join(root, ADOPTED)
+    held = flock(gc_lock_path())
+    try:
+        if not os.path.exists(marker):
+            write_json_atomic(marker, {"format_version": FORMAT_VERSION, "adopted": time.time(),
+                                       "how": "adopted" if state_in_use(root) else "fresh"})
+    finally:
+        os.close(held)
+    return read_json(marker)
+
+
+def plugin_version():
+    meta = read_json(os.path.join(engine_setup.PLUGIN, ".claude-plugin", "plugin.json"), {}) or {}
+    return meta.get("version")
+
+
+def outside_plugin(name):
+    """Where `name` resolves on PATH when that is not this plugin's bin/, else None."""
+    found = shutil.which(name)
+    if found and os.path.realpath(found) != os.path.realpath(os.path.join(engine_setup.PLUGIN, "bin", name)):
+        return found
+    return None
+
+
+def doctor_engine(engine, problems, warnings):
+    """The engine section; with --engine sdk an engine that cannot run is a problem."""
+    try:
+        eng = engine_setup.current()
+    except OSError as e:
+        problems.append(f"cannot read the engine pins: {e}")
+        return {"dir": None, "hash": None, "complete": False, "setup_failed": None}, None
+    st = engine_setup.status(eng)
+    out = {"dir": eng["dir"], "hash": eng["hash"], "complete": st["complete"], "installing": st["installing"],
+           "setup_failed": st["setup_failed"], "log": st["log"], "platform": eng["platform"]}
+    pin = engine_setup.load_pin()
+    sdk = {"pinned": pin.get("sdk"), "installed": None}
+    cli = {"pinned": pin.get("cli"), "path": None, "installed_cli": shutil.which(copilot_bin())}
+    report = problems if engine == "sdk" else warnings
+    supported = eng["platform"] in (pin.get("runtime_manifest_sha256") or {})
+    if not supported:
+        report.append(f"no pinned Copilot runtime for {eng['platform']}: the SDK engine supports macOS only")
+    if st["complete"]:
+        info = st["engine"]
+        cli["path"] = info["runtime"]
+        in_use = engine_setup.acquire_in_use(eng["dir"])
+        try:
+            got = engine_setup.probe(info["venv_python"], engine_setup.step_env())
+            sdk["installed"] = got.get("sdk")
+            mismatched = [k for k in ("sdk", "protocol", "cli") if got.get(k) != pin.get(k)]
+            if mismatched:
+                report.append(f"the engine's SDK reports {', '.join(f'{k} {got.get(k)!r}' for k in mismatched)}, "
+                              f"unlike the pin; remove {eng['dir']} and run copilot-delegate-setup --wait")
+        except (engine_setup.SetupFailed, OSError, ValueError, subprocess.TimeoutExpired) as e:
+            report.append(f"the engine does not work ({e}); remove {eng['dir']} and run copilot-delegate-setup --wait")
+        finally:
+            os.close(in_use)
+        if not os.access(info["runtime"], os.X_OK):
+            report.append(f"the pinned runtime {info['runtime']} is not executable")
+    elif st["installing"]:
+        report.append("the engine is being installed; retry shortly")
+    elif st["setup_failed"]:
+        f = st["setup_failed"]
+        report.append(f"engine setup failed (attempt {f.get('attempts')}: {f.get('error')}); see {st['log']}; "
+                      "retry with copilot-delegate-setup --wait")
+    elif supported:
+        report.append("the engine is not installed; run copilot-delegate-setup --wait")
+    return out, (sdk, cli)
+
+
+def cmd_doctor(args):
+    if args.host is not None and args.set_account is None:
+        raise UsageError("--host needs --set-account")
+    engine = args.engine or os.environ.get("COPILOT_DELEGATE_ENGINE") or "cli"
+    if engine not in ("cli", "sdk"):
+        raise UsageError(f"--engine must be cli or sdk, not {engine!r}")
+    problems, warnings = [], []
+    out = {"ok": False, "python": {"executable": sys.executable, "version": platform.python_version()},
+           "plugin_version": plugin_version(), "engine_kind": engine}
+    if args.adopt_state:
+        out["state"] = {"dir": state_dir(), "adopted": adopt_state()}
+    if args.set_account is not None:
+        set_account(args.set_account, args.host or DEFAULT_HOST)
+    eng, versions = doctor_engine(engine, problems, warnings)
+    out["engine"] = eng
+    out["sdk"], out["cli"] = versions or ({"pinned": None, "installed": None}, {"pinned": None, "path": None,
+                                                                               "installed_cli": None})
+    if engine == "cli" and not out["cli"]["installed_cli"]:
+        problems.append(f"{copilot_bin()} is not on PATH (the CLI engine runs it)")
+    account, source = expected_account()
+    current = copilot_last_login()
+    out["account"] = {"expected": account, "source": source, "login": (current or {}).get("login"),
+                      "host": (current or {}).get("host")}
+    if account is None:
+        warnings.append("no account recorded and no Copilot login to record: run `copilot login`, or "
+                        "`copilot-delegate doctor --set-account LOGIN`")
+    elif current and (current["host"] != account.get("host")
+                      or current["login"].lower() != str(account.get("login")).lower()):
+        warnings.append(f"Copilot's last login ({current['login']} on {current['host']}) is not the expected account "
+                        f"({account.get('login')} on {account.get('host')}); SDK-engine runs will refuse to start")
+    out["env"] = {"refused_present": [v for v in TOKEN_VARS if v in os.environ]}
+    out["platform"] = {"system": sys.platform, "machine": platform.machine(), "runtime": engine_setup.runtime_platform()}
+    paths = read_config().get("sandbox_read_paths", DEFAULT_SANDBOX_READ_PATHS)
+    out["sandbox"] = {"supported": None, "features": None, "read_paths": paths, "git_grants": None}
+    for name in ("copilot-delegate", "tf-readonly"):
+        found = outside_plugin(name)
+        if found:
+            warnings.append(f"`{name}` on PATH is {found}, not this plugin's")
+    out.update(ok=not problems, problems=problems, warnings=warnings)
+    emit(out)
+    return EXIT_OK if not problems else EXIT_INTERNAL
 
 
 # --- supervisor ----------------------------------------------------------------------------------------------------
@@ -2157,11 +2350,14 @@ def make_parser():
     p = sub.add_parser("models"); p.add_argument("--refresh", action="store_true")
     p = sub.add_parser("gc"); p.add_argument("--older-than", dest="older_than", type=float, default=7)
     p.add_argument("--purge-after", dest="purge_after")
+    p = sub.add_parser("doctor"); p.add_argument("--set-account", dest="set_account", metavar="LOGIN")
+    p.add_argument("--host"); p.add_argument("--adopt-state", dest="adopt_state", action="store_true")
+    p.add_argument("--engine", choices=["cli", "sdk"])
     return parser
 
 
 COMMANDS = {"run": cmd_run, "resume": cmd_resume, "wait": cmd_wait, "result": cmd_result, "status": cmd_status,
-            "stop": cmd_stop, "gc": cmd_gc, "models": cmd_models}
+            "stop": cmd_stop, "gc": cmd_gc, "models": cmd_models, "doctor": cmd_doctor}
 
 
 def main(argv=None):
@@ -2175,10 +2371,15 @@ def main(argv=None):
     try:
         args = make_parser().parse_args(argv)
         if not args.command:
-            raise UsageError("a command is required: run, resume, wait, result, status, stop, models, gc")
+            raise UsageError("a command is required: run, resume, wait, result, status, stop, models, gc, doctor")
         if args.command == "run" and args.subagents is not None:
             args.subagents = args.subagents == "on"
-        guard_state()
+        if args.command == "doctor" and args.adopt_state:
+            # Adoption turns the guard off for good, so it never falls back to the default state directory.
+            if not os.environ.get("COPILOT_DELEGATE_STATE"):
+                raise StateError("set COPILOT_DELEGATE_STATE to the directory to adopt")
+        else:
+            guard_state()
         return COMMANDS[args.command](args)
     except UsageError as e:
         emit({"error": str(e), "kind": "usage"})

@@ -3,6 +3,31 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 0.1.0
+
+Engine cache and setup for the coming Copilot SDK engine. Runs still use the CLI engine; nothing is downloaded unless
+you run the setup.
+
+- `copilot-delegate-setup --wait` installs the SDK engine: a venv with the pinned `microsoft-copilot-sdk` 2.0.9
+  (`requirements.lock`, every artifact hashed and checked) and the SDK's pinned Copilot runtime 1.0.122, whose
+  manifest hash is checked against `lib/engine_pin.json`. It uses `uv` when it is on PATH, else `python -m venv` and
+  pip. The engine lives in `~/.cache/copilot-delegate/engine/<hash>/` (`COPILOT_DELEGATE_ENGINE_DIR` overrides),
+  never in the plugin directory; the hash covers both pin files, the Python version, the platform and the
+  interpreter. One install runs at a time; an interrupted install is never taken as complete; a failed one writes
+  `setup-failed.json` and is retried after 1 min, 10 min, then 1 h. Without arguments the command is the future
+  SessionStart hook: it returns at once, prints nothing and never fails (no hook ships before 1.0.0).
+- New `doctor [--engine cli|sdk] [--set-account LOGIN [--host H]] [--adopt-state]`: Python, plugin version, engine
+  (complete, installing, failed setup with its log), SDK and runtime versions, the expected account and where it
+  came from, token variables set in your shell (never passed on), and problems; exit 1 when there is a problem.
+  `--adopt-state` adopts a state directory that already holds runs; it needs `COPILOT_DELEGATE_STATE` set to that
+  directory explicitly.
+- User config `~/.config/copilot-delegate/config.json` (`COPILOT_DELEGATE_CONFIG` overrides; file 0600): the expected
+  Copilot account, recorded from Copilot's last login the first time `doctor` finds none and never overwritten
+  (`doctor --set-account` changes it), and `sandbox_read_paths` (default `~/.config/gh`, `~/.aws`) for later
+  releases.
+- `gc` also removes engines of other pins or Pythons that nobody holds and nobody used for 14 days
+  (`engines_removed`, present only when one was removed).
+
 ## 0.0.3
 
 - Docs only: the plan's Release CI paragraph describes one suite job per event (3.11 on pull requests, 3.15 after a

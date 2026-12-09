@@ -1,0 +1,24 @@
+#!/bin/sh
+# Installs the SDK engine (lib/engine_setup.py). Without arguments it is the SessionStart hook: it returns at once,
+# prints nothing and never fails the session. `--wait` installs in the foreground and prints one JSON line.
+f=$0
+while [ -L "$f" ]; do  # a symlink to this file: find the real plugin directory
+  l=$(readlink "$f" 2>/dev/null || /usr/bin/readlink "$f") || break
+  case "$l" in /*) f=$l ;; *) case "$f" in */*) f=${f%/*}/$l ;; *) f=$l ;; esac ;; esac
+done
+case "$f" in */*) d=${f%/*} ;; *) d=. ;; esac
+here=$(cd "$d" 2>/dev/null && pwd -P) || exit 0
+for py in python3.15 python3.14 python3.13 python3.12 python3.11 python3; do
+  command -v "$py" >/dev/null 2>&1 || continue
+  # -I: nothing from the caller's PYTHONPATH, user site or cwd runs before or during setup.
+  if "$py" -I -c 'import sys; sys.exit(not (3, 11) <= sys.version_info[:2] <= (3, 15))' >/dev/null 2>&1; then
+    if [ $# -eq 0 ]; then
+      "$py" -I "$here/../lib/engine_setup.py" </dev/null >/dev/null 2>&1
+      exit 0
+    fi
+    exec "$py" -I "$here/../lib/engine_setup.py" "$@"
+  fi
+done
+[ $# -eq 0 ] && exit 0
+printf '%s\n' '{"error": "Python 3.11-3.15 is required (looked for python3.15 ... python3.11 and python3 on PATH)", "kind": "setup"}'
+exit 1

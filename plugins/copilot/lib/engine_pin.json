@@ -1,0 +1,9 @@
+{
+ "sdk": "2.0.9",
+ "cli": "1.0.122",
+ "protocol": 4,
+ "runtime_manifest_sha256": {
+  "darwin-arm64": "d45da04927fe98775db13e467f9303354ae87399574b515912d2232368940988",
+  "darwin-x64": "e94e44d4e00326c8f64ef0450c73901a95e7f30a3d35b7dd34eabff7e2eb58f5"
+ }
+}
