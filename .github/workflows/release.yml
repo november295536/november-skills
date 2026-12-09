@@ -18,7 +18,7 @@ jobs:
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 10
     # On the job, not the workflow: a skipped run must not displace a pending tag run in the group.
     concurrency:
