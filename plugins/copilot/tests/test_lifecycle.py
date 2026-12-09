@@ -1138,13 +1138,6 @@ class Sessions(Env):
 
 
 class Followups(Env):
-    def wait_for_calls(self, n):
-        for _ in range(300):
-            if os.path.exists(self.record) and len(self.recorded()) >= n:
-                return
-            time.sleep(0.1)
-        self.fail(f"fewer than {n} Copilot calls")
-
     @staticmethod
     def without_conversation(argv):
         """argv minus the conversation flag and the prompt, which are all a follow-up may change."""
@@ -1837,6 +1830,7 @@ class Resumes(Env):
         self.assertEqual(code, 3)
         self.assertIn(f"run {b['run_id']} is still continuing the conversation of run {a['run_id']}", out["error"])
         self.assertEqual(self.run_count(), 2)
+        self.wait_for_calls(2)  # a stop before b's Copilot starts would leave b unrecorded
         self.cli("stop", b["run_id"])
         os.environ.update(FAKE_MODE="replay")
         code, c = self.resume(a["run_id"])
@@ -3300,14 +3294,15 @@ class Leftovers(Env):
                                      "time.sleep(300)")
         self.assertEqual(pid, ignorer.pid)
         gc_file = os.path.join(self.tmp, "gc.pid")
-        fake = subprocess.Popen([sys.executable, FAKE], env=dict(os.environ, FAKE_MODE="grandchild,sleep",
+        fake = subprocess.Popen([sys.executable, FAKE], env=dict(os.environ, FAKE_MODE="grandchild,bare_env,sleep",
                                                                   FAKE_SLEEP="300", FAKE_GRANDCHILD=gc_file))
         self.addCleanup(lambda: (fake.kill(), fake.wait()))
         grandchild = self.wait_pid_file(gc_file)
         start = cd.proc_start(grandchild)
         self.addCleanup(lambda: cd.alive(grandchild, start) and os.kill(grandchild, signal.SIGKILL))
-        # The ignorer has the dir in its environment only; /bin/sleep hides its environment, so it is found only as
-        # the fake's child.
+        # The ignorer has the dir in its environment only; the grandchild runs without it, so it is found only as the
+        # fake's child. Not relying on a platform binary hiding its environment: that depends on SIP, and the hosted
+        # macOS runner shows it.
         with_env = self.ps("-A", "-E", "-ww")
         self.assertIn(self.tmp, with_env[ignorer.pid])
         self.assertNotIn(self.tmp, self.ps("-ww", "-p", str(ignorer.pid))[ignorer.pid])
@@ -3320,10 +3315,11 @@ class Leftovers(Env):
         self.assertFalse(pid_alive(grandchild))
 
     def test_a_term_ignoring_descendant_orphaned_during_the_grace_is_killed_once_it_has_passed(self):
-        # The parent exits on its TERM; its /bin/sleep child inherited TERM ignored and hides its environment, so from
-        # then on it is neither found nor a descendant, and its parent pid has changed.
+        # The parent exits on its TERM; its /bin/sleep child inherited TERM ignored and runs without the dir in its
+        # environment, so from then on it is neither found nor a descendant, and its parent pid has changed.
         parent, sleeper = self.leftover("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                                        "sleeper = subprocess.Popen(['/bin/sleep', '300'])\n"
+                                        "sleeper = subprocess.Popen(['/bin/sleep', '300'],"
+                                        " env={'PATH': '/usr/bin:/bin'})\n"
                                         "signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
                                         "ready(sleeper.pid)\nsleeper.wait()")
         start = cd.proc_start(sleeper)

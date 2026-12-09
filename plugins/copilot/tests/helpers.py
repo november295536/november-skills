@@ -40,10 +40,10 @@ LEFTOVER_GRACE = 15
 def stop_leftovers(path, grace=LEFTOVER_GRACE):
     """Stop every process a test left behind under `path`: each whose command line or environment holds it (a
     supervisor has its run dir in argv; a fake Copilot and what it starts carry TMPDIR and COPILOT_HOME under it), and
-    the descendants of these, found before they are signalled (a macOS platform binary such as the fake's /bin/sleep
-    grandchild hides its environment). Each round reads one `ps` for both: TERM what is new, then KILL what is left
-    once `grace` seconds have passed, as stop_processes does. Nothing here calls the module, so a mutant of it cannot
-    break the cleanup."""
+    the descendants of these, found before they are signalled (a process may lack the dir in its environment, and
+    a macOS platform binary hides its environment while SIP is on). Each round reads one `ps` for both: TERM what is
+    new, then KILL what is left once `grace` seconds have passed, as stop_processes does. Nothing here calls the
+    module, so a mutant of it cannot break the cleanup."""
 
     def scan():
         """(pid, start time) of each process to stop, and start time by pid of every process."""
@@ -71,7 +71,7 @@ def stop_leftovers(path, grace=LEFTOVER_GRACE):
     while True:
         found, starts = scan()
         # What was signalled stays to stop while its pid has the same start time, which orphaning leaves alone: an
-        # orphan that hides its environment is no longer found, and its parent pid has changed.
+        # orphan whose environment does not show the dir is no longer found, and its parent pid has changed.
         left = {(p, s) for p, s in found | signalled if starts.get(p) == s}
         if not left:
             return
@@ -378,6 +378,14 @@ class Env(unittest.TestCase):
         with open(self.record) as f:
             calls = [json.loads(l) for l in f]
         return [c for c in calls if c["argv"] != ["--version"]]
+
+    def wait_for_calls(self, n):
+        """Until n Copilot calls are recorded: a supervisor starts Copilot after the launch returns."""
+        for _ in range(300):
+            if os.path.exists(self.record) and len(self.recorded()) >= n:
+                return
+            time.sleep(0.1)
+        self.fail(f"fewer than {n} Copilot calls")
 
     @staticmethod
     def flag(call, name):
