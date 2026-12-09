@@ -1230,8 +1230,10 @@ supported version; local runs cover 3.12 and 3.15), `claude plugin validate --st
 warning or error fails), the personal-data test, from phase 2 the contract test (R2-26), and the version check (a diff under
 `plugins/copilot/**`
 must bump `plugin.json` and add the matching `CHANGELOG.md` heading). After merge to the protected default branch,
-CI re-runs the suite on every supported version (3.11–3.15, at most two jobs at a time; a post-merge signal only) and
-creates the tag `copilot-vX.Y.Z`. The marketplace follows the manifest on the default
+CI re-runs the suite once, on Python 3.15, the newest supported version (one macOS suite job per event, since hosted
+macOS capacity is scarce). When that run succeeds, the Release workflow (`workflow_run` of CI)
+checks out the commit CI tested and creates the tag `copilot-vX.Y.Z` for each version without one; it runs no suite
+of its own. The marketplace follows the manifest on the default
 branch, so the pull request check is the gate.
 
 **Offline checks run during this revision:**
