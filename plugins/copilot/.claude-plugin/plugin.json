@@ -1,6 +1,6 @@
 {
   "name": "copilot",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Delegate a task to GitHub Copilot CLI to get another vendor's model (GPT, Gemini, Grok, Claude via Copilot): a second-opinion review, research, an implementation or a debugging run, in the background, with the answer, a summary and the diff.",
   "author": {
     "name": "november-skills maintainers"

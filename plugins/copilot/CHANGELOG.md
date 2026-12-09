@@ -3,6 +3,11 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 0.3.0
+
+Adds `lib/policy.py`, the tool-call policy the SDK engine will use (shell parser, decision functions, the
+`preToolUse` hook, the permission handler and pending approvals). Nothing calls it yet: behaviour is unchanged.
+
 ## 0.2.0
 
 `models` and `doctor` on the SDK engine (`--engine sdk`, or `COPILOT_DELEGATE_ENGINE=sdk`). Runs still use the CLI
