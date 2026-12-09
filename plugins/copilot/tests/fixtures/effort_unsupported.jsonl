@@ -1,0 +1,2 @@
+{"type": "session.error", "data": {"errorType": "query", "message": "Ipsumipsu dolord: Reasoning effort 'none' is not supported for model 'gpt-6-astra'."}, "id": "dc883cb9-0000-4000-8000-000000000001", "timestamp": "2026-01-01T00:00:00.000Z", "parentId": "dc883cb9-0000-4000-8000-000000000002"}
+{"type": "result", "timestamp": "2026-01-01T00:00:00.002Z", "sessionId": "dc883cb9-0000-4000-8000-000000000003", "exitCode": 1, "usage": {"premiumRequests": 0, "totalApiDurationMs": 0, "sessionDurationMs": 1176, "codeChanges": {"linesAdded": 0, "linesRemoved": 0, "filesModified": []}}}

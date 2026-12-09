@@ -1,0 +1,14 @@
+{
+ "includeCoAuthoredBy": false,
+ "continueOnAutoMode": false,
+ "autoUpdate": false,
+ "subagents": {
+  "agents": {
+   "general-purpose": {
+    "model": "inherit",
+    "effortLevel": "inherit",
+    "contextTier": "inherit"
+   }
+  }
+ }
+}

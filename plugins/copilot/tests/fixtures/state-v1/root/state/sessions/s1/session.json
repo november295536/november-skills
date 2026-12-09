@@ -1,0 +1,11 @@
+{
+ "pinned": {
+  "cwd": "@ROOT@/repo",
+  "isolate": false,
+  "sandbox": false
+ },
+ "attempted": true,
+ "current_run": "20260101-000003-a00004",
+ "uuid": "5e551000-0000-4000-8000-000000000003",
+ "premium_total": 7.5
+}

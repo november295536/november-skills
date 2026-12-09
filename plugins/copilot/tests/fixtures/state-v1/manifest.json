@@ -1,0 +1,14 @@
+{
+ "head": "ea7f95baba83219b0a37e7d495165a2a096ddb53",
+ "runs": {
+  "done": "20260101-000000-a00001",
+  "read_shell": "20260101-000001-a00002",
+  "session": [
+   "20260101-000002-a00003",
+   "20260101-000003-a00004"
+  ],
+  "lost": "20260101-000005-a00005"
+ },
+ "generated_by": "tests/tools/make_state_v1.py",
+ "old_copilot_delegate_sha256": "752b3ccf4fea9dd97e7c68b9810775597658380bec9d7d573eb75c056bee7349"
+}

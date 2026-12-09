@@ -1,0 +1,40 @@
+{
+ "run_id": "20260101-000002-a00003",
+ "run_dir": "@ROOT@/state/runs/20260101-000002-a00003",
+ "state": "done",
+ "failure_reason": null,
+ "followup": null,
+ "error": null,
+ "model_requested": "m1",
+ "models_used": [
+  "gpt-5.5"
+ ],
+ "model_fallback": true,
+ "effort": null,
+ "tools": "all",
+ "disabled_tools": [],
+ "premium_requests": 7.5,
+ "duration_s": 0.8,
+ "answer_file": "@ROOT@/state/runs/20260101-000002-a00003/answer.md",
+ "messages_file": "@ROOT@/state/runs/20260101-000002-a00003/messages.md",
+ "diff_file": null,
+ "apply_cmd": null,
+ "undo_cmd": null,
+ "pre_tree": "9233df106efb14a47b416538905b71cc116e58b1",
+ "post_tree": "9233df106efb14a47b416538905b71cc116e58b1",
+ "files_changed": [],
+ "tool_calls": 1,
+ "commands": [],
+ "denied": [],
+ "subagents": [],
+ "session": "s1",
+ "session_uuid": "5e551000-0000-4000-8000-000000000003",
+ "resumed": false,
+ "resumed_from": null,
+ "concurrent_writers": [],
+ "cwd": "@ROOT@/repo",
+ "warnings": [
+  "built-in agent definitions not found: subagents may use their default models",
+  "main agent used ['gpt-5.5'] instead of m1"
+ ]
+}

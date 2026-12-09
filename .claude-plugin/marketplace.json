@@ -1,0 +1,16 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "november-skills",
+  "description": "Claude Code plugins, one per tool.",
+  "owner": {
+    "name": "november-skills maintainers"
+  },
+  "plugins": [
+    {
+      "name": "copilot",
+      "source": "./plugins/copilot",
+      "description": "Delegate a task to GitHub Copilot CLI to get another vendor's model (GPT, Gemini, Grok, Claude via Copilot): a second-opinion review, research, an implementation or a debugging run, in the background, with the answer, a summary and the diff.",
+      "category": "development"
+    }
+  ]
+}

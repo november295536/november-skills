@@ -1,0 +1,15 @@
+#!/bin/sh
+# Read-only terraform checks for Copilot runs (allowlisted as `tf-readonly` in policies/read-shell.json).
+# Copilot's shell rules match terraform only as a whole command, so subcommands cannot be allowlisted one by one;
+# this wrapper runs only checks that change nothing, read no remote state and take no lock.
+# Usage: tf-readonly fmt [DIR] | validate | version | graph
+set -e
+sub=$1; [ $# -gt 0 ] && shift
+case "$sub" in
+  fmt)      exec terraform fmt -check -diff -recursive "${1:-.}" ;;
+  validate) [ -d .terraform ] || { echo "tf-readonly: no .terraform here (not initialised); validate needs 'terraform init', which is not allowed" >&2; exit 2; }
+            exec terraform validate -no-color ;;
+  version)  exec terraform version ;;
+  graph)    exec terraform graph -type=plan ;;
+  *) echo "tf-readonly: only fmt, validate, version, graph are allowed (got '${sub}')" >&2; exit 2 ;;
+esac
