@@ -940,7 +940,9 @@ redirections, not to prove that nothing writes (B4 re-scoped). The result `p` ha
      other `~` (`~user`, `a=~/x`, `a:~/x`, `-~`) is not plain. A quoted `~` (`"~"/x`) is literal text,
      not a tilde (R7-14).
 
-   Non-ASCII bytes are not plain. argv[0] must not contain `=` (this covers `NAME=value` and `NAME+=value`). A
+   Non-ASCII bytes are not plain. argv[0] must not contain `=` (this covers `NAME=value` and `NAME+=value`), and
+   must not start with `%` (amended in phase 3: bash runs `fg %1` for a command word `%1`; this applies to argv[0]
+   only, so `echo %1` is an ordinary argument). A
    redirection target starting with `/dev/tcp/` or `/dev/udp/` is not plain (bash opens a network connection;
    R5-05). These rules make `#`, `$`, backticks, globs (`*`, `?`, `[`; the command `[` and its final `]`
    excepted), braces and unquoted backslashes non-plain without listing them. Plain is necessary, not
@@ -1037,7 +1039,10 @@ redirections, not to prove that nothing writes (B4 re-scoped). The result `p` ha
   - any `--with-decryption`; any `aws secretsmanager` call; any aws operation whose name contains `secret`,
     `password`, `token`, `credential` or `access-details` (`ecr get-login-password`, `sts get-session-token`, `sso
     get-role-credentials`, `lightsail get-instance-access-details`, …); `terraform output`, `terraform show -json`,
-    `terraform state pull`; `kubectl get|describe secret*` (UD-5); `gh auth status --show-token` or `-t`;
+    `terraform state pull`; `kubectl get|describe secret*` (UD-5; amended in phase 3: also `get|describe` with a
+    manifest selector `-f`/`-k`/`-R` or their long forms, any kubectl `--raw` (the URI is decoded server-side),
+    `--flatten`, `--template`, and an `-o`/`--output` value other than `json`, `yaml`, `wide`, `name` or an
+    inline `custom-columns=`, `jsonpath=`, `jsonpath-as-json=`, `go-template=`, `template=`); `gh auth status --show-token` or `-t`;
   - any input redirection target, for every command class including `allow_shell` commands, for which `in_roots`
     is false; checked before any command-specific operand handling (R6-06);
   - any **path** for which `in_roots` is false (`cat ~/.aws/credentials` → caller). Paths are, per command class:
@@ -1084,6 +1089,17 @@ redirections, not to prove that nothing writes (B4 re-scoped). The result `p` ha
     `aws s3 cp s3://… -`, `aws sts get-caller-identity`, `aws logs filter-log-events|get-log-events`; `terraform
     show|validate|version|state list|state show` (not `show -json`, which is `sensitive`). kubectl has no known
     reads (UD-5).
+  - **aws flags (amended in phase 3):** a global-option allowlist (`--profile --region --output --query
+    --no-cli-pager --color --no-paginate --page-size --max-items --starting-token --cli-read-timeout
+    --cli-connect-timeout --cli-binary-format`); parameters of the `describe-*|get-*|list-*` operations accepted by
+    name shape (`--[a-z0-9]+(-[a-z0-9]+)*`), except a name equal to or a prefix of a non-allowlisted global
+    (`--endpoint-url --no-verify-ssl --ca-bundle --debug --no-sign-request --cli-auto-prompt --cli-input-json
+    --cli-input-yaml --generate-cli-skeleton --version`) or of `--with-decryption`; positive option tables with
+    arities for `s3 ls`, `s3 cp`, `sts get-caller-identity` and `logs filter-log-events|get-log-events`, each with
+    its operand count (`--` ends options only there). A table per operation is not feasible for operations defined
+    by verb pattern. Any argument containing `file://`, `fileb://` or shorthand `@=` makes an aws segment not a known
+    read and `sensitive` (aws expands `~` and `$VAR` in parameter files and loads them mid-value), in-root files
+    included; `s3api get-object` and `s3api get-object-torrent` (an outfile operand) are not known reads.
 - **`allow_hit(seg)`** (`--allow-shell`): the segment is plain and not `opaque`, argv[0] passes the same `qualified`
   check (a relative qualified argv[0] never hits; R9-02), its argv (skip-listed options skipped) starts with an
   `--allow-shell` rule's tokens (R3-02), and, if the segment invokes a command or subcommand with a built-in rule,
@@ -1108,7 +1124,7 @@ order written; `text` is the raw command text and `p = parse_shell(text)`.
 | `decide_shell_auto(text)` | `deny_hit` or `self_control` → deny; a `cd`/`pushd`/`popd` outside the tracked prefix → judge (R9-01); `p` decidable and every segment `allow_hit` and `plain_outputs` → approve; else → judge |
 | `decide_shell_all(text)` | `deny_hit` → deny; else → approve (no `self_control`, UD-3) |
 | `decide_bash_input(level, text)` (`write_bash`, R5-08) | `read`: `decide_shell_read(text)`; `auto`: `deny_hit` or `self_control` → deny, else → judge; `all`: `deny_hit` → deny, else → approve |
-| `decide_path_read(args)` | every path in `path` and `paths` (a string or a list) has `path_in_roots(path, working_directory)` (literal, no plain-word rule, after the adapter's single `~` expansion; R6-07, R6-01, R8-06) → approve; else → caller |
+| `decide_path_read(args)` | every path in `path` and `paths` (a string or a list) has `path_in_roots(path, working_directory)` (literal, no plain-word rule, after the adapter's single `~` expansion; R6-07, R6-01, R8-06) → approve; else → caller. Amended in phase 3: a `glob` pattern must fit a grammar, else → caller. Model: the glob engine never yields `.` or `..` from a wildcard or a class (it walks directory entries, or protects a leading dot), so after the first wildcard only an explicit dot can traverse. Grammar: the alphabet is `\w @ + , % = . / * ? [ ] { } -` and space (no `~`, `\`, extglob, negation or POSIX classes); a pattern longer than 4096 characters or with braces nested deeper than 16 levels → caller; braces are expanded first (nested; unbalanced, single-alternative, range (`..`), a 65th alternative or more than 64 expansions → caller); per expansion, the components before the first `*`, `?` or `[` are the static prefix, resolved and checked with `path_in_roots` under every search directory (each `path`/`paths` entry, else the cwd; an absolute prefix as is); every later component is `**` or a sequence of safe literals, `*`, `?`, non-negated classes whose `-` is first, last or between two alphanumerics (so no range reaches `.` or `/`), and `.`, where a leading `.` must be followed by a safe literal (not for `grep`/`rg`, whose pattern is a regex); `view` and a typed `read` without a string `path` → caller |
 
 Unknown commands, data-out tools (`curl`, `wget`, `nc`, `ssh`, `scp`, `rsync`), opaque commands, AWS operations
 that are neither known reads nor known mutations (`dynamodb query`, `s3api head-object`, `logs start-query`),
@@ -1319,6 +1335,7 @@ Also changed by distribution: commands are bare names on PATH, and policies are 
 | The judge approves what the brief names | Accepted trade-off (§1 Auto level); `--deny-shell` for hard limits; `read` for investigation |
 | The assisted API changes or disappears | Pinned CLI and start-up gate; A1 re-run in the upgrade checklist; without an assessment `auto` sends every call to the caller |
 | A caller never answers an approval or question | Our timeouts (A9: the runtime waits indefinitely), each counted against `--timeout`; deny or fallback answer |
+| aws options are open-ended (hundreds of operation parameters) | Phase 3 amendment to §4 `known_read`: allowlisted globals, operation parameters accepted by name shape with collisions against the dangerous globals (and `--with-decryption` prefixes) rejected, positive tables only for the operations listed by name; aws itself rejects unknown options. Residual: a pattern operation with an `outfile` operand other than `s3api get-object` and `s3api get-object-torrent` writes a file; the read sandbox confines the write |
 | Secret-returning operations that `sensitive` does not name (R6-05) | The operation-name list is best effort over large APIs (fragments plus a short list: `terraform show -json`, `state pull`, `kubectl get secret*`, `access-details`); unknown commands go to the caller anyway; fixtures for the listed cases |
 | Git data outside the roots (linked worktrees, alternates) must be readable for git (R6-02) | Host-side git grants go into `readonlyPaths` only, never into the `in_roots` roots; direct reads of them go to the caller; recorded in `sandbox_git_grants` |
 | A sandboxed run on a host whose sandbox lacks a needed feature (UD-6) | `get_host_support()` check; `read` and `--sandbox` runs refuse to start (`sandbox_unsupported`, exit 2), never run unsandboxed; macOS only in 1.0 (R7-11) |
