@@ -37,7 +37,7 @@ REQUIRED = {
 }
 OWN = ("copilot_delegate.decision", "copilot_delegate.usage", "copilot_delegate.send", "copilot_delegate.followup",
        "copilot_delegate.control", "copilot_delegate.question", "copilot_delegate.approval",
-       "copilot_delegate.engine_error")
+       "copilot_delegate.engine_error", "copilot_delegate.mode")
 WORDS = ["lorem", "ipsum", "dolor", "sit", "amet", "consectetur", "adipiscing", "elit", "sed", "do", "eiusmod",
          "tempor", "incididunt", "ut", "labore", "et", "dolore", "magna", "aliqua"]
 CONTENT_FILTER = "The model returned no content because the response was blocked by content filtering"

@@ -277,7 +277,7 @@ class SdkRuns(SdkRunEnv):
         repo = self.repo()
         code, s = self.run_sdk("--tools", "read", "--sandbox", cwd=repo)
         self.assertEqual((code, s["state"]), (0, "done"), s)
-        self.assertFalse(self.meta(s)["options"]["sandbox"])
+        self.assertTrue(self.meta(s)["options"]["sandbox"])  # recorded as given, for pinning and resume
         self.assertFalse(os.path.exists(os.path.join(s["run_dir"], "git-config.json")))
         sb = self.create_params()[0]["permissions"]["sandbox"]
         self.assertEqual(sb["userPolicy"]["filesystem"]["readonlyPaths"][0], repo)
@@ -306,7 +306,7 @@ class SdkOptions(SdkRunEnv):
     def test_levels_and_options_this_release_refuses(self):
         for argv, text in ((("--tools", "auto"), "0.10.0"), (("--tools", "edit"), "not a level"),
                            (("--tools", "all", "--allow-shell", "x"), "not valid with --tools all"),
-                           (("--session", "s"), "0.6.0"), (("--isolate",), "0.7.0"),
+                           (("--isolate",), "0.7.0"), (("--session", "s", "--isolate"), "0.7.0"),
                            (("--tools", "all", "--deny-path", "/x"), "--deny-path")):
             code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp, *argv)
             self.assertEqual(code, cd.EXIT_USAGE, argv)

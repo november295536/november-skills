@@ -3,6 +3,32 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 0.6.0
+
+SDK engine, phase 5: follow-ups, `--session` and `resume` on `--engine sdk`. The CLI engine stays the default and is
+unchanged.
+
+- `run --session NAME` works on the SDK engine. Every turn after the first resumes the session's conversation in a
+  new runtime with the turn's own options, all passed again (`context_tier` only with `--long-context`); the
+  supervisor exits between turns. A turn that saved no conversation (a start-up gate, an unknown model, or a session
+  created but never sent to) is not adopted, so the next turn starts a new one.
+- `resume RUN_ID` works on the SDK engine (`--engine sdk` or `COPILOT_DELEGATE_ENGINE=sdk`) for runs of either engine,
+  so a CLI-engine conversation can be continued on the SDK engine. Resume runs on the engine you choose, whatever
+  engine recorded the run; options that engine cannot run are refused (exit 3): a `--tools edit` record on the SDK
+  engine (until 0.10.0), `--isolate` on the SDK engine (until 0.7.0), and `--tools read` with `--allow-shell` on the
+  CLI engine.
+- On resume the permission mode a resumed history may restore (`allow-all`, `assisted`) is cleared and the level's
+  mode is set again; the run fails with `engine_mismatch` (exit 2) if the runtime does not report it. Pending work of
+  the last run is never continued.
+- The automatic follow-up now runs on the SDK engine, in the same live session, under the CLI engine's rules (empty
+  answer, no changed files, at least 60 s of the timeout left; `--no-followup` turns it off).
+  A sandboxed run's check runs no git on the host: its changes count as unknown, and the follow-up is sent.
+- A restored git config that the run replaced with a link is removed and written anew, never through the link.
+- Usage is sampled after create or resume, at every idle, before the follow-up and before an abort; each run's
+  `premium_requests` is its high-water mark minus its own baseline (the runtime's total includes earlier runs of the
+  conversation). A session's `premium_total` adds each SDK turn's usage.
+- Still not on the SDK engine (exit 3): `--tools auto` (0.10.0), `--isolate` (0.7.0).
+
 ## 0.5.0
 
 SDK engine, phase 4b: one run end to end on `--engine sdk` (or `COPILOT_DELEGATE_ENGINE=sdk`) at `--tools read` and

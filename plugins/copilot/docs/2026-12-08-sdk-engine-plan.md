@@ -625,7 +625,8 @@ The supervisor's recorder is a raw `session.event` tap installed after `client.s
 are recorded (M10). It writes every non-delta event as one line of `<run_dir>/events.jsonl` (X2), taken from the
 wire before the SDK parses it (V7: `event.to_dict()` is lossy and `get_raw_events()` lacks the ephemeral events;
 §5 "Phase 4a outcomes"), plus its own `copilot_delegate.*` records
-(decisions, usage samples, control commands, questions, approvals, follow-up marker, engine errors).
+(decisions, usage samples, control commands, questions, approvals, follow-up marker, engine errors, warnings,
+the permission mode applied on create and resume).
 Resumed history is not replayed into the answer (phase 5 test). `finalize` stays file-driven, so `settle` can
 still write a summary after a lost supervisor. `lib/sdk_events.py` holds `analyse_sdk(events)` and
 `decide_state_sdk(...)`.
@@ -638,7 +639,7 @@ still write a summary after a lost supervisor. `lib/sdk_events.py` holds `analys
 | `denied`, `auto_decisions` | `copilot_delegate.decision` records + `tool.execution_complete` with `error.code == "denied"` |
 | `subagents` | `subagent.started` (`agentName`, `model`, `modelSelectionSource`), `subagent.completed` (`totalToolCalls`), `subagent.failed`, keyed by `toolCallId` |
 | `disabled_tools` | `session.info` "Disabled tools: …" (emitted by 1.0.122, phase 4b), else the names removed by the level |
-| `premium_requests` | `session.rpc.usage.get_metrics().total_premium_request_cost`, sampled after create/resume (baseline), at every `session.idle`, before a follow-up and before abort; each sample is appended to `events.jsonl`. The run's value is the high-water mark (the maximum valid sample) minus the baseline. It is `0` when the run provably ended before any `session.send` (gates, invalid model or effort), and `null` with a warning when work happened but was not measured, including a missing baseline after create/resume (M11, R2-20, R3-19). **Verify in phase 5** subagent, follow-up and resumed-start values |
+| `premium_requests` | `session.rpc.usage.get_metrics().total_premium_request_cost`, sampled after create/resume (baseline), at every `session.idle`, before a follow-up and before abort; each sample is appended to `events.jsonl`. The run's value is the high-water mark (the maximum valid sample) minus the baseline. It is `0` when the run provably ended before any `session.send` (gates, invalid model or effort), and `null` with a warning when work happened but was not measured, including a missing baseline after create/resume (M11, R2-20, R3-19). Phase 5: the metric is the conversation's total, restored on resume (a resumed baseline is the earlier runs' total), so the delta is each run's own; the follow-up adds to the same session's total. Subagent calls add none of their own (initiator `sub-agent`; §5 Phase 5 outcomes) |
 | "has a result" | a non-aborted `session.idle` after the last accepted message |
 | `aborted` | `session.idle` with `aborted: true`, or an `abort` event; `stop` and timeout come from the supervisor's flags |
 | `invalid_request` (exit 3) | model not in `client.list_models()` (checked before `create_session`; skipped with a warning if the list call fails); `create_session` raising the unsupported-effort JSON-RPC error; `session.error` with `errorType: "query"` whose message matches `Model "…" is not available` (arrives before any model call; G7; any other `session.error` is `copilot_error`) |
@@ -649,7 +650,7 @@ still write a summary after a lost supervisor. `lib/sdk_events.py` holds `analys
 | `error` | `session.error` messages + the tail of `stderr.log` |
 | `followup` | `FOLLOWUP_PROMPT` sent on the same live session; marker and rules (`wants_followup`, 60 s minimum) unchanged |
 | `session_uuid` | `create_session(session_id=uuid)`; the engine fails the run if `session.session_id` differs, so `foreign_sessions` applies to CLI-engine runs only |
-| session adoption (`finish_session`) | existence of `home/session-state/<uuid>/` (**verify in phase 5**) |
+| session adoption (`finish_session`) | existence of `home/session-state/<uuid>/events.jsonl` (phase 5: the runtime makes the directory at create and writes `events.jsonl` only at the first send; resuming before that fails with "Session not found") |
 
 `events.jsonl` is compressed to `events.jsonl.xz` at run end. Streaming deltas go only to `progress.json`.
 
@@ -1423,6 +1424,49 @@ phase 4b.
   (C11), where resume and its `Resumes` class arrive. The summary's `events_file` is the event stream: compressed
   right after the summary is written, it is then at `events_file` + `.xz` if the named file is gone; summaries read
   afterwards (`result`) name `events.jsonl.xz`, and the raw path stays named if compression fails (R2-1).
+
+**Phase 5 outcomes (0.6.0; live on runtime 1.0.122, macOS, SDK 2.0.9, `claude-haiku-4.5`, `--subagents off`):**
+
+- **Mode results on resume (§1 Migration):** after `resume_session` the restored mode was `manual`;
+  `clear_resume_escalation()` returned success; `set_mode(manual)` returned `{mode: manual, success: true}`; `get_mode()`
+  reported `manual`. The engine records this as one `copilot_delegate.mode` record (`{on: resume, restored, cleared,
+  mode, success, reported}`; on create `{on: create, mode, success}`). Checks: `read` and `all` need `manual` with
+  success (else `engine_mismatch`); at `auto`, `allow-all` is `engine_mismatch` and any other non-`assisted` mode a
+  warning. `all` is held to `manual` like create (the §1 text names only `read` and `auto`).
+- **History replay:** none. A resume emits `session.resume` (with `eventCount`) and the session's configuration
+  events, never the earlier turns' events; each run's `events.jsonl` holds only its own turn. The fake can replay
+  history (`resume_history`) to test that the answer boundary still excludes it.
+- **Usage samples:** `get_metrics().total_premium_request_cost` is the conversation's total and survives resume: a
+  resumed run's baseline was the earlier runs' total (0.33 → 0.66 → 0.99 over three `--session` turns; 0.33 → 0.66 on
+  a CLI-engine conversation resumed on the SDK engine). Each run's value is its own high-water mark minus its own
+  baseline (0.33 each), rounded to 6 decimals (the runtime's floats otherwise give 0.32999…). A follow-up's sample
+  before it equals the first turn's idle sample, and the follow-up adds to the same total (0 → 0.33 → 0.33 → 0.66:
+  `premium_requests` 0.66). One `--subagents on` run (`explore`, inherited model, one tool call) made four model
+  calls, each `assistant.usage` with `cost: 0.33`, but only the user-initiated one counts: the subagent's
+  (`initiator: sub-agent`) and the main agent's follow-on (`agent`) calls add no premium requests; the runtime's
+  checkpoint and `get_metrics()` both said 0.33, and so did `premium_requests`.
+- **Session adoption (R4-09):** the runtime makes `home/session-state/<uuid>/` at `create_session`, before any send,
+  and writes `events.jsonl` there at the first send; `resume_session` on a directory without it fails ("Failed to
+  load session events: Session not found"). Adoption and `resume` therefore check `events.jsonl` for SDK-engine
+  records (`conversation_saved`); CLI-engine records keep the directory check.
+- **Resume payload (C11, R5-14):** `session.resume` carries `skills.enabled: false`, `extensions.enabled: false`,
+  top-level `enableConfigDiscovery: false`, `continuePendingWork: false`, no `permissionMode`, the sandbox at `read`,
+  and `inference.contextTier` only with `--long-context` (`test_sdk_sessions`). `skip_custom_instructions` reaches
+  the runtime through the SDK's `session.options.update` after resume, as after create.
+- **CLI-engine conversations (AC-E7):** a `copilot -p` run (with `--no-instructions`, an `AGENTS.md` sentinel in the
+  repository) resumed on the SDK engine recalled turn 1, did not apply `AGENTS.md`, ran under the `read` sandbox and
+  policy (a write request ended in a denial, no file), and wrote `resumed: true` with the same `session_uuid`.
+- **Engine of a resume:** the current engine (flag, `COPILOT_DELEGATE_ENGINE`, default), whatever engine recorded the
+  run. Options the target engine cannot run exit 3 before any run is made: a legacy `edit` record on the SDK engine
+  ("needs 0.10.0", R3-09), `--isolate` on the SDK engine (0.7.0), and `read` with `--allow-shell` on the CLI engine.
+- **Follow-up:** sent on the same live session with the CLI engine's rules (decided after the first turn's idle from
+  `events.jsonl` and, unless the run is sandboxed, a snapshot; a sandboxed run's changes count as unknown, so no
+  host-side git runs while a process it left behind may still change the repo); a stop or the deadline ends the run
+  only when a follow-up is wanted; a skipped one is recorded as `copilot_delegate.followup` with `skipped`, so `settle`
+  reproduces `followup.skipped`. Live: an empty first turn got the follow-up and `followup.answered: true`.
+- **Test locations:** `tests/test_sdk_sessions.py` (`SdkSessions`, `SdkFollowups`, `SdkResumes`), the SDK
+  counterparts of `test_lifecycle`'s `Sessions`, `Followups` and `Resumes` (isolate cases arrive with phase 6); the
+  resume mode calls and `continue_pending_work` in `test_sdk_contract.py`.
 
 ## 6. Documented parity changes
 

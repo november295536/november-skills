@@ -42,6 +42,22 @@ class Wrappers(unittest.TestCase):
         self.assertFalse(out["start_fails_called"])
 
 
+class FollowupHalt(unittest.TestCase):
+    def setUp(self):
+        require_sdk(self)
+
+    def test_a_stop_or_the_deadline_counts_only_when_a_followup_is_wanted(self):
+        cases = [{"verdict": None, "late": True, "stop": False}, {"verdict": None, "late": False, "stop": True},
+                 {"verdict": "send", "late": True, "stop": False}, {"verdict": "send", "late": False, "stop": True},
+                 {"verdict": "insufficient time", "late": True, "stop": False},
+                 {"verdict": "send", "late": False, "stop": False}]
+        out = probe("followup_halt", {"cases": cases})
+        self.assertEqual([o["halt"] for o in out], [None, None, "timeout", "stop", "timeout", None])
+        self.assertEqual([o["calls"] for o in out[:5]], [[]] * 5)
+        self.assertEqual(out[5]["calls"], [["sample", "followup"], ["own", cd.sdk_events.FOLLOWUP,
+                                                                     {"reason": "no_answer"}], ["turn", "followup"]])
+
+
 class Recorder(unittest.TestCase):
     def setUp(self):
         require_sdk(self)

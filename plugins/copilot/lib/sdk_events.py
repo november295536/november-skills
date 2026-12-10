@@ -18,11 +18,12 @@ CONTENT_FILTER = "The model returned no content because the response was blocked
 DECISION = "copilot_delegate.decision"      # {tool, target, stage, verdict, reason, judge, agent_id, tool_call_id}
 USAGE = "copilot_delegate.usage"            # {stage: baseline|idle|followup|abort|end, value: number|null, error}
 SEND = "copilot_delegate.send"              # written before every session.send: {kind, request_id}
-FOLLOWUP = "copilot_delegate.followup"      # {reason}, as the CLI engine's marker
+FOLLOWUP = "copilot_delegate.followup"      # {reason[, skipped]}: before the follow-up is sent, or why it was not
 CONTROL = "copilot_delegate.control"        # {request_id (required), type, mode, at, dropped, accepted, continues}
 QUESTION = "copilot_delegate.question"      # {id, text, choices, allow_freeform, deadline, answer, answered_by}
 APPROVAL = "copilot_delegate.approval"      # {id, tool_call_id, tool, target, ..., resolution}
 ENGINE_ERROR = "copilot_delegate.engine_error"  # {reason: a failure_reason or null, message}
+MODE = "copilot_delegate.mode"              # {on: create|resume, mode, success[, cleared, reported]}: as applied
 WARNING = "copilot_delegate.warning"        # {message}: a summary warning from the engine
 UNREADABLE = "copilot_delegate.unreadable"  # a line of events.jsonl that is not a JSON object (a torn write)
 
@@ -109,7 +110,8 @@ def premium(samples, sent, free):
     elif not later:
         value, why = None, "no usage sample after the work started"
     else:
-        return max(0, max(later + [base["value"]]) - base["value"]), None
+        # Rounded: the runtime's totals are floats (0.99 - 0.66 is not 0.33).
+        return round(max(0, max(later + [base["value"]]) - base["value"]), 6), None
     if free:
         return 0, None
     return value, f"premium_requests unknown: {why}"
@@ -135,7 +137,8 @@ def analyse_sdk(events, tools=None, removed_tools=()):
     a = {"has_result": False, "aborted": False, "interrupted": False, "interrupt_ends": False, "messages": [],
          "answer": "", "models": [], "tool_calls": 0, "commands": [], "denied": [], "auto_decisions": [],
          "subagents": {}, "disabled_tools": None, "errors": [], "invalid_request": False, "gate_failure": None,
-         "content_filtered": False, "premium_total": None, "followup": None, "questions": [], "control": [],
+         "content_filtered": False, "premium_total": None, "followup": None, "followup_skipped": None,
+         "questions": [], "control": [],
          "turns": 0, "sent": False, "warnings": []}
     starts, denied_ids = {}, {}  # denied_ids: tool_call_id -> entry
     queued, settled = {}, set()  # queued: request_id -> mode, owed a result; settled: ids sent or dropped
@@ -164,6 +167,8 @@ def analyse_sdk(events, tools=None, removed_tools=()):
             if rid is not None:
                 queued.pop(rid, None)
                 settled.add(rid)
+        elif t == FOLLOWUP and d.get("skipped"):
+            a["followup_skipped"] = d["skipped"]
         elif t == FOLLOWUP:
             a["followup"], last_tool = d, i
         elif t == "assistant.message" and main:
@@ -362,7 +367,7 @@ def tail(events, since=0):
             parts = (d.get("request_id"), "dropped") if d.get("dropped") else (d.get("type"), d.get("request_id"))
             kind, text = "control", " ".join(str(x) for x in parts if x is not None)
         elif t == FOLLOWUP:
-            kind, text = "followup", str(d.get("reason"))
+            kind, text = "followup", str(d.get("reason")) + (f" (skipped: {d['skipped']})" if d.get("skipped") else "")
         elif t == ENGINE_ERROR:
             kind, text = "error", _short(d.get("message") or d.get("reason") or "")
         if kind and n >= since:

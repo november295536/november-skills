@@ -148,8 +148,48 @@ def supervise_hook(arg):
     return {"result": result, "elapsed": time.monotonic() - start}
 
 
+def followup_halt(arg):
+    """sdk_engine.followup with a check that returns after the deadline passed (or with a stop wanted): which calls
+    and records follow, and whether it halts."""
+    calls = []
+
+    async def sample(session, rec, stage, gt=None):
+        calls.append(["sample", stage])
+
+    async def turn(session, rec, state, stage, prompt, kind, gt):
+        calls.append(["turn", kind])
+
+    sdk_engine.sample, sdk_engine.turn = sample, turn
+    out = []
+    for case in arg["cases"]:
+        calls.clear()
+        req = {"deadline": time.time() + 3600, "followup_min": 0, "followup_prompt": "p"}
+
+        class Rec:
+            @staticmethod
+            def own(kind, data):
+                calls.append(["own", kind, data])
+
+        class Host:
+            @staticmethod
+            def followup_check():
+                req["deadline"] = time.time() - 1 if case["late"] else req["deadline"]
+                return case["verdict"]
+
+            stop_wanted = staticmethod(lambda: case["stop"])
+
+        try:
+            asyncio.run(sdk_engine.followup(None, Rec(), {}, ["x"], req, Host(), 1))
+            halt = None
+        except sdk_engine.Halt as e:
+            halt = str(e)
+        out.append({"halt": halt, "calls": list(calls)})
+    return out
+
+
 CHECKS = {"hooks": lambda a: asyncio.run(hooks(a)), "recorder": recorder, "parse": parse,
-          "options": lambda a: asyncio.run(options(a)), "supervise_hook": supervise_hook}
+          "options": lambda a: asyncio.run(options(a)), "supervise_hook": supervise_hook,
+          "followup_halt": followup_halt}
 
 if __name__ == "__main__":
     print(json.dumps(CHECKS[sys.argv[2]](json.load(sys.stdin)), default=str))

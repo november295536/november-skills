@@ -60,6 +60,16 @@ req = {"level": "read", "model": "m", "cwd": "/", "effort": "high", "long_contex
 nothing = lambda *_: None
 create = sdk_engine.session_options(req, nothing, nothing)
 resume = sdk_engine.session_options(req, nothing, nothing, resume=True)
+# The resume path's mode calls (plan §1 Migration).
+from copilot.rpc import PermissionsSetModeRequest
+from copilot.session_events import PermissionMode
+from copilot._generated.rpc import PermissionsApi
+out["mode_api"] = {"methods": {m: inspect.iscoroutinefunction(getattr(PermissionsApi, m, None))
+                               for m in ("clear_resume_escalation", "set_mode", "get_mode")},
+                   "modes": sorted(m.value for m in PermissionMode),
+                   "set_request": PermissionsSetModeRequest(mode=PermissionMode("manual")).to_dict(),
+                   "continue_pending_work": "continue_pending_work" in inspect.signature(
+                       CopilotClient.resume_session).parameters}
 out["options"] = {"create": sorted(create), "resume": sorted(resume),
                   "create_params": sorted(inspect.signature(CopilotClient.create_session).parameters),
                   "resume_params": sorted(inspect.signature(CopilotClient.resume_session).parameters),
@@ -71,7 +81,9 @@ print(json.dumps(out))
 FAKE_METHODS = ["connect", "ping", "status.get", "auth.getStatus", "models.list", "runtime.shutdown",
                 "sandbox.getHostSupport", "session.create", "session.options.update", "session.usage.getMetrics",
                 "session.send", "session.abort", "session.detach",
-                "session.permissions.handlePendingPermissionRequest",
+                "session.permissions.handlePendingPermissionRequest", "session.resume",
+                "session.permissions.clearResumeEscalation", "session.permissions.setMode",
+                "session.permissions.getMode",
                 # what the fake sends: a server request and the event notification
                 "hooks.invoke", "session.event"]
 
@@ -123,6 +135,13 @@ class Contract(unittest.TestCase):
     def test_the_recorders_raw_tap_exists(self):
         self.assertEqual(self.got["raw_tap"], {"handle_notification": True, "set_handler": True,
                                                "client_is_jsonrpc": True})
+
+    def test_the_resume_mode_calls(self):
+        m = self.got["mode_api"]
+        self.assertEqual(m["methods"], dict.fromkeys(("clear_resume_escalation", "set_mode", "get_mode"), True))
+        self.assertEqual(m["modes"], ["allow-all", "assisted", "manual"])
+        self.assertEqual(m["set_request"], {"mode": "manual"})
+        self.assertTrue(m["continue_pending_work"])
 
     def test_session_options_match_both_signatures(self):
         o = self.got["options"]

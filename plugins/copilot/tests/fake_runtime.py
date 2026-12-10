@@ -13,7 +13,16 @@ pid, session) and every request to scenario["record"], and answers from the scen
   host_support              the `sandbox.getHostSupport` result (default: the macOS 1.0.122 answer), or "error"
   create_error              session.create fails with this JSON-RPC error message
   mode_result               session.create's permissionModeResult (default: the requested mode, success)
-  usage                     successive `session.usage.getMetrics` totals (the last repeats; default [0, 1]), "error"
+  resume_error              session.resume fails with this JSON-RPC error message (also, as with the real runtime,
+                            when the conversation has no saved events.jsonl)
+  restored_mode             the permission mode a resumed history restores (default manual)
+  resume_history            session events emitted on resume before the resume event (a runtime that replays)
+  clear_result, set_mode_result, get_mode
+                            the answers of session.permissions.clearResumeEscalation / setMode / getMode (default:
+                            success; setMode applies the requested mode; getMode reports the current one)
+  turns                     one turn per session.send, in order (the last repeats); `turn` is the single default
+  usage                     successive `session.usage.getMetrics` totals (the last repeats; default [0, 1]; an
+                            "error" entry fails that call), or "error" for every call
   turn                      what session.send does, step by step (default: one answer):
       {"event": {"type", "data", ...}}  a session event for the session (id, timestamp, parentId added); the event
                                         as sent is recorded as {"sent_event": ...}
@@ -26,9 +35,14 @@ pid, session) and every request to scenario["record"], and answers from the scen
                                         the hook said ask, then the typed request ("typed": its fields, default a
                                         shell request for bash); approved, it runs (`effect`: a file it creates)
       {"wait": SECONDS}                 keep serving requests (an abort ends the turn aborted)
+      {"append": {"path", "text"}}      append text to a file (a run changing the repository's git config)
+      {"run_file": NAME}                create NAME beside COPILOT_HOME (an unnamed run's run dir: stop-requested)
       {"exit": CODE}                    the runtime crashes
       {"no_idle": true}                 the turn never ends
-    and the turn then emits session.idle. Every hook and permission answer is recorded as {"answer": ...}."""
+    and the turn then emits session.idle. Every hook and permission answer is recorded as {"answer": ...}.
+
+Like the pinned runtime, the session's state directory COPILOT_HOME/session-state/<id>/ appears on create, and its
+events.jsonl (here one {"prompt"} line per message) on the first send."""
 
 import json
 import os
@@ -102,6 +116,8 @@ class Fake:
         self.next_id = 1
         self.last_event = None
         self.abort = False
+        self.mode = None
+        self.sends = 0
 
     def record(self, entry):
         with open(self.sc["record"], "a") as f:
@@ -160,12 +176,38 @@ class Fake:
             if sc.get("create_error"):
                 raise LookupError(sc["create_error"])
             self.session, self.cwd = params.get("sessionId") or str(uuid.uuid4()), params.get("workingDirectory")
-            mode = (params.get("permissions") or {}).get("mode")
+            os.makedirs(self.state_dir(self.session), exist_ok=True)
+            mode = self.mode = (params.get("permissions") or {}).get("mode")
             self.event("session.start", {"sessionId": self.session, "version": 1, "producer": "copilot-agent",
                                          "copilotVersion": version, "startTime": stamp(),
                                          "selectedModel": params.get("model"), "remoteSteerable": False})
             return {"sessionId": self.session, "workspacePath": None, "capabilities": {},
                     "permissionModeResult": sc.get("mode_result", {"success": True, "mode": mode})}
+        if method == "session.resume":
+            sid = params.get("sessionId")
+            if sc.get("resume_error"):
+                raise LookupError(sc["resume_error"])
+            if not os.path.exists(os.path.join(self.state_dir(sid), "events.jsonl")):
+                raise LookupError(f"Failed to load session events: Session not found: {sid}")
+            self.session, self.cwd = sid, params.get("workingDirectory")
+            self.mode = sc.get("restored_mode", "manual")
+            for e in sc.get("resume_history", []):
+                e = dict(e)
+                self.event(e.pop("type"), e.pop("data", {}), **e)
+            self.event("session.resume", {"resumeTime": stamp(), "eventCount": 1, "selectedModel": params.get("model"),
+                                          "remoteSteerable": False})
+            return {"sessionId": sid, "workspacePath": None, "capabilities": {}}
+        if method == "session.permissions.clearResumeEscalation":
+            result = sc.get("clear_result", {"success": True})
+            if result.get("success") and self.mode in ("allow-all", "assisted"):
+                self.mode = "manual"
+            return result
+        if method == "session.permissions.setMode":
+            result = sc.get("set_mode_result", {"success": True, "mode": params.get("mode")})
+            self.mode = result["mode"]
+            return result
+        if method == "session.permissions.getMode":
+            return sc.get("get_mode", {"mode": self.mode})
         if method == "session.options.update":
             return {"success": True}
         if method == "session.usage.getMetrics":
@@ -174,6 +216,8 @@ class Fake:
                 raise LookupError("metrics unavailable")
             value = usage[min(self.usage_calls, len(usage) - 1)]
             self.usage_calls += 1
+            if value == "error":
+                raise LookupError("metrics unavailable")
             return {"totalPremiumRequestCost": value, "totalUserRequests": 1, "totalApiDurationMs": 0,
                     "lastCallInputTokens": 0, "lastCallOutputTokens": 0, "modelMetrics": {},
                     "sessionStartTime": stamp(),
@@ -188,6 +232,10 @@ class Fake:
         if method == "session.permissions.handlePendingPermissionRequest":
             return {"success": True}
         raise NotImplementedError(method)
+
+    @staticmethod
+    def state_dir(sid):
+        return os.path.join(os.environ["COPILOT_HOME"], "session-state", sid)
 
     # -- the session's side
 
@@ -255,9 +303,14 @@ class Fake:
 
     def turn(self, prompt):
         self.abort = False
+        with open(os.path.join(self.state_dir(self.session), "events.jsonl"), "a") as f:
+            f.write(json.dumps({"prompt": prompt}) + "\n")
+        turns = self.sc.get("turns") or [self.sc.get("turn", DEFAULT_TURN)]
+        steps = turns[min(self.sends, len(turns) - 1)]
+        self.sends += 1
         self.event("user.message", {"content": prompt, "source": "user"})
         try:
-            for step in self.sc.get("turn", DEFAULT_TURN):
+            for step in steps:
                 if self.abort:
                     raise Aborted
                 if "event" in step:
@@ -279,6 +332,11 @@ class Fake:
                     self.event("assistant.usage", {"model": self.sc.get("answer_model", "m1")})
                 elif "tool" in step:
                     self.tool(step["tool"])
+                elif "append" in step:
+                    with open(step["append"]["path"], "a") as f:
+                        f.write(step["append"]["text"])
+                elif "run_file" in step:
+                    open(os.path.join(os.path.dirname(os.environ["COPILOT_HOME"]), step["run_file"]), "w").close()
                 elif "wait" in step:
                     end = time.time() + step["wait"]
                     self.serve_until(lambda m: False, until=end)

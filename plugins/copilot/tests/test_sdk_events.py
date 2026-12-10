@@ -74,7 +74,7 @@ class Fixtures(unittest.TestCase):
 
     def test_sdk_events_carry_the_required_fields_of_their_type(self):
         own = {getattr(se, n) for n in ("DECISION", "USAGE", "SEND", "FOLLOWUP", "CONTROL", "QUESTION", "APPROVAL",
-                                       "ENGINE_ERROR")}
+                                       "ENGINE_ERROR", "MODE")}
         self.assertEqual(own, set(mk.OWN))
         for path in glob.glob(os.path.join(SDK_DIR, "*.jsonl")):
             for e in se.read_events(path):

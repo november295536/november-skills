@@ -450,8 +450,9 @@ def gate_error(rec, reason, message):
     rec.own(sdk_events.ENGINE_ERROR, {"reason": reason, "message": message})
 
 
-async def run_session(client, req, started, rec, state):
-    """Gates, the session and its turn; raises GateFailed for a start-up gate."""
+async def run_session(client, req, started, rec, state, host):
+    """Gates, the session (created, or resumed with its mode reset) and its turn, then the follow-up when the host
+    asks for one; raises GateFailed for a start-up gate."""
     stage = state["stage"]
     gt = req.get("gate_timeout") or GATE_TIMEOUT
     def on_started():
@@ -486,10 +487,16 @@ async def run_session(client, req, started, rec, state):
                         run_deadline=req["deadline"], on_decision=record_decision(rec))
     state["policy"] = pol
     rec.install(client)
-    stage[0] = "create"
+    options = session_options(req, make_handler(pol), make_hook(pol), resume=bool(req.get("resume")))
     try:
-        session = await asyncio.wait_for(client.create_session(
-            session_id=req["session_id"], **session_options(req, make_handler(pol), make_hook(pol))), gt)
+        if req.get("resume"):
+            stage[0] = "resume"
+            # The keyword exists only on resume: pending work of the last run is treated as interrupted.
+            session = await asyncio.wait_for(client.resume_session(req["session_id"], continue_pending_work=False,
+                                                                   **options), gt)
+        else:
+            stage[0] = "create"
+            session = await asyncio.wait_for(client.create_session(session_id=req["session_id"], **options), gt)
     except asyncio.TimeoutError:
         raise
     except Exception as e:
@@ -498,23 +505,104 @@ async def run_session(client, req, started, rec, state):
         raise
     state["session"] = session
     if session.session_id != req["session_id"]:
-        raise GateFailed("engine_mismatch", f"the runtime created session {session.session_id}, not "
-                                            f"{req['session_id']}")
-    result = session.permission_mode_result
-    want = MODES[req["level"]]
-    got = getattr(getattr(result, "mode", None), "value", getattr(result, "mode", None))
-    if result is None or not result.success or got != want:
-        raise GateFailed("engine_mismatch", f"the runtime did not apply permission mode {want} (it reports "
-                                            f"{got}, success {getattr(result, 'success', None)})")
+        raise GateFailed("engine_mismatch", f"the runtime {'resumed' if req.get('resume') else 'created'} session "
+                                            f"{session.session_id}, not {req['session_id']}")
+    if req.get("resume"):
+        stage[0] = "mode"
+        await asyncio.wait_for(resume_mode(session, req["level"], state["warnings"], rec), gt)
+    else:
+        result = session.permission_mode_result
+        rec.own(sdk_events.MODE, {"on": "create", "mode": mode_value(getattr(result, "mode", None)),
+                                  "success": getattr(result, "success", None)})
+        check_mode(req["level"], mode_value(getattr(result, "mode", None)), getattr(result, "success", None),
+                   state["warnings"])
     await sample(session, rec, "baseline", gt)
+    await turn(session, rec, state, stage, req["prompt"], "initial", gt)
+    if req.get("followup"):
+        await followup(session, rec, state, stage, req, host, gt)
+    stage[0] = "done"
+
+
+async def followup(session, rec, state, stage, req, host, gt):
+    """The follow-up after an empty first turn. A stop or the deadline counts only when one is wanted: a run whose
+    check found no need (an answer, or changed files) ends as its turn left it."""
+    stage[0] = "followup check"
+    verdict = await asyncio.to_thread(host.followup_check)
+    if verdict is None:
+        return
+    halt_check(req, host)
+    if verdict == "send":
+        await sample(session, rec, "followup")
+        # The check and the sample take time: decide again right before the (billable) send.
+        halt_check(req, host)
+        if req["deadline"] - time.time() < req["followup_min"]:
+            verdict = "insufficient time"
+    if verdict == "send":
+        rec.own(sdk_events.FOLLOWUP, {"reason": "no_answer"})
+        await turn(session, rec, state, stage, req["followup_prompt"], "followup", gt)
+    else:
+        rec.own(sdk_events.FOLLOWUP, {"reason": "no_answer", "skipped": verdict})
+
+
+def halt_check(req, host):
+    """A stop or the deadline seen between turns ends the run as the monitor would, not as an ended turn."""
+    if host.stop_wanted():
+        raise Halt("stop")
+    if time.time() > req["deadline"]:
+        raise Halt("timeout")
+
+
+async def turn(session, rec, state, stage, prompt, kind, gt):
+    """One message and its turn, up to the session's next main-agent idle; usage sampled after it."""
     stage[0] = "send"
-    rec.own(sdk_events.SEND, {"kind": "initial", "request_id": None})
+    rec.idle.clear()
+    rec.own(sdk_events.SEND, {"kind": kind, "request_id": None})
     state["sent"] = True
-    await asyncio.wait_for(session.send(req["prompt"]), gt)
-    stage[0] = "turn"
+    await asyncio.wait_for(session.send(prompt), gt)
+    stage[0] = "turn" if kind == "initial" else kind
     await rec.idle.wait()
     await sample(session, rec, "idle")
-    stage[0] = "done"
+
+
+def mode_value(mode):
+    return getattr(mode, "value", mode)
+
+
+def check_mode(level, got, success, warnings):
+    """The mode the runtime applied (plan §1 Migration): `read` and `all` need manual; at `auto`, allow-all fails
+    the run and any other mode than assisted only warns (every call then goes to the caller)."""
+    want = MODES[level]
+    if level == "auto":
+        if got == "allow-all":
+            raise GateFailed("engine_mismatch", "the runtime left the session in permission mode allow-all")
+        if got != want or success is False:
+            warnings.append(f"the runtime did not apply permission mode {want} (it reports {got}): every undecided "
+                            "call goes to the caller")
+        return
+    if got != want or success is not True:
+        raise GateFailed("engine_mismatch", f"the runtime did not apply permission mode {want} (it reports {got}, "
+                                            f"success {success})")
+
+
+async def resume_mode(session, level, warnings, rec):
+    """A resumed history may restore allow-all or assisted: clear that, set the level's mode, and check both results
+    and the mode the runtime then reports."""
+    from copilot.rpc import PermissionsSetModeRequest
+    from copilot.session_events import PermissionMode
+    perms = session.rpc.permissions
+    record = {"on": "resume", "restored": mode_value((await perms.get_mode()).mode)}
+    try:
+        record["cleared"] = (await perms.clear_resume_escalation()).success
+        if not record["cleared"]:
+            raise GateFailed("engine_mismatch", "the runtime did not clear the permissions the resumed history "
+                                                "restored")
+        result = await perms.set_mode(PermissionsSetModeRequest(mode=PermissionMode(MODES[level])))
+        record.update(mode=mode_value(result.mode), success=result.success)
+        check_mode(level, record["mode"], result.success, warnings)
+        record["reported"] = mode_value((await perms.get_mode()).mode)
+        check_mode(level, record["reported"], True, warnings)
+    finally:
+        rec.own(sdk_events.MODE, record)
 
 
 async def monitor(req, host, state):
@@ -557,8 +645,8 @@ async def end(client, session, req, rec, state, halted):
 
 async def supervise(req, host):
     """One run's session. `req`: everything the run needs (built by copilot_delegate.supervise_sdk). `host`: the
-    supervisor's callbacks (runtime_started(pid), stop_wanted(), alive(pid), poll()). Returns {stopped, timed_out}
-    and records everything else in events.jsonl."""
+    supervisor's callbacks (runtime_started(pid), stop_wanted(), alive(pid), poll(), and followup_check(): "send",
+    a reason to skip, or None). Returns {stopped, timed_out} and records everything else in events.jsonl."""
     rec = Recorder(req["events"], req["session_id"], req.get("progress"))
     state = {"stage": ["init"], "warnings": [], "sent": False}
     client = None
@@ -573,7 +661,7 @@ async def supervise(req, host):
             raise GateFailed("engine_mismatch", f"the engine's SDK is {copilot.__version__}; the pin is "
                                                 f"{req['pin']['sdk']}")
         client = make_client(req, env_file=req["env_file"])
-        body = asyncio.ensure_future(run_session(client, req, started, rec, state))
+        body = asyncio.ensure_future(run_session(client, req, started, rec, state, host))
         watch = asyncio.ensure_future(monitor(req, host, state))
         await asyncio.wait({body, watch}, return_when=asyncio.FIRST_COMPLETED)
         if not body.done():
@@ -593,7 +681,10 @@ async def supervise(req, host):
                 gate_error(rec, None, f"the Copilot runtime exited (at {state['stage'][0]})")
         else:
             watch.cancel()
-            body.result()
+            try:
+                body.result()
+            except Halt as h:
+                halted = h.why
     except GateFailed as e:
         gate_error(rec, e.reason, str(e))
     except asyncio.TimeoutError:

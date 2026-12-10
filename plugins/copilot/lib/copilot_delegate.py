@@ -13,6 +13,7 @@ import select
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -267,12 +268,7 @@ def resolve_options(args, engine="cli"):
     if engine == "sdk":
         check_sdk_options(opts)
     else:
-        if opts["tools"] not in ("read", "edit", "all"):
-            raise UsageError("--tools must be read, edit or all on the CLI engine (auto needs --engine sdk)")
-        if opts["allow_shell"] and opts["tools"] != "edit":
-            raise UsageError("--allow-shell is only valid with --tools edit")
-        if opts["deny_paths"] and not opts["sandbox"]:
-            raise UsageError("--deny-path is only valid with --sandbox")
+        check_cli_options(opts)
     check_env_names(opts["env"])
     opts["cwd"] = os.path.realpath(opts["cwd"] or os.getcwd())
     if not os.path.isdir(opts["cwd"]):
@@ -283,8 +279,23 @@ def resolve_options(args, engine="cli"):
     return opts
 
 
+def check_cli_options(opts):
+    """The CLI engine's levels and option combinations."""
+    if opts["tools"] not in ("read", "edit", "all"):
+        raise UsageError("--tools must be read, edit or all on the CLI engine (auto needs --engine sdk)")
+    if opts["allow_shell"] and opts["tools"] != "edit":
+        raise UsageError("--allow-shell is only valid with --tools edit")
+    if opts["deny_paths"] and not opts["sandbox"]:
+        raise UsageError("--deny-path is only valid with --sandbox")
+
+
+def read_sandboxed(meta):
+    """An SDK-engine `read` run: its own read sandbox applies and the recorded --sandbox adds nothing."""
+    return meta.get("engine") == "sdk" and meta["options"]["tools"] == "read"
+
+
 def check_sdk_options(opts):
-    """The SDK engine's levels and the options this release supports on it (plan §1 Migration, §5 phases 5-9)."""
+    """The SDK engine's levels and the options this release supports on it (plan §1 Migration, §5 phases 6-9)."""
     tools = opts["tools"]
     if tools == "auto":
         raise UsageError("--tools auto arrives in 0.10.0; use --tools read or all")
@@ -292,14 +303,10 @@ def check_sdk_options(opts):
         raise UsageError("--tools edit is not a level of the SDK engine; use --tools read or all")
     if tools not in ("read", "all"):
         raise UsageError("--tools must be read, auto or all")
-    if tools == "read":
-        opts["sandbox"] = False  # `read` is always sandboxed: --sandbox adds nothing (plan §3 New options)
     if opts["allow_shell"] and tools == "all":
         raise UsageError("--allow-shell is not valid with --tools all (every command may run there)")
     if opts["deny_paths"] and not (opts["sandbox"] or tools == "read"):
         raise UsageError("--deny-path is only valid with --sandbox or --tools read")
-    if opts["session"]:
-        raise UsageError("--session on the SDK engine needs 0.6.0")
     if opts["isolate"]:
         raise UsageError("--isolate on the SDK engine needs 0.7.0")
 
@@ -617,21 +624,37 @@ def save_git_config(toplevel, backup):
 
 
 def restore_git_config(backup):
-    changed = []
+    """Put back each saved config file; returns the warnings. A path the run replaced with a link or a non-file is
+    removed and written anew, never through the link."""
+    warnings = []
     for p, text in (read_json(backup) or {}).items():
-        current = None
-        if os.path.exists(p):
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            st = None
+        regular = st is not None and stat.S_ISREG(st.st_mode)
+        if regular:
             with open(p, "rb") as f:
-                current = f.read().decode("latin-1")
-        if current == text:
+                if f.read().decode("latin-1") == text:
+                    continue
+        elif st is None and text is None:
             continue
-        changed.append(p)
-        if text is None:
+        if st is not None and not regular:
+            if stat.S_ISDIR(st.st_mode):
+                warnings.append(f"Copilot replaced {p} with a directory; could not restore it")
+                continue
             os.unlink(p)
-        else:
-            with open(p, "wb") as f:
+            warnings.append(f"Copilot replaced {p} with a link or special file; removed it before reading the result")
+        if text is not None:
+            if regular:
+                os.unlink(p)
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            with os.fdopen(fd, "wb") as f:
                 f.write(text.encode("latin-1"))
-    return changed
+        elif regular:
+            os.unlink(p)
+        warnings.append(f"Copilot changed {p}; restored it before reading the result")
+    return warnings
 
 
 # --- processes -----------------------------------------------------------------------------------------------------
@@ -878,7 +901,7 @@ def restore_config_warnings(run_dir):
     backup = os.path.join(run_dir, "git-config.json")
     if not os.path.exists(backup):
         return []
-    return [f"Copilot changed {p}; restored it before reading the result" for p in restore_git_config(backup)]
+    return restore_git_config(backup)
 
 
 def finalize(run_dir, stopped=False, timed_out=False, lost=False, proc_exit=None, followup_skipped=None,
@@ -941,7 +964,7 @@ def finalize(run_dir, stopped=False, timed_out=False, lost=False, proc_exit=None
         "model_requested": requested, "models_used": a["models"] or None, "model_fallback": fallback,
         "effort": meta["options"]["effort"], "tools": meta["options"]["tools"],
         "disabled_tools": a["disabled_tools"],
-        "premium_requests": max(0, total - (meta.get("premium_before") or 0)) if total is not None else None,
+        "premium_requests": round(max(0, total - (meta.get("premium_before") or 0)), 6) if total is not None else None,
         "duration_s": round(time.time() - meta["created"], 1),
         "answer_file": os.path.join(run_dir, "answer.md"), "messages_file": os.path.join(run_dir, "messages.md"),
         "diff_file": diff_file, "apply_cmd": None, "undo_cmd": None, "pre_tree": pre, "post_tree": post_tree,
@@ -1014,8 +1037,16 @@ def finalize_sdk(run_dir, meta, sup, stopped, timed_out, lost, post_tree):
         warnings.append(f"{len(a['denied'])} tool call(s) denied")
     stderr_text = read_text(os.path.join(run_dir, "stderr.log")).strip()
     errors = a["errors"] + ([f"runtime stderr: {stderr_text[-800:]}"] if stderr_text and state != "done" else [])
+    followup = None
+    if a["followup"] is not None:
+        followup = {"attempted": True, "reason": a["followup"].get("reason"),
+                    "answered": state == "done" and bool(a["answer"].strip())}
+    elif a["followup_skipped"]:
+        followup = {"attempted": False, "reason": "no_answer", "skipped": a["followup_skipped"]}
+        warnings.append(f"no follow-up after the empty answer: {a['followup_skipped']} (less than "
+                        f"{followup_min_seconds():g} s of the timeout left)")
     summary = {
-        "run_id": meta["run_id"], "run_dir": run_dir, "state": state, "failure_reason": reason, "followup": None,
+        "run_id": meta["run_id"], "run_dir": run_dir, "state": state, "failure_reason": reason, "followup": followup,
         "error": errors[:5] or None, "model_requested": requested, "models_used": a["models"] or None,
         "model_fallback": fallback, "effort": o["effort"], "tools": o["tools"], "disabled_tools": a["disabled_tools"],
         "premium_requests": a["premium_total"], "duration_s": round(time.time() - meta["created"], 1),
@@ -1039,6 +1070,8 @@ def finalize_sdk(run_dir, meta, sup, stopped, timed_out, lost, post_tree):
         summary["apply_cmd"] = apply_cmd(meta["isolate_source"], diff_file)
     elif diff_file:
         summary["undo_cmd"] = apply_cmd(top, diff_file, reverse=True)
+    if meta.get("session"):
+        summary.update(finish_session(meta, summary, a, a["premium_total"]))
     write_json_atomic(os.path.join(run_dir, "summary.json"), summary)
     return summary
 
@@ -1092,13 +1125,18 @@ def finish_session(meta, summary, a, total):
     # conversation; a result naming another conversation proves nothing about this one), or when Copilot saved it and
     # the turn was not refused as invalid_request (a bad model or effort, which the next turn corrects). Once set,
     # uuid never changes, and every later turn resumes it.
-    own = [r for r in a["earlier_results"] + [a["result"]] if r is not None
+    # An SDK-engine turn has no result line: its saved conversation decides (the engine fails a run whose session id
+    # differs from the one it asked for).
+    own = [r for r in a.get("earlier_results", []) + [a.get("result")] if r is not None
            and r.get("sessionId") in (None, meta["session_uuid"])]
-    saved = summary["failure_reason"] != "invalid_request" and os.path.exists(conversation_state(meta))
+    saved = summary["failure_reason"] != "invalid_request" and conversation_saved(meta)
     if not sess.get("uuid") and (own or saved):
         sess["uuid"] = meta["session_uuid"]
     # Only the session's conversation's usage (analyse leaves out other conversations'), also from usage checkpoints
-    # without a result, so the next turn does not count it again. Never below the total this turn resumed from.
+    # without a result, so the next turn does not count it again. Never below the total this turn resumed from. An
+    # SDK-engine turn measures its own usage, which adds to the total.
+    if total is not None and meta.get("engine") == "sdk":
+        total = round(total + (meta.get("premium_before") or 0), 6)
     if total is not None and sess.get("uuid") == meta["session_uuid"]:
         sess["premium_total"] = max(total, meta.get("premium_before") or 0)
     if meta.get("isolate_source") and summary["post_tree"]:
@@ -1300,6 +1338,14 @@ def conversation_state(meta):
     return os.path.join(meta["home"], "session-state", meta["session_uuid"])
 
 
+def conversation_saved(meta):
+    """Whether the run's conversation can be continued. The SDK runtime makes the state directory when it creates the
+    session and writes events.jsonl there only once a message was sent; resuming it before fails ("Session not
+    found", phase 5)."""
+    path = conversation_state(meta)
+    return os.path.exists(os.path.join(path, "events.jsonl") if meta.get("engine") == "sdk" else path)
+
+
 def conversation_runs(uuid):
     """(run dir, run.json) of every run of an unnamed conversation: the run that started it and its resumes. A run.json
     names its conversation from its complete write on, and a session's turns never share an unnamed run's uuid."""
@@ -1320,8 +1366,6 @@ def resume_source(run_id):
     meta = read_json(os.path.join(rdir, "run.json")) or {}
     if unknown_format(meta):
         raise UsageError(f"run {run_id} was {unknown_format(meta)}")
-    if meta.get("engine") == "sdk":
-        raise UsageError(f"run {run_id} ran on the SDK engine: resuming it needs 0.6.0")
     if meta.get("session"):
         raise UsageError(f"run {run_id} is a turn of session {meta['session']}: continue it with "
                          f"run --session {meta['session']}")
@@ -1342,7 +1386,7 @@ def resume_source(run_id):
         raise UsageError(f"the conversation of run {run_id} no longer exists (gc removed the run that started it)")
     if not os.path.isdir(meta["copilot_cwd"]):
         raise UsageError(f"the directory run {run_id} worked in is gone: {meta['copilot_cwd']}")
-    if not os.path.exists(conversation_state(meta)):
+    if not conversation_saved(meta):
         raise UsageError(f"run {run_id} has no conversation to resume (Copilot saved none, or it was deleted)")
     for r, m in runs:
         if current_state(r)["state"] in ACTIVE:
@@ -1379,13 +1423,9 @@ def cmd_run(args):
     if opts["session"]:
         check_session_name(opts["session"])
     if engine == "sdk":
-        eng = engine_setup.current()
-        try:
-            info = engine_setup.require_engine(eng)
-        except engine_setup.SetupNeeded as e:
-            emit(e.args[0])
-            return EXIT_INTERNAL
-        sdk = {"eng": eng, "info": info, "account": require_account()}
+        sdk = sdk_engine_for_run()
+        if isinstance(sdk, int):
+            return sdk
         if opts["tools"] == "read":
             sdk["read_paths"] = effective_read_paths()
         return start_run(opts, brief, args.wait, sdk=sdk)
@@ -1406,8 +1446,7 @@ def cmd_resume(args):
     the brief and the follow-up may differ."""
     if args.timeout is not None and args.timeout <= 0:
         raise UsageError("--timeout must be positive")
-    if engine_kind(args) == "sdk":
-        raise UsageError("resume on the SDK engine needs 0.6.0")
+    engine = engine_kind(args)
     brief = None if args.prompt_file is None else read_brief(args)  # before the lock: stdin may be slow
     held = flock(gc_lock_path())
     try:
@@ -1420,13 +1459,49 @@ def cmd_resume(args):
             # Recorded by an older version, whose rules were looser.
             raise UsageError(f"run {args.run} cannot be resumed with its saved options ({e}); start a new run") \
                 from None
+        check_resumed_options(args.run, opts, engine)
         if args.timeout is not None:
             opts["timeout"] = args.timeout
         if args.followup is False:
             opts["followup"] = False
-        return start_run(opts, brief, args.wait, resume, held)
+        # Only once the record is known to be resumable here: this may start the engine's setup.
+        sdk = sdk_engine_for_run() if engine == "sdk" else None
+        if isinstance(sdk, int):
+            return sdk
+        if sdk is not None and opts["tools"] == "read":
+            sdk["read_paths"] = effective_read_paths()
+        return start_run(opts, brief, args.wait, resume, held, sdk)
     finally:
         os.close(held)
+
+
+def check_resumed_options(run_id, opts, engine):
+    """A resume runs on the current engine whatever engine recorded the run (plan §1 Migration): its options must be
+    valid there."""
+    if engine == "sdk":
+        if opts["tools"] == "edit":
+            raise UsageError(f"run {run_id} ran at --tools edit: resuming it on the SDK engine needs 0.10.0")
+        try:
+            check_sdk_options(opts)
+        except UsageError as e:
+            raise UsageError(f"run {run_id} cannot be resumed on the SDK engine: {e}") from None
+    else:
+        try:
+            check_cli_options(opts)
+        except UsageError as e:
+            raise UsageError(f"run {run_id} cannot be resumed on the CLI engine ({e}); resume it with --engine sdk") \
+                from None
+
+
+def sdk_engine_for_run():
+    """The SDK engine's {eng, info, account}, or the exit code after printing that setup is needed."""
+    eng = engine_setup.current()
+    try:
+        info = engine_setup.require_engine(eng)
+    except engine_setup.SetupNeeded as e:
+        emit(e.args[0])
+        return EXIT_INTERNAL
+    return {"eng": eng, "info": info, "account": require_account()}
 
 
 def start_run(opts, brief, wait, resume=None, held=None, sdk=None):
@@ -1575,8 +1650,11 @@ def prepare_run(opts, brief, run_id, run_dir, created, resume=None, sdk=None):
         write_json_atomic(os.path.join(session_dir(opts["session"]), "session.json"), stamped(sess))
 
     if sdk:
+        conversation = {"resumed": resumed, "resumed_from": resume["run_id"] if resume else None,
+                        "conversation_seq": resume["conversation_seq"] if resume else 0,
+                        "premium_before": premium_before}
         return prepare_sdk_run(opts, brief, run_id, run_dir, created, sdk, home, sid, copilot_cwd, snapshot_root,
-                               isolate_source, warnings)
+                               isolate_source, warnings, conversation)
     version = copilot_version()
     names = builtin_agent_names(version)
     if not names:
@@ -1609,7 +1687,7 @@ RUNTIME_ENV = "runtime-env.json"
 
 
 def prepare_sdk_run(opts, brief, run_id, run_dir, created, sdk, home, sid, cwd, snapshot_root, isolate_source,
-                    warnings):
+                    warnings, conversation):
     """prepare_run for the SDK engine: the run's home, git config and sandbox, run.json, and the runtime's
     environment in runtime-env.json (0600; the supervisor removes it once the runtime has started)."""
     level = opts["tools"]
@@ -1659,7 +1737,7 @@ def prepare_sdk_run(opts, brief, run_id, run_dir, created, sdk, home, sid, cwd, 
             "policy_roots": [*add_dirs, os.path.join(run_dir, "tmp"), state_path],
             "sandbox": sandbox, "sandbox_read_paths": read_paths, "sandbox_git_grants": grants,
             "concurrent_writers": writers, "warnings": warnings, "session": opts["session"], "session_uuid": sid,
-            "resumed": False, "resumed_from": None, "conversation_seq": 0, "premium_before": 0}
+            **conversation}
     write_json_atomic(os.path.join(run_dir, "run.json"), meta)
     return meta
 
@@ -2751,7 +2829,7 @@ def _supervise(run_dir, ctx):
     top = meta.get("snapshot_root")
     if top:
         try:
-            if meta["options"]["sandbox"]:
+            if meta["options"]["sandbox"] and not read_sandboxed(meta):
                 save_git_config(top, os.path.join(run_dir, "git-config.json"))
             sup["pre_tree"] = snapshot(top)
         except RuntimeError as e:
@@ -2861,7 +2939,9 @@ def sdk_request(run_dir, meta):
             "deny_shell": o["deny_shell"], "deny_paths": o["deny_paths"], "add_dirs": meta["add_dirs"],
             "instructions": o["instructions"], "disabled_servers": BUILTIN_MCP_SERVERS, "sandbox": meta["sandbox"],
             "roots": meta["policy_roots"], "deadline": meta["created"] + o["timeout"], "prompt": meta["prompt"],
-            "gate_timeout": sdk_call_timeout()}
+            "gate_timeout": sdk_call_timeout(), "resume": bool(meta.get("resumed")),
+            "followup": bool(o["followup"]), "followup_prompt": FOLLOWUP_PROMPT,
+            "followup_min": followup_min_seconds()}
 
 
 # The runtime's built-in MCP servers (phase 4b live: configSource builtin), disabled on every run (AC-A5).
@@ -2907,9 +2987,42 @@ def supervise_sdk(run_dir, ctx, meta, sup, sup_path, stop_wanted):
                 sup["owned"] = sorted(owned)
                 write_json_atomic(sup_path, sup)
 
+        @staticmethod
+        def followup_check():
+            return sdk_followup_check(run_dir, meta, sup)
+
     result = asyncio.run(sdk_engine.supervise(sdk_request(run_dir, meta), Host()))
     stop_processes(lambda table: collect(table) | marked_processes(table, run_id))
     finalize_once(run_dir, stopped=result["stopped"], timed_out=result["timed_out"])
+
+
+def sdk_followup_check(run_dir, meta, sup):
+    """After an SDK run's first turn: "send" when the turn alone would leave the run failed/no_answer and it changed no
+    files, with at least the follow-up minimum of the timeout left; "insufficient time" when less is left; else None
+    (the same rules as the CLI engine's follow-up). A stop or the deadline is the engine's to act on, and only when a
+    follow-up is wanted."""
+    o = meta["options"]
+    a = sdk_events.analyse_sdk(sdk_events.read_events(os.path.join(run_dir, "events.jsonl")), o["tools"])
+    if sdk_events.decide_state_sdk(a, None) != ("failed", "no_answer"):
+        return None
+    # The follow-up turn must start from the repo's own config.
+    restored = restore_config_warnings(run_dir)
+    if restored:
+        meta["warnings"] += restored
+        write_json_atomic(os.path.join(run_dir, "run.json"), meta)
+    top, pre = meta.get("snapshot_root"), sup.get("pre_tree")
+    # A sandboxed run gets no host-side git here: a process it left behind or a moved gitdir pointer could hand git
+    # a config the restore never saw. Unknown changes count as none, as in finalize.
+    sandboxed = o.get("sandbox") or os.path.exists(os.path.join(run_dir, "git-config.json"))
+    if top and pre and not sandboxed:
+        try:
+            if tree_changes(top, pre, snapshot(top)):
+                return None
+        except RuntimeError:
+            pass
+    if meta["created"] + o["timeout"] - time.time() < followup_min_seconds():
+        return "insufficient time"
+    return "send"
 
 
 def without_answer(run_dir):
