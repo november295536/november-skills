@@ -106,7 +106,10 @@ FOLLOWUP_MIN_SECONDS = 60
 # Variables that would point our own git calls at another repository or index.
 GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR",
                      "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX")
-ACTIVE = ("starting", "running")
+# Alive (stop, settle, gc and the session lock treat it as running); `wait` loops only while WAITABLE: a run waiting
+# for the caller's answer or approval returns at once (plan §1 Caller decisions).
+ACTIVE = ("starting", "running", "waiting_input", "waiting_approval")
+WAITABLE = ("starting", "running")
 RUN_MARKER = "COPILOT_DELEGATE_RUN"
 ACP_TIMEOUT = 30
 LAUNCH_TIMEOUT = 30
@@ -192,12 +195,15 @@ def flock(path, blocking=True):
 # --- options -------------------------------------------------------------------------------------------------------
 
 LIST_FIELDS = ("allow_shell", "deny_shell", "add_dirs", "env", "deny_paths")
-BOOL_FIELDS = ("long_context", "isolate", "sandbox", "instructions", "subagents", "followup")
+BOOL_FIELDS = ("long_context", "isolate", "sandbox", "instructions", "subagents", "followup", "ask")
+INT_FIELDS = ("timeout", "ask_timeout", "approval_timeout")
 STR_FIELDS = ("model", "effort", "tools", "cwd", "session")
 DEFAULTS = {"model": None, "effort": None, "long_context": False, "tools": "all", "allow_shell": [],
             "deny_shell": [], "cwd": None, "add_dirs": [], "isolate": False, "sandbox": False, "deny_paths": [],
             "env": [], "subagents": True, "instructions": True, "timeout": 3600, "session": None,
-            "followup": True}
+            "followup": True, "ask": False, "ask_timeout": 300, "approval_timeout": 600}
+# Options recorded by older versions read as their defaults.
+CALLER_DEFAULTS = {k: DEFAULTS[k] for k in ("ask", "ask_timeout", "approval_timeout")}
 
 
 def check_policy(policy):
@@ -212,11 +218,11 @@ def check_policy(policy):
     for key, value in policy.items():
         ok = (isinstance(value, list) and all(isinstance(x, str) for x in value) if key in LIST_FIELDS else
               isinstance(value, bool) if key in BOOL_FIELDS else
-              isinstance(value, int) and not isinstance(value, bool) if key == "timeout" else
+              isinstance(value, int) and not isinstance(value, bool) if key in INT_FIELDS else
               value is None or isinstance(value, str))
         if not ok:
             kind = ("a list of strings" if key in LIST_FIELDS else "true or false" if key in BOOL_FIELDS else
-                    "an integer" if key == "timeout" else "a string")
+                    "an integer" if key in INT_FIELDS else "a string")
             raise UsageError(f"--policy field {key} must be {kind}")
     return policy
 
@@ -280,8 +286,9 @@ def resolve_options(args, engine="cli"):
     if not os.path.isdir(opts["cwd"]):
         raise UsageError(f"--cwd is not a directory: {opts['cwd']}")
     opts["add_dirs"] = [os.path.realpath(d) for d in opts["add_dirs"]]
-    if opts["timeout"] <= 0:
-        raise UsageError("--timeout must be positive")
+    for key in INT_FIELDS:
+        if opts[key] <= 0:
+            raise UsageError(f"--{key.replace('_', '-')} must be positive")
     return opts
 
 
@@ -293,6 +300,8 @@ def check_cli_options(opts):
         raise UsageError("--allow-shell is only valid with --tools edit")
     if opts["deny_paths"] and not opts["sandbox"]:
         raise UsageError("--deny-path is only valid with --sandbox")
+    if opts.get("ask"):
+        raise UsageError("--ask needs the SDK engine (--engine sdk)")
 
 
 def read_sandboxed(meta):
@@ -301,13 +310,11 @@ def read_sandboxed(meta):
 
 
 def check_sdk_options(opts):
-    """The SDK engine's levels and the options this release supports on it (plan §1 Migration, §5 phases 9-10)."""
+    """The SDK engine's levels and the options this release supports on it (plan §1 Migration)."""
     tools = opts["tools"]
-    if tools == "auto":
-        raise UsageError("--tools auto arrives in 0.10.0; use --tools read or all")
     if tools == "edit":
-        raise UsageError("--tools edit is not a level of the SDK engine; use --tools read or all")
-    if tools not in ("read", "all"):
+        raise UsageError("--tools edit was removed on the SDK engine; use --tools auto")
+    if tools not in ("read", "auto", "all"):
         raise UsageError("--tools must be read, auto or all")
     if opts["allow_shell"] and tools == "all":
         raise UsageError("--allow-shell is not valid with --tools all (every command may run there)")
@@ -1020,7 +1027,7 @@ def finalize_sdk(run_dir, meta, sup, stopped, timed_out, lost, post_tree):
         events_file += ".xz"
     events = sdk_events.read_events(os.path.join(run_dir, "events.jsonl"))
     a = sdk_events.analyse_sdk(events, o["tools"], policy.removed_tools(o["tools"], o["subagents"],
-                                                                       o["allow_shell"]))
+                                                                       o["allow_shell"], o.get("ask", False)))
     with open(os.path.join(run_dir, "messages.md"), "w") as f:
         f.write("\n\n".join(c for c in a["messages"] if c.strip()))
     with open(os.path.join(run_dir, "answer.md"), "w") as f:
@@ -1231,7 +1238,8 @@ def concurrent_writers(top, own_run):
 
 
 def current_state(run_dir, session_locked=False):
-    """The summary once the run has ended (settle decides), else `running` once its supervisor has recorded itself,
+    """The summary once the run has ended (settle decides), else `running` once its supervisor has recorded itself
+    (`waiting_input` / `waiting_approval` with the pending question and approvals while the run waits for the caller),
     `starting` before."""
     summary = settle(run_dir, session_locked)
     if summary:
@@ -1243,9 +1251,14 @@ def current_state(run_dir, session_locked=False):
                 "error": f"run {rid} was {unknown_format(meta)}"}
     if "options" not in meta or not read_json(os.path.join(run_dir, "supervisor.json"), {}).get("pid"):
         return {"run_id": rid, "run_dir": run_dir, "state": "starting"}
-    return {"run_id": rid, "run_dir": run_dir, "state": "running", "model_requested": meta["options"]["model"],
-            "session_uuid": meta.get("session_uuid"), "resumed_from": meta.get("resumed_from"),
-            "warnings": meta.get("warnings", [])}
+    st = {"run_id": rid, "run_dir": run_dir, "state": "running", "model_requested": meta["options"]["model"],
+          "session_uuid": meta.get("session_uuid"), "resumed_from": meta.get("resumed_from"),
+          "warnings": meta.get("warnings", [])}
+    waiting = read_json(os.path.join(run_dir, "waiting.json"))
+    if isinstance(waiting, dict) and waiting.get("state") in ("waiting_input", "waiting_approval"):
+        st.update(state=waiting["state"], question=waiting.get("question"), approvals=waiting.get("approvals") or [],
+                  pending_kinds=waiting.get("pending_kinds") or [])
+    return st
 
 
 def settle(run_dir, session_locked=False):
@@ -1465,6 +1478,8 @@ def cmd_resume(args):
             # Recorded by an older version, whose rules were looser.
             raise UsageError(f"run {args.run} cannot be resumed with its saved options ({e}); start a new run") \
                 from None
+        opts, notes = resumed_level(args.run, opts, getattr(args, "tools", None), engine)
+        resume = dict(resume, warnings=resume["warnings"] + notes)
         check_resumed_options(args.run, opts, engine)
         if args.timeout is not None:
             opts["timeout"] = args.timeout
@@ -1481,12 +1496,38 @@ def cmd_resume(args):
         os.close(held)
 
 
+# `resume --tools`: never wider than the record's level (plan §1 Migration, R3-09); a legacy `edit` counts as `auto`.
+NARROWER = {"all": ("all", "auto", "read"), "auto": ("auto", "read"), "edit": ("auto", "read"), "read": ("read",)}
+
+
+def resumed_level(run_id, opts, wanted, engine):
+    """(options, warnings) of a resume at `wanted` (None: the record's level). On the SDK engine a legacy `tools:
+    edit` record (every pre-1.0.0 edit run, old read-shell runs included) resumes at `auto`, its `allow_shell` as
+    stage-0 approvals, with a warning (X11)."""
+    opts = dict(CALLER_DEFAULTS, **opts)
+    level = opts["tools"]
+    if wanted == "edit" and engine == "sdk":  # the CLI engine keeps edit until 1.0.0
+        raise UsageError("--tools edit was removed on the SDK engine; use --tools auto")
+    allowed = NARROWER.get(level, (level,))
+    if engine != "sdk" and level in ("all", "edit"):
+        allowed = (*allowed, "edit")
+    if wanted is not None and wanted not in allowed:
+        raise UsageError(f"run {run_id} ran at --tools {level}: resume --tools may only narrow it (to "
+                         f"{' or '.join(allowed)})")
+    notes = []
+    if level == "edit" and engine == "sdk" and wanted is None:
+        opts["tools"] = "auto"
+        notes.append(f"run {run_id} ran at the removed --tools edit: it resumes at --tools auto, which can write "
+                     "files; resume it with --tools read to keep it read-only")
+    elif wanted is not None:
+        opts["tools"] = wanted
+    return opts, notes
+
+
 def check_resumed_options(run_id, opts, engine):
     """A resume runs on the current engine whatever engine recorded the run (plan §1 Migration): its options must be
     valid there."""
     if engine == "sdk":
-        if opts["tools"] == "edit":
-            raise UsageError(f"run {run_id} ran at --tools edit: resuming it on the SDK engine needs 0.10.0")
         try:
             check_sdk_options(opts)
         except UsageError as e:
@@ -1768,7 +1809,7 @@ def wait_for(run_dir, seconds):
     deadline = time.time() + float(seconds)
     while True:
         st = current_state(run_dir)
-        if st["state"] not in ACTIVE:
+        if st["state"] not in WAITABLE:
             emit(st)
             return exit_for(st)
         if time.time() >= deadline:
@@ -1891,7 +1932,8 @@ def read_message(path):
 def control_command(args, payload):
     """Deliver one request to the run's supervisor; (reply, state). The receipt comes first, so a retry after the run
     ended still gets its stored reply (R3-15). Exit 3 for a run that is not active; EXIT_INTERNAL after no reply."""
-    rid = args.request_id if args.request_id is not None else uuid.uuid4().hex
+    rid = getattr(args, "request_id", None)
+    rid = rid if rid is not None else uuid.uuid4().hex
     if not control.REQUEST_ID.fullmatch(rid):
         raise UsageError("--request-id takes 1 to 64 of A-Z a-z 0-9 . _ -")
     rdir = run_path(args.run)
@@ -1917,8 +1959,31 @@ def control_command(args, payload):
     if got is None and state in ACTIVE:
         raise NoReply(rid, state)
     if got is None or got[0] != "reply":
-        raise UsageError(f"run {args.run} is not active (state {state})")
+        raise NotActive(f"run {args.run} is not active (state {state})", rdir, state)
     return rid, got[1], state
+
+
+class NotActive(UsageError):
+    def __init__(self, message, rdir, state):
+        super().__init__(message)
+        self.rdir, self.state = rdir, state
+
+
+def recorded_resolution(rdir, payload):
+    """An ended run's resolution of the question or approval `payload` names, from its events: a late decision is
+    "already resolved" (AC-C12), as it would have been while the run was active. None when the id is not found."""
+    if not payload.get("id"):
+        return None
+    kind, noun = ((sdk_events.QUESTION, "question") if payload["type"] == "answer" else
+                  (sdk_events.APPROVAL, "approval"))
+    found = None
+    for e in sdk_events.read_events(os.path.join(rdir, "events.jsonl")):
+        d = e.get("data") or {}
+        if e.get("type") == kind and d.get("id") == payload["id"] and \
+                (d.get("resolution") or d.get("answered_by")):
+            found = d.get("answered_by") if kind == sdk_events.QUESTION else d.get("resolution")
+    return None if found is None else {"error": f"{noun} already resolved", "resolution": found,
+                                       "id": payload["id"]}
 
 
 class NoReply(Exception):
@@ -1968,6 +2033,64 @@ def cmd_interrupt(args):
     out = {"run_id": args.run, "interrupted": bool(reply.get("interrupted")),
            "continues": bool(reply.get("continues")), "state": state}
     return control_exit(out, reply)
+
+
+# --- the caller's decisions: answer, approve, deny (plan §1 Caller decisions) ---------------------------------------
+
+def decision_command(args, payload, out):
+    """Deliver one answer/approve/deny to the run's supervisor; the reply's fields fill `out`. Exit 3 when the run is
+    not active or the supervisor refused it (no such question or approval, a wrong id or choice, already resolved)."""
+    try:
+        _, reply, state = control_command(args, payload)
+    except NotActive as e:
+        late = recorded_resolution(e.rdir, payload)
+        if late is None:
+            raise
+        emit({"run_id": args.run, **late, "state": e.state, "kind": "usage"})
+        return EXIT_USAGE
+    except NoReply as e:
+        # No --request-id here: a decision applied late makes a blind retry exit 3 "already resolved".
+        emit({"run_id": args.run, "state": e.state, "kind": "internal",
+              "error": f"the run's supervisor did not reply within {control_timeout():g} s; the {payload['type']} "
+                       f"may still be applied: check status {args.run} before retrying"})
+        return EXIT_INTERNAL
+    if reply.get("accepted", True):
+        out.update({k: reply.get(k) for k in out if k in reply}, state=state)
+        emit({"run_id": args.run, **out})
+        return EXIT_OK
+    fields = {k: v for k, v in reply.items() if k not in ("accepted", "reason")}
+    if reply.get("reason") != "refused":
+        fields["error"] = f"not accepted: {reply.get('reason')}"
+    emit({"run_id": args.run, **fields, "state": state, "kind": "usage"})
+    return EXIT_USAGE
+
+
+def cmd_answer(args):
+    given = [x for x in (args.text, args.choice, args.prompt_file) if x is not None]
+    if len(given) != 1:
+        raise UsageError("answer takes exactly one of --text T, --choice N or --prompt-file F")
+    payload = {"type": "answer", "id": args.id}
+    if args.choice is not None:
+        payload["choice"] = args.choice
+    else:
+        payload["text"] = args.text if args.text is not None else read_message(args.prompt_file)
+        if not payload["text"].strip():
+            raise UsageError("the answer is empty")
+    return decision_command(args, payload, {"answered": True, "question_id": None})
+
+
+def cmd_approve(args):
+    if args.id is None:
+        raise UsageError("approve needs --id AID (the approval you were shown)")
+    return decision_command(args, {"type": "approve", "id": args.id},
+                            {"approval_id": None, "verdict": "approve"})
+
+
+def cmd_deny(args):
+    payload = {"type": "deny", "id": args.id}
+    if args.reason is not None:
+        payload["reason"] = args.reason
+    return decision_command(args, payload, {"approval_id": None, "verdict": "deny"})
 
 
 def cmd_gc(args):
@@ -3120,7 +3243,9 @@ def sdk_request(run_dir, meta):
             "roots": meta["policy_roots"], "deadline": meta["created"] + o["timeout"], "prompt": meta["prompt"],
             "gate_timeout": sdk_call_timeout(), "resume": bool(meta.get("resumed")),
             "followup": bool(o["followup"]), "followup_prompt": FOLLOWUP_PROMPT,
-            "followup_min": followup_min_seconds()}
+            "followup_min": followup_min_seconds(), "ask": bool(o.get("ask")),
+            "ask_timeout": o.get("ask_timeout", DEFAULTS["ask_timeout"]),
+            "approval_timeout": o.get("approval_timeout", DEFAULTS["approval_timeout"])}
 
 
 # The runtime's built-in MCP servers (phase 4b live: configSource builtin), disabled on every run (AC-A5).
@@ -3275,6 +3400,9 @@ def add_run_options(p):
     p.add_argument("--policy")
     p.add_argument("--prompt-file", dest="prompt_file")
     p.add_argument("--wait", type=float)
+    p.add_argument("--ask", action="store_const", const=True)
+    p.add_argument("--ask-timeout", dest="ask_timeout", type=int)
+    p.add_argument("--approval-timeout", dest="approval_timeout", type=int)
 
 
 def make_parser():
@@ -3285,6 +3413,7 @@ def make_parser():
     p.add_argument("--engine", choices=["cli", "sdk"])
     p.add_argument("--timeout", type=int); p.add_argument("--wait", type=float)
     p.add_argument("--no-followup", dest="followup", action="store_const", const=False)
+    p.add_argument("--tools", choices=["read", "auto", "edit", "all"])
     p = sub.add_parser("wait"); p.add_argument("run"); p.add_argument("seconds", nargs="?", type=float, default=100)
     p = sub.add_parser("result"); p.add_argument("run")
     p = sub.add_parser("status"); p.add_argument("run", nargs="?")
@@ -3296,6 +3425,10 @@ def make_parser():
     p.add_argument("--request-id", dest="request_id")
     p = sub.add_parser("interrupt"); p.add_argument("run"); p.add_argument("--prompt-file", dest="prompt_file")
     p.add_argument("--request-id", dest="request_id")
+    p = sub.add_parser("answer"); p.add_argument("run"); p.add_argument("--text")
+    p.add_argument("--choice", type=int); p.add_argument("--prompt-file", dest="prompt_file"); p.add_argument("--id")
+    p = sub.add_parser("approve"); p.add_argument("run"); p.add_argument("--id")
+    p = sub.add_parser("deny"); p.add_argument("run"); p.add_argument("--id"); p.add_argument("--reason")
     p = sub.add_parser("models"); p.add_argument("--refresh", action="store_true")
     p.add_argument("--engine", choices=["cli", "sdk"])
     p = sub.add_parser("gc"); p.add_argument("--older-than", dest="older_than", type=float, default=7)
@@ -3307,7 +3440,8 @@ def make_parser():
 
 
 COMMANDS = {"run": cmd_run, "resume": cmd_resume, "wait": cmd_wait, "result": cmd_result, "status": cmd_status,
-            "stop": cmd_stop, "tail": cmd_tail, "send": cmd_send, "interrupt": cmd_interrupt, "gc": cmd_gc,
+            "stop": cmd_stop, "tail": cmd_tail, "send": cmd_send, "interrupt": cmd_interrupt, "answer": cmd_answer,
+            "approve": cmd_approve, "deny": cmd_deny, "gc": cmd_gc,
             "models": cmd_models, "doctor": cmd_doctor}
 
 
@@ -3323,7 +3457,7 @@ def main(argv=None):
         args = make_parser().parse_args(argv)
         if not args.command:
             raise UsageError("a command is required: run, resume, wait, result, status, tail, send, interrupt, "
-                             "stop, models, gc, doctor")
+                             "answer, approve, deny, stop, models, gc, doctor")
         if args.command == "run" and args.subagents is not None:
             args.subagents = args.subagents == "on"
         if args.command == "doctor" and args.adopt_state:

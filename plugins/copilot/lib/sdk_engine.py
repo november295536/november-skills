@@ -241,17 +241,12 @@ HOOK_BOUND = 30
 MONITOR_INTERVAL = 0.5
 # Both wordings seen from 1.0.122: an effort the model lacks, and a model without effort levels.
 UNSUPPORTED_EFFORT = re.compile(r"Reasoning effort \S+ is not supported|does not support reasoning effort", re.I)
-# Until 0.10.0 there is no caller to ask: an undecided call is denied (temporary, in the changelog).
-CALLER_FEEDBACK = ("This call needs the caller's approval, which this version of copilot-delegate cannot ask for "
-                   "yet, so it was denied. Do not retry it; continue without it or explain in your final answer.")
+# How long a stop, interrupt or timeout waits for the handlers it resolved to send their answers to the runtime.
+DRAIN_TIMEOUT = 2
+WAITING = "waiting.json"
 
 
-class InterimPolicy(policy_mod.Policy):
-    async def _ask_caller(self, request, d, tool, target, tcid, agent):
-        return policy_mod.Decision("deny", CALLER_FEEDBACK, "rule", d.judge)
-
-
-def session_options(req, on_request, on_pre_tool_use, resume=False):
+def session_options(req, on_request, on_pre_tool_use, resume=False, on_user_input=None):
     """The options of create_session and resume_session (plan §3 `session_options`), from one function."""
     from copilot.rpc import SandboxConfig
     level = req["level"]
@@ -268,7 +263,7 @@ def session_options(req, on_request, on_pre_tool_use, resume=False):
     opts = {"model": req["model"], "working_directory": req["cwd"], "permissions": permissions,
             "hooks": {"handlers": {"on_pre_tool_use": on_pre_tool_use}, "enable_repository_hooks": False,
                       "enable_host_hooks": False},
-            "tools": policy_mod.tools_option(level, req["subagents"], req["allow_shell"]),
+            "tools": policy_mod.tools_option(level, req["subagents"], req["allow_shell"], req.get("ask", False)),
             "filesystem": {"additional_directories": list(req["add_dirs"])},
             "git": {"coauthor_enabled": False}, "mcp": {"disabled_servers": list(req["disabled_servers"])},
             "skills": {"enabled": False}, "extensions": {"enabled": False}, "enable_config_discovery": False,
@@ -277,6 +272,8 @@ def session_options(req, on_request, on_pre_tool_use, resume=False):
         opts["inference"] = inference
     if not req.get("instructions", True):
         opts["instructions"] = {"skip_custom_instructions": True}
+    if req.get("ask"):
+        opts["interaction"] = {"on_user_input_request": on_user_input}
     return opts
 
 
@@ -345,20 +342,128 @@ def record_decision(rec):
     return on_decision
 
 
-def make_handler(pol):
-    """The permission handler: the policy's verdict as an SDK decision; any failure rejects."""
+class Inflight:
+    """Handlers that may wait for the caller: a stop, interrupt or timeout resolves them, then waits (bounded) for
+    their answers to reach the runtime."""
+
+    def __init__(self):
+        self.count = 0
+        self.idle = asyncio.Event()
+        self.idle.set()
+
+    def __enter__(self):
+        self.count += 1
+        self.idle.clear()
+
+    def __exit__(self, *exc):
+        self.count -= 1
+        if not self.count:
+            self.idle.set()
+
+    async def drain(self, timeout=DRAIN_TIMEOUT):
+        try:
+            await asyncio.wait_for(self.idle.wait(), timeout)
+        except asyncio.TimeoutError:
+            pass
+
+
+def make_handler(pol, inflight=None, agents=None):
+    """The permission handler: the policy's verdict as an SDK decision, possibly after the caller's; any failure
+    rejects. `agents` maps a request id to the subagent that raised it (the event's agentId, which the decoded
+    request lacks)."""
     from copilot.rpc import PermissionDecisionApproveOnce, PermissionDecisionReject
+    inflight = inflight or Inflight()
+    agents = {} if agents is None else agents
 
     async def on_request(request, invocation):
-        try:
-            inv = {k: wire(v) for k, v in (invocation or {}).items()}
-            out = await pol.on_permission(wire(request), inv)
-        except Exception as e:  # noqa: BLE001
-            out = {"kind": "reject", "feedback": f"policy error: {type(e).__name__}"}
+        with inflight:
+            try:
+                inv = {k: wire(v) for k, v in (invocation or {}).items()}
+                req = wire(request)
+                agent = agents.pop(inv.get("request_id"), None)
+                if agent and isinstance(req, dict) and not req.get("agentId"):
+                    req = dict(req, agentId=agent)
+                out = await pol.on_permission(req, inv)
+            except Exception as e:  # noqa: BLE001
+                out = {"kind": "reject", "feedback": f"policy error: {type(e).__name__}"}
         if out.get("kind") == "approve-once":
             return PermissionDecisionApproveOnce()
         return PermissionDecisionReject(feedback=out.get("feedback") or "denied")
     return on_request
+
+
+def make_user_input(pol, inflight=None):
+    """The ask_user handler: one question at a time waits for `answer`, its timeout, or the run's end, which all
+    give an answer; it never raises (the runtime would tell the model the user hit an error)."""
+    lock = asyncio.Lock()
+    inflight = inflight or Inflight()
+
+    async def on_user_input_request(request, invocation=None):
+        with inflight:
+            generation = pol.questions.generation
+            try:
+                async with lock:
+                    if pol.questions.generation != generation:  # a stop or interrupt came while it queued
+                        return {"answer": policy_mod.FALLBACK_ANSWER, "wasFreeform": True}
+                    q = pol.questions.add(request.get("question", ""), request.get("choices") or [],
+                                          request.get("allowFreeform", True))
+                    await pol.questions.wait(q)
+                    return {"answer": q.answer, "wasFreeform": bool(q.was_freeform)}
+            except Exception:  # noqa: BLE001
+                return {"answer": policy_mod.FALLBACK_ANSWER, "wasFreeform": True}
+    return on_user_input_request
+
+
+def stamp_time(t):
+    return None if t is None else control.stamp(t)
+
+
+class Waiting:
+    """Publishes the caller's pending decisions (plan §1 Caller decisions, R2-17, R7-12): waiting.json is rewritten
+    atomically at every add and resolution, before a handler blocks and before a caller's answer gets its receipt;
+    each is also one copilot_delegate.question / .approval record."""
+
+    def __init__(self, run_dir, rec):
+        self.path = os.path.join(run_dir, WAITING) if run_dir else None
+        self.rec = rec
+        self.pol = None
+        self.lock = threading.Lock()
+
+    def snapshot(self):
+        question = self.pol.questions.pending() if self.pol else None
+        approvals = self.pol.approvals.pending() if self.pol else []
+        if question:
+            question = dict(question, deadline=stamp_time(question["deadline"]))
+        approvals = [{k: v for k, v in dict(a, deadline=stamp_time(a["deadline"])).items() if k != "created"}
+                     for a in approvals]
+        kinds = (["approval"] if approvals else []) + (["question"] if question else [])
+        state = "waiting_approval" if approvals else "waiting_input" if question else "running"
+        return {"state": state, "question": question, "approvals": approvals, "pending_kinds": kinds}
+
+    def publish(self, *_):
+        if not self.path:
+            return
+        with self.lock:
+            control.write_atomic(self.path, dict(self.snapshot(), updated=control.stamp()))
+
+    def on_approval(self, kind, a):
+        data = {"id": a.id, "tool_call_id": a.record.get("tool_call_id"), "tool": a.record.get("tool"),
+                "target": a.record.get("target")}
+        if kind == "add":
+            data.update({k: a.record.get(k) for k in ("command", "agent_id", "stage", "rule_reason", "judge")},
+                        deadline=stamp_time(a.deadline))
+        else:
+            data.update(resolution=a.resolution, verdict=a.verdict, reason=a.reason)
+        self.rec.own(sdk_events.APPROVAL, data)
+
+    def on_question(self, kind, q):
+        self.publish()
+        if kind == "add":
+            data = dict(q.record(), deadline=stamp_time(q.deadline))
+        else:
+            data = {"id": q.id, "answer": q.answer, "answered_by": q.answered_by, "resolution": q.resolution,
+                    "was_freeform": q.was_freeform}
+        self.rec.own(sdk_events.QUESTION, data)
 
 
 class Recorder:
@@ -371,6 +476,7 @@ class Recorder:
         self.lock = threading.Lock()
         self.f = open(path, "a", encoding="utf-8")
         self.idles = 0
+        self.agents = {}  # permission request id → the subagent's agentId (make_handler)
         # The run-end rule (Control.quiet): a main-agent turn in flight, and the message ids its user.message
         # events confirmed (V5: also a steering message's).
         self.busy = False
@@ -390,7 +496,11 @@ class Recorder:
             self.f.flush()
 
     def own(self, kind, data):
-        self.write(sdk_events.own_record(kind, data))
+        record = sdk_events.own_record(kind, data)
+        self.write(record)
+        if kind in (sdk_events.QUESTION, sdk_events.APPROVAL) and not self.f.closed:
+            self.progress.update(record)
+            self.publish(force=True)
 
     def install(self, client):
         conn = client._client
@@ -420,6 +530,10 @@ class Recorder:
         self.progress.update(event)
         self.publish()
         if event.get("agentId"):
+            if t == "permission.requested":
+                rid = (event.get("data") or {}).get("requestId")
+                if rid:
+                    self.agents[rid] = event["agentId"]
             return
         if t == "user.message":
             self.busy = True
@@ -508,13 +622,20 @@ async def run_session(client, req, started, rec, state, host):
             sandbox_config.check_host_support(state["host_support"], req.get("deny_paths"))
         except sandbox_config.Unsupported as e:
             raise GateFailed("sandbox_unsupported", str(e)) from None
-    pol = InterimPolicy(req["level"], cwd=req["cwd"], home=req["env"]["HOME"], path=req["env"]["PATH"],
-                        roots=req["roots"], allow_shell=req["allow_shell"], deny_shell=req["deny_shell"],
-                        subagents=req["subagents"], ask=False, sandbox=bool(req.get("sandbox")),
-                        run_deadline=req["deadline"], on_decision=record_decision(rec))
+    waiting = state["waiting"] = Waiting(req.get("run_dir"), rec)
+    pol = policy_mod.Policy(req["level"], cwd=req["cwd"], home=req["env"]["HOME"], path=req["env"]["PATH"],
+                            roots=req["roots"], allow_shell=req["allow_shell"], deny_shell=req["deny_shell"],
+                            subagents=req["subagents"], ask=bool(req.get("ask")), sandbox=bool(req.get("sandbox")),
+                            approval_timeout=req.get("approval_timeout", 600), ask_timeout=req.get("ask_timeout", 300),
+                            run_deadline=req["deadline"], on_decision=record_decision(rec),
+                            on_waiting=waiting.publish, on_approval=waiting.on_approval,
+                            on_question=waiting.on_question)
+    waiting.pol = pol
     state["policy"] = pol
+    inflight = state["inflight"] = Inflight()
     rec.install(client)
-    options = session_options(req, make_handler(pol), make_hook(pol), resume=bool(req.get("resume")))
+    options = session_options(req, make_handler(pol, inflight, rec.agents), make_hook(pol),
+                              resume=bool(req.get("resume")), on_user_input=make_user_input(pol, inflight))
     try:
         if req.get("resume"):
             stage[0] = "resume"
@@ -713,9 +834,18 @@ class Control:
         rid, prompt = request.get("request_id"), request.get("prompt")
         if not (isinstance(rid, str) and control.REQUEST_ID.fullmatch(rid)):
             return False
-        if request.get("type") == "send":
+        t, qid = request.get("type"), request.get("id")
+        if t in ("answer", "approve", "deny"):
+            if not (qid is None or isinstance(qid, str)) or (t == "approve" and qid is None):
+                return False
+            if t == "answer":
+                text, choice = request.get("text"), request.get("choice")
+                return (text is None) != (choice is None) and (
+                    isinstance(text, str) or isinstance(choice, int) and not isinstance(choice, bool))
+            return request.get("reason") is None or isinstance(request.get("reason"), str)
+        if t == "send":
             return request.get("mode") in ("immediate", "enqueue") and isinstance(prompt, str) and prompt.strip()
-        return request.get("type") == "interrupt" and (prompt is None or isinstance(prompt, str) and prompt.strip())
+        return t == "interrupt" and (prompt is None or isinstance(prompt, str) and prompt.strip())
 
     async def handle(self, path, request):
         if not self.valid(request):
@@ -726,6 +856,10 @@ class Control:
             return
         if not self.admitting:
             return  # answered at close
+        if request["type"] in ("answer", "approve", "deny"):
+            # Synchronous: the resolution is recorded and published before the receipt is written (R4-07).
+            control.answer(self.run_dir, path, request, self.on_decision(request))
+            return
         self.acting = True
         try:
             if request["type"] == "send":
@@ -740,6 +874,37 @@ class Control:
             self.acting = False
             self.rec.changed.set()
         control.answer(self.run_dir, path, request, reply)
+
+    def on_decision(self, request):
+        """answer, approve or deny: the caller's resolution of a pending question or approval."""
+        pol = self.state.get("policy")
+        t = request["type"]
+        try:
+            if t == "answer":
+                q = pol.questions.answer(request.get("id"), request.get("text"), request.get("choice"))
+                return {"accepted": True, "question_id": q.id}
+            if t == "approve":
+                a = pol.approvals.resolve(request["id"], "approve", request.get("reason"))
+            elif request.get("id") is None:
+                a = pol.approvals.deny_only(request.get("reason"))
+            else:
+                a = pol.approvals.resolve(request["id"], "deny", request.get("reason"))
+            return {"accepted": True, "approval_id": a.id, "verdict": a.verdict}
+        except (policy_mod.ApprovalError, policy_mod.QuestionError) as e:
+            return dict(e.payload, accepted=False, reason="refused")
+
+    async def resolve_pending(self, why):
+        """Before an interrupt or the run's end: the pending question gets the timeout answer and every pending
+        approval is denied, then their handlers answer the runtime (bounded)."""
+        pol = self.state.get("policy")
+        if pol is None:
+            return
+        pol.questions.end(why)
+        pol.approvals.end(why, {"stop": "run stopped", "interrupt": "run interrupted"}.get(
+            why, "the run reached its deadline"))
+        inflight = self.state.get("inflight")
+        if inflight is not None:
+            await inflight.drain()
 
     async def on_send(self, request):
         if request["mode"] == "enqueue":
@@ -762,6 +927,7 @@ class Control:
         if not prompt:
             self.admitting = False
         self.drop_queue()
+        await self.resolve_pending("interrupt")
         busy, idles = self.rec.busy or self.sending or bool(self.unconfirmed), self.rec.idles
         await sample(self.session, self.rec, "abort")
         try:
@@ -834,7 +1000,10 @@ async def resume_mode(session, level, warnings, rec):
         record.update(mode=mode_value(result.mode), success=result.success)
         check_mode(level, record["mode"], result.success, warnings)
         record["reported"] = mode_value((await perms.get_mode()).mode)
+        before = len(warnings)
         check_mode(level, record["reported"], True, warnings)
+        if len(warnings) > before and warnings[-1] in warnings[:before]:  # the same fallback, already warned
+            warnings.pop()
     finally:
         rec.own(sdk_events.MODE, record)
 
@@ -877,6 +1046,17 @@ async def end(client, session, req, rec, state, halted):
     kill_group(runtime_pid(req))
 
 
+async def resolve_pending(state, halted):
+    """A stop, timeout or any other end: nothing may stay pending (stop denies, then aborts; plan §1)."""
+    why = {"stop": "stop", "timeout": "deadline"}.get(halted, "stop")
+    ctl = state.get("control")
+    if ctl is not None:
+        await ctl.resolve_pending(why)
+    elif state.get("policy") is not None:
+        state["policy"].questions.end(why)
+        state["policy"].approvals.end(why, "run stopped")
+
+
 async def supervise(req, host):
     """One run's session. `req`: everything the run needs (built by copilot_delegate.supervise_sdk). `host`: the
     supervisor's callbacks (runtime_started(pid), stop_wanted(), alive(pid), poll(), and followup_check(): "send",
@@ -906,6 +1086,7 @@ async def supervise(req, host):
             except Exception as e:  # noqa: BLE001
                 halted = "monitor"
                 gate_error(rec, None, f"the run monitor failed: {type(e).__name__}: {e}")
+            await resolve_pending(state, halted)
             body.cancel()
             try:
                 await asyncio.wait_for(body, STOP_TIMEOUT)
@@ -919,6 +1100,7 @@ async def supervise(req, host):
                 body.result()
             except Halt as h:
                 halted = h.why
+                await resolve_pending(state, halted)
     except GateFailed as e:
         gate_error(rec, e.reason, str(e))
     except asyncio.TimeoutError:
@@ -935,7 +1117,7 @@ async def supervise(req, host):
             await end(client, state.get("session"), req, rec, state, halted)
         finally:
             pol = state.get("policy")
-            for w in state["warnings"] + (pol.warnings if pol is not None else []):
+            for w in state["warnings"] + (pol.warnings + pol.questions.warnings if pol is not None else []):
                 rec.own(sdk_events.WARNING, {"message": w})
             rec.close()
             try:

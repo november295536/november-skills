@@ -39,6 +39,8 @@ def closed(run_dir):
 def request_hash(request):
     """What makes two requests under one id the same request: their type and payload."""
     payload = {k: request.get(k) for k in ("type", "mode", "prompt")}
+    # The caller's decisions (answer, approve, deny); absent from send and interrupt, whose hash is unchanged.
+    payload.update({k: request[k] for k in ("id", "text", "choice", "reason") if k in request})
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 

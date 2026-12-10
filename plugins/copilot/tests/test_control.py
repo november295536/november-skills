@@ -134,13 +134,17 @@ class Commands(Env):
                      ["send", rid, "--prompt-file", self.brief(" \n")],
                      ["interrupt", rid, "--prompt-file", self.brief("")],
                      ["send", rid, "--prompt-file", self.brief(), "--mode", "later"],
-                     ["send", rid, "--prompt-file", ""],
-                     ["interrupt", rid, "--prompt-file", ""],
                      ["interrupt", rid, "--prompt-file", os.path.join(self.tmp, "missing.md")],
                      ["send", "20260101-000000-abcdef", "--prompt-file", self.brief()],
                      ["send", "nonsense", "--prompt-file", self.brief()]):
             code, res = self.cli(*argv)
             self.assertEqual((code, res["kind"]), (3, "usage"), (argv, res))
+        # An explicit empty --prompt-file is refused for itself, on a run whose engine has a control channel.
+        sdk_rid, _ = self.ended_run()
+        for argv in (["send", sdk_rid, "--prompt-file", ""], ["interrupt", sdk_rid, "--prompt-file", ""]):
+            code, res = self.cli(*argv)
+            self.assertEqual((code, res["kind"]), (3, "usage"), (argv, res))
+            self.assertIn("prompt-file", res["error"], (argv, res))
         # A CLI-engine run has no control channel.
         code, res = self.send(rid)
         self.assertEqual((code, res["kind"]), (3, "usage"), res)

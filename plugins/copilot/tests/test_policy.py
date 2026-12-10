@@ -943,7 +943,105 @@ class Clock:
         return self.t
 
 
+class PendingQuestions(unittest.TestCase):  # AC-B3, AC-B4
+    def test_answer_by_text_choice_and_errors(self):
+        c, events = Clock(), []
+        qs = P.Questions(timeout=300, clock=c, on_event=lambda k, q: events.append((k, q.id)))
+        with self.assertRaises(P.QuestionError) as e:
+            qs.answer(text="x")
+        self.assertEqual(e.exception.payload, {"error": "no question pending"})
+        q1 = qs.add("Which?", ["red", "blue"])
+        self.assertEqual(qs.pending(), {"id": "q1", "text": "Which?", "choices": ["red", "blue"],
+                                        "allow_freeform": True, "deadline": 1300.0})
+        for kw, error in (({"choice": 3}, "invalid choice"), ({"choice": 0}, "invalid choice"),
+                          ({"choice": True}, "invalid choice"), ({"qid": "q9", "text": "x"}, "unknown question id")):
+            with self.assertRaises(P.QuestionError) as e:
+                qs.answer(**kw)
+            self.assertEqual(e.exception.payload["error"], error)
+        self.assertEqual(qs.answer(choice=2).answer, "blue")
+        self.assertEqual((q1.was_freeform, q1.answered_by), (False, "caller"))
+        with self.assertRaises(P.QuestionError) as e:
+            qs.answer("q1", text="late")
+        self.assertEqual(e.exception.payload["resolution"], "caller")
+        q2 = qs.add("Free?", ["a"])
+        self.assertEqual((qs.answer(text="green").answer, q2.was_freeform), ("green", True))  # V12: freeform accepted
+        self.assertEqual(events, [("add", "q1"), ("resolve", "q1"), ("add", "q2"), ("resolve", "q2")])
+
+    def test_timeout_then_later_questions_at_once(self):
+        c = Clock()
+        qs = P.Questions(timeout=10, clock=c)
+        q1 = qs.add("A?")
+        c.t += 11
+        with self.assertRaises(P.QuestionError) as e:  # a late answer resolves it as a timeout and is refused
+            qs.answer(text="late")
+        self.assertEqual(e.exception.payload["resolution"], "timeout")
+        self.assertEqual((q1.answer, q1.was_freeform, q1.answered_by), (P.FALLBACK_ANSWER, True, "timeout"))
+        q2 = qs.add("B?")
+        self.assertEqual((q2.answer, q2.answered_by), (P.FALLBACK_ANSWER, "auto"))
+        self.assertEqual(len(qs.warnings), 1)
+
+    def test_expire_and_the_question_limit(self):
+        c = Clock()
+        qs = P.Questions(timeout=10, clock=c)
+        for i in range(P.MAX_QUESTIONS):
+            qs.answer(qs.add(f"Q{i}").id, text="a")
+        self.assertEqual(qs.add("Q6").answered_by, "auto")
+        qs2 = P.Questions(timeout=10, clock=c)
+        qs2.add("A?")
+        c.t += 11
+        self.assertEqual([q.answered_by for q in qs2.expire()], ["timeout"])
+
+    def test_run_deadline_clamps_and_end(self):  # R3-16
+        c = Clock(1000.0)
+        qs = P.Questions(timeout=300, run_deadline=1300.0, clock=c)
+        self.assertEqual(qs.add("A?").deadline, 1240.0)
+        self.assertEqual(qs.generation, 0)
+        self.assertEqual([(q.answered_by, q.resolution) for q in qs.end("stop")], [("timeout", "stop")])
+        self.assertEqual(qs.generation, 1)  # a handler queued before the stop is answered at once
+        self.assertIsNone(qs.pending())
+        self.assertEqual(qs.warnings, [])
+
+    def test_no_time_left_before_the_first_question(self):  # AC-B4
+        qs = P.Questions(timeout=300, run_deadline=1050.0, clock=Clock(1000.0))
+        q = qs.add("A?")
+        self.assertEqual((q.answer, q.answered_by, q.resolution), (P.FALLBACK_ANSWER, "timeout", "clamped"))
+        self.assertEqual(qs.warnings, ["question q1 was answered by the fallback with no caller answer (less than 60 s "
+                                       "of the run were left); the model was told to decide itself"])
+
+
 class PendingApprovals(unittest.TestCase):
+    def test_answer_racing_timeout_and_stop_resolves_once(self):  # AC-C11
+        import threading
+        for _ in range(50):
+            c, events = Clock(), []
+            ap = P.Approvals(timeout=10, clock=c, on_event=lambda k, a: events.append(k))
+            a = ap.add({})
+            c.t += 10  # at the deadline: the answer, the expiry and the stop all try to resolve it
+            gate = threading.Barrier(3)
+
+            def go(f):
+                gate.wait()
+                try:
+                    f()
+                except P.ApprovalError:
+                    pass
+            threads = [threading.Thread(target=go, args=(f,)) for f in (
+                lambda: ap.resolve("a1", "approve"), ap.expire, lambda: ap.end("stop", "run stopped"))]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(events.count("resolve"), 1)
+            self.assertEqual(a.verdict, "deny")
+            self.assertIn(a.resolution, ("timeout", "stop"))
+
+    def test_events(self):
+        events = []
+        ap = P.Approvals(clock=Clock(), on_event=lambda k, a: events.append((k, a.id, a.resolution)))
+        ap.add({})
+        ap.resolve("a1", "deny")
+        self.assertEqual(events, [("add", "a1", None), ("resolve", "a1", "caller")])
+
     def test_ids_resolution_and_late_answer(self):
         c, seen = Clock(), []
         ap = P.Approvals(timeout=600, run_deadline=None, clock=c, on_change=seen.append)
@@ -1055,6 +1153,14 @@ class VerdictReuse(unittest.TestCase):  # R2-09, R3-06, R4-05, R5-11
         no_id = {"kind": "shell", "full_command_text": "python3 x"}
         self.assertEqual(perm(p, no_id), "reject")
 
+    def test_a_write_request_naming_its_file_twice_is_one_target(self):
+        p = pol("auto", approval_timeout=0)
+        req = {"kind": "hook", "tool_name": "create", "tool_args": {"path": "n.txt"}, "tool_call_id": "t1"}
+        self.assertEqual(perm(p, req, JUDGE_OK), "approve-once")
+        typed = {"kind": "write", "file_name": "n.txt", "tool_call_id": "t1",
+                 "file_edits": [{"before": {"path": "n.txt"}, "after": {"path": "n.txt"}}]}
+        self.assertEqual(perm(p, typed), "approve-once")  # reused: the same class and target, no assessment
+
     def test_reuse_rechecks_deny_rules(self):
         p = pol("auto", approval_timeout=0)
         req = {"kind": "shell", "full_command_text": "git push", "tool_call_id": "t2"}
@@ -1066,6 +1172,24 @@ class VerdictReuse(unittest.TestCase):  # R2-09, R3-06, R4-05, R5-11
         self.assertEqual(perm(pr, {"kind": "shell", "full_command_text": "cat a", "tool_call_id": "t3"}),
                          "approve-once")
         self.assertEqual(perm(pr, req2), "reject")
+
+    def test_matching_requests_outstanding_together_ask_once(self):  # AC-C11
+        p = pol("read", approval_timeout=60)
+        shell = {"kind": "shell", "full_command_text": "python3 x", "tool_call_id": "t1"}
+
+        async def both():
+            first = asyncio.ensure_future(p.on_permission(dict(shell)))
+            second = asyncio.ensure_future(p.on_permission(dict(shell)))
+            while not p.approvals.pending():
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)  # the second request is waiting too
+            self.assertEqual([a["id"] for a in p.approvals.pending()], ["a1"])
+            p.approvals.resolve("a1", "approve")
+            return await first, await second
+        r1, r2 = asyncio.run(both())
+        self.assertEqual((r1["kind"], r2["kind"]), ("approve-once", "approve-once"))
+        self.assertEqual(len(p.approvals.items), 1)
+        self.assertEqual([d["stage"] for d in p.decisions], ["caller"])
 
     def test_id_less_denials_stay_distinct(self):
         p = pol("read", approval_timeout=0)
@@ -1085,6 +1209,22 @@ class Mismatch(unittest.TestCase):
         hook(p, "bash", {"command": "cat a.txt"}, toolCallId="t1")
         p.decide_permission({"kind": "shell", "full_command_text": "git push", "tool_call_id": "t1"})
         self.assertTrue(any("policy_mismatch" in w for w in p.warnings))
+
+    def test_caller_approved_shell_then_an_in_root_read(self):
+        # One bash call, two requests: the caller approves the shell, the read of an in-root script follows.
+        holder = []
+        p = pol("read", on_approval=lambda k, a: k == "add" and holder[0].approvals.resolve(a.id, "approve"))
+        holder.append(p)
+        self.assertEqual(verdict_of(hook(p, "bash", {"command": "python3 s.py"}, toolCallId="t1")), "ask")
+        shell = {"kind": "hook", "tool_name": "bash", "tool_args": {"command": "python3 s.py"}, "tool_call_id": "t1"}
+        self.assertEqual(perm(p, shell), "approve-once")
+        read = {"kind": "read", "path": os.path.join(T.cwd, "s.py"), "tool_call_id": "t1"}
+        self.assertEqual(perm(p, read), "approve-once")
+        self.assertFalse([w for w in p.warnings if "policy_mismatch" in w], p.warnings)
+        # The read's verdict did not replace the shell's: a later shell request for the call reuses it.
+        holder[0] = None
+        self.assertEqual(perm(p, dict(shell, kind="shell", full_command_text="python3 s.py")), "approve-once")
+        self.assertEqual(len(p.approvals.items), 1)
 
 
 class DecisionLog(unittest.TestCase):  # AC-C15

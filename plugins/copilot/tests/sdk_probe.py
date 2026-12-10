@@ -126,7 +126,7 @@ def supervise_hook(arg):
         time.sleep(600)  # longer than asyncio.run's 300 s executor wait on 3.12+
 
     sdk_engine.HOOK_BOUND = arg["bound"]
-    sdk_engine.InterimPolicy.pre_tool_use = {"raise": raises, "block": blocks}[arg["mode"]]
+    sdk_engine.policy_mod.Policy.pre_tool_use = {"raise": raises, "block": blocks}[arg["mode"]]
     req = arg["req"]
     req["env_file"] = sdk_engine.write_env_file(req, req["env"])
 

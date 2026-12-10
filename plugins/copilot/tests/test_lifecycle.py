@@ -1627,7 +1627,7 @@ class Resumes(Env):
         pol = os.path.join(self.tmp, "p.json")
         with open(pol, "w") as f:
             json.dump({"tools": "read"}, f)
-        for extra in (["--model", "m2"], ["--effort", "low"], ["--tools", "read"], ["--allow-shell", "make"],
+        for extra in (["--model", "m2"], ["--effort", "low"], ["--allow-shell", "make"],
                       ["--deny-shell", "rm"], ["--cwd", self.tmp], ["--add-dir", self.tmp], ["--isolate"],
                       ["--sandbox"], ["--deny-path", self.tmp], ["--env", "HOME"], ["--subagents", "off"],
                       ["--long-context"], ["--no-instructions"], ["--session", "x"], ["--policy", pol],
@@ -1635,6 +1635,16 @@ class Resumes(Env):
             code, out = self.cli("resume", a["run_id"], *extra)
             self.assertEqual((code, out.get("kind")), (3, "usage"), extra)
         self.assertEqual((self.run_count(), len(self.recorded())), (1, 1))
+        # --tools may narrow the recorded level on either engine (R3-09), never widen it or name a removed level.
+        code, b = self.resume(a["run_id"], "--tools", "read")
+        self.assertEqual((code, self.meta(b)["options"]["tools"]), (0, "read"), b)
+        for extra in (["--tools", "all"], ["--tools", "auto"], ["--tools", "edit"]):
+            code, out = self.cli("resume", b["run_id"], *extra)
+            self.assertEqual((code, out.get("kind")), (3, "usage"), extra)
+        # On the CLI engine edit is a level until 1.0.0, so an all-run narrows to it.
+        code, c = self.resume(a["run_id"], "--tools", "edit")
+        self.assertEqual((code, self.meta(c)["options"]["tools"]), (0, "edit"), c)
+        self.assertEqual(self.run_count(), 3)
 
     def test_prompt_file_timeout_and_no_followup(self):
         _, a = self.run_and_wait("--timeout", "50")

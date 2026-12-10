@@ -84,6 +84,12 @@ out["options"] = {"create": sorted(create), "resume": sorted(resume),
                   "create_params": sorted(inspect.signature(CopilotClient.create_session).parameters),
                   "resume_params": sorted(inspect.signature(CopilotClient.resume_session).parameters),
                   "resume_permissions": sorted(resume["permissions"])}
+# Phase 9: --ask registers the user-input handler under the interaction options (V12).
+from copilot.client import SessionInteractionOptions
+asked = sdk_engine.session_options(dict(req, ask=True), nothing, nothing, on_user_input=nothing)
+out["interaction"] = {"keys": sorted(asked["interaction"]),
+                      "allowed": sorted(SessionInteractionOptions.__annotations__),
+                      "without_ask": "interaction" in create}
 print(json.dumps(out))
 '''
 
@@ -168,6 +174,12 @@ class Contract(unittest.TestCase):
         self.assertNotIn("mode", o["resume_permissions"])
         self.assertIn("instructions", o["create"])
         self.assertIn("inference", o["create"])
+
+    def test_ask_sets_the_user_input_handler(self):
+        i = self.got["interaction"]
+        self.assertEqual(i["keys"], ["on_user_input_request"])
+        self.assertIn("on_user_input_request", i["allowed"])
+        self.assertFalse(i["without_ask"])
 
 
 if __name__ == "__main__":

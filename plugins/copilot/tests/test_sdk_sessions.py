@@ -532,9 +532,9 @@ class SdkResumes(SdkConversationEnv):
     def test_options_the_target_engine_cannot_run_are_refused(self):
         os.environ.update(COPILOT_DELEGATE_ENGINE="cli", FAKE_MODE="replay")
         _, edit = self.run_and_wait("--tools", "edit", "--allow-shell", "git log")
-        code, out = self.resume(edit, "--engine", "sdk")
+        code, out = self.resume(edit, "--engine", "sdk", "--tools", "all")
         self.assertEqual((code, out["kind"]), (3, "usage"), out)
-        self.assertIn("ran at --tools edit: resuming it on the SDK engine needs 0.10.0", out["error"])
+        self.assertIn("may only narrow", out["error"])
         os.environ["COPILOT_DELEGATE_ENGINE"] = "sdk"
         _, rs = self.run_sdk("--tools", "read", "--allow-shell", "tf-readonly")
         code, out = self.resume(rs, "--engine", "cli")
@@ -549,7 +549,7 @@ class SdkResumes(SdkConversationEnv):
         self.assertEqual(len(os.listdir(cd.runs_dir())), 3)
         # Refused before the engine is looked at: no setup starts for a record that cannot run.
         os.environ["COPILOT_DELEGATE_ENGINE_DIR"] = empty = os.path.join(self.tmp, "no-engine")
-        code, out = self.resume(edit, "--engine", "sdk")
+        code, out = self.resume(edit, "--engine", "sdk", "--tools", "all")
         self.assertEqual((code, out["kind"]), (3, "usage"), out)
         self.assertFalse(os.path.exists(empty) and os.listdir(empty))
 

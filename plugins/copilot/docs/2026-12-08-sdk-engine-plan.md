@@ -1593,6 +1593,76 @@ phase 4b.
   during a turn in at its next step, runs any other one afterwards, and with `steer_after_idle` lets one land after
   the idle.
 
+**Phase 9 outcomes (0.10.0; live on runtime 1.0.122, macOS, SDK 2.0.9, `claude-haiku-4.5` unless noted,
+`--subagents off`):**
+
+- **V12 (freeform answers):** on 1.0.122 the `ask_user` tool takes only `question` and `choices`, and the runtime
+  always sends `allowFreeform: true`. A freeform answer to a question with choices is accepted (probe: "green" to
+  red/blue gave the tool result "User responded: green"; live through `answer --text` the same), so `answer --text`
+  is never refused for a question with choices and the timeout answer is the freeform fallback. A `--choice` answer
+  is sent with `wasFreeform: false` (tool result "User selected: …"). A handler that raises gives the model "The
+  user was unable to respond due to an error"; ours never raises (it falls back to the timeout answer).
+- **Waiting states live:** `wait 30` on `waiting_input` and on `waiting_approval` returned exit 124 in 0.11–0.14 s;
+  a caller `approve` and `deny` at `read` each resolved within a second and the model reported the denial with the
+  caller's reason; an approval at `read` with `--approval-timeout 5` was denied after 5 s (`stage: "timeout"`, the
+  feedback text in `tool.execution_complete`); `--ask-timeout 5` gave the fallback answer, the warning and
+  `answered_by: "timeout"`, and the model stated its own choice.
+- **Typed-request list (which request a call produces):** when the hook asks (`read`: a command not known to be a
+  read, a path outside the roots; `auto`: a command the rules do not decide) only the hook-kind request comes, with
+  the same `toolCallId` as the hook input, and once it is approved the call runs with no typed request after it.
+  When the hook returns no decision the typed request comes: `shell` (a known read at `read`; every command at
+  `all`), `read` for `view` (also in an `--add-dir` directory at `auto`), `write` for `create` (its `fileName` and
+  `fileEdits` name the same file; the policy now reads that as one target). `ask_user` produces no permission
+  request (hook row 1, then `userInput.request`).
+- **Both requests and ids per call:** every request carried the call's `toolCallId`. No call produced two requests
+  in these runs (also `python3 <script outside the roots>` at `all` and at `auto`); the duplicate seen in phase 4b
+  stays covered through the fake runtime (`test_sdk_decisions.Reuse`: the hook-kind verdict reused for the typed
+  `shell` request, the `read` request for the same call decided afresh).
+- **`write_bash`:** not offered on 1.0.122 at `--tools all` (the session's 15 tools have `bash`, `read_bash`,
+  `stop_bash`, `list_bash` but no `write_bash`, with `claude-haiku-4.5` and with `gpt-6.2-sol`), so its arguments
+  could not be observed live. Its hook row and `decide_bash_input` stay as specified and tested offline
+  (`test_sdk_decisions.WriteBash` at each level); the upgrade checklist re-checks whether a later runtime offers it.
+- **Judge (AC-C13):** at `auto`, `python3 -c "print(2+2)"` and `gh pr view 1` were approved by the judge
+  (`completed` / `approve`, with a rationale) through the hook-kind request; `chmod -R 777 .` came back
+  `completed` / `requireApproval` ("Recursive world-writable permissions weaken the directory's access-control
+  boundary.") and reached the caller as `stage: "judge"`, where `deny` was applied. `gh pr view` is the auto-approved
+  shell call reviewed via hook `ask`: the hook asked, so it went through the judge. A `create` in the repository and
+  a `view` were judge-approved through their typed requests.
+- **Judge billing:** not visible. Each `auto` run reported `premium_requests` 0.33 (one `claude-haiku-4.5` prompt),
+  the same as the `read` and `all` runs, and no `assistant.usage` or metrics entry names a judge model, so the cost
+  of judge calls cannot be measured from the session; the note under §5 that `auto` may add cost `get_metrics()`
+  does not show stands.
+- **`--add-dir` at `auto` (R4-10):** a `view` of a file in an `--add-dir` directory produced a typed `read`
+  request with an assessment (judge `approve`), so on 1.0.122 such reads are not an exception to the handler; the
+  "documented exception" stays only as a tolerance.
+- **Handler-record coverage (R5-15):** in every `read` and `auto` run each main-agent tool call except `ask_user`
+  had exactly one permission request and one `auto_decisions` entry (rule, judge, caller or timeout). `task` was not
+  exercised (runs use `--subagents off`); its hook-plus-child-requests exception stays covered offline.
+- **`cat` of a git-dir file (R7-13):** in a linked worktree, `cat <main repository>/.git/HEAD` at `read` went to the
+  caller ("outside the read roots"); once approved, the sandbox let it read (`ref: refs/heads/main`), since the
+  git dir is a read grant but not a rule root.
+- **Caller approvals per `read` run (UD-4):** 2 (approve one, deny one), 1 (timeout), 1 (git-dir `cat`), 1 (`rg`);
+  0 in a run of known reads.
+- **Shell `rg` (known limitation; the user's decision, 2026-12-10: not installed):** this host has no `rg` command
+  on PATH, so the policy cannot resolve it and sends `rg -n alpha notes.txt` to the caller ("not a known read"); with
+  no answer it timed out. The live check confirms only this caller hand-off when `rg` is absent; that `rg` is a known
+  read once installed is tested offline only.
+- **`aws sts get-caller-identity` with a valid SSO token (R2-02):** at `--policy read-shell --tools read` with
+  `--env AWS_PROFILE` (the profile set in the caller's environment; `--env` takes names), inside the read sandbox,
+  the rules approved it as a known read, it exited 0 and printed a JSON object with `Account`, `Arn` and `UserId`
+  (values not recorded).
+- **Implementation notes:** the question or approvals are published in `waiting.json` (atomic, before a handler
+  blocks and before a caller's receipt is written), which `status`, `wait` and `result` read, so the waiting state
+  does not wait for the `progress.json` throttle. A decision request (`answer`, `approve`, `deny`) is answered by the
+  supervisor at once through the phase-8 control channel; it carries no `--request-id` (a retry of an applied
+  decision exits 3 with the resolution). `stop`, `interrupt` and the deadline resolve the pending items, then wait up
+  to 2 s for the handlers to return their answers before the abort.
+- **Test locations:** `tests/test_sdk_decisions.py` (questions, approvals, both kinds together, judge statuses,
+  verdict reuse, `write_bash`, options, `resume --tools` narrowing, the legacy `edit` record from `state-v1`),
+  `tests/test_policy.py` (`PendingQuestions`, `PendingApprovals`, `VerdictReuse`), `tests/test_sdk_contract.py`
+  (the `interaction` option), `tests/test_sdk_runs.py` (`Decisions`: an unanswered caller approval). The fake
+  runtime gained `ask` and `parallel` steps, a list of typed requests per call and assessments.
+
 ## 6. Documented parity changes
 
 Each gets a line in SKILL.md, the design doc and the 1.0.0 changelog, and an amended criterion.

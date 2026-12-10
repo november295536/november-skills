@@ -25,6 +25,15 @@ class SdkRunEnv(SdkEnv):
                              "--wait", str(wait), *extra)
         return code, self.quiet(out)
 
+    def until_ended(self, out, limit=180):
+        """`wait` returns at once while the run waits for the caller: poll until it has ended."""
+        deadline = time.monotonic() + limit
+        while out.get("state") in cd.ACTIVE and time.monotonic() < deadline:
+            time.sleep(0.2)
+            code, out = self.cli("wait", out["run_id"], "5")
+        self.assertNotIn(out.get("state"), cd.ACTIVE, out)
+        return code, self.quiet(out)
+
     def events(self, run_dir):
         return cd.sdk_events.read_events(os.path.join(run_dir, "events.jsonl"))
 
@@ -304,7 +313,7 @@ class SdkRuns(SdkRunEnv):
 
 class SdkOptions(SdkRunEnv):
     def test_levels_and_options_this_release_refuses(self):
-        for argv, text in ((("--tools", "auto"), "0.10.0"), (("--tools", "edit"), "not a level"),
+        for argv, text in ((("--tools", "edit"), "was removed on the SDK engine; use --tools auto"),
                            (("--tools", "all", "--allow-shell", "x"), "not valid with --tools all"),
                            (("--tools", "all", "--deny-path", "/x"), "--deny-path")):
             code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp, *argv)
@@ -416,26 +425,27 @@ class ExpiredLogin(SdkRunEnv):
 
 
 class Decisions(SdkRunEnv):
-    """The policy adapters end to end: the hook, the permission handler and the interim caller rule."""
+    """The policy adapters end to end: the hook, the permission handler and the caller's approval timeout."""
 
     def tool(self, command, tcid, **extra):
         return {"tool": {"name": "bash", "args": {"command": command}, "id": tcid, **extra}}
 
-    def test_known_read_runs_and_undecided_is_denied_with_feedback(self):
+    def test_known_read_runs_and_an_unanswered_undecided_call_is_denied_with_feedback(self):
         repo = self.repo()
         self.save_scenario(turn=[self.tool("git log --oneline", "t1"), self.tool("curl https://example.com", "t2"),
                                  {"message": "done"}])
-        code, s = self.run_sdk("--tools", "read", "--allow-shell", "tf-readonly", cwd=repo)
+        code, s = self.until_ended(self.run_sdk("--tools", "read", "--allow-shell", "tf-readonly",
+                                                "--approval-timeout", "1", cwd=repo)[1])
         self.assertEqual((code, s["state"]), (0, "done"), s)
         self.assertEqual(self.outcomes(), {"t1": "ran", "t2": "denied"})
         answers = self.answers()
-        # R2-09: the hook asks, the hook-kind request comes, the interim rule rejects it with feedback.
+        # R2-09: the hook asks, the hook-kind request comes, the caller does not answer: denied with feedback.
         hook_t2 = next(a for a in answers if a.get("hook") == "t2")
         self.assertEqual(hook_t2["result"]["permissionDecision"], "ask")
         perm_t2 = [a for a in answers if "permission" in a and a["permission"]["toolCallId"] == "t2"]
         self.assertEqual([a["permission"]["kind"] for a in perm_t2], ["hook"])
         self.assertEqual(perm_t2[0]["result"]["kind"], "reject")
-        self.assertIn("cannot ask", perm_t2[0]["result"]["feedback"])
+        self.assertIn("No approval from the caller within 1 s", perm_t2[0]["result"]["feedback"])
         self.assertEqual([d["target"] for d in s["denied"]], ["curl https://example.com"])
         self.assertIn("t2", [d["tool_call_id"] for d in s["auto_decisions"] if d["verdict"] == "deny"])
         self.assertEqual([c["command"] for c in s["commands"]], ["git log --oneline", "curl https://example.com"])
@@ -463,17 +473,18 @@ class Decisions(SdkRunEnv):
             os.makedirs(effects)
             self.save_scenario(turn=[self.tool(c, t, auto=auto, effect=os.path.join(effects, t)) for c, t in calls]
                                + [{"message": "done"}])
-            code, s = self.run_sdk("--tools", "read", "--allow-shell", "tf-readonly", cwd=repo)
+            code, s = self.until_ended(self.run_sdk("--tools", "read", "--allow-shell", "tf-readonly",
+                                                    "--approval-timeout", "1", cwd=repo)[1])
             self.assertEqual((code, s["state"]), (0, "done"), s)
             seen.append((self.outcomes(), sorted(os.listdir(effects))))
             answers = self.answers()
             typed[auto] = sorted(a["permission"]["toolCallId"] for a in answers
                                  if "permission" in a and a["permission"].get("kind") != "hook")
             self.assertEqual({a["hook"] for a in answers if "hook" in a}, {"t1", "t2", "t3", "t4"}, auto)
-            # The undecided call is denied with the interim rule's feedback to the model on both routes.
+            # The undecided call waits for the caller on both routes; unanswered, it is denied with feedback.
             t3 = [a["result"]["feedback"] for a in answers
                   if "permission" in a and a["permission"].get("toolCallId") == "t3"]
-            self.assertTrue(t3 and all("cannot ask" in f for f in t3), (auto, t3))
+            self.assertTrue(t3 and all("No approval from the caller" in f for f in t3), (auto, t3))
         # The routes really differ: (b) sends the typed request, (a) approves without one.
         self.assertEqual((typed[False], typed[True]), (["t1"], []))
         self.assertEqual(seen[0], seen[1])

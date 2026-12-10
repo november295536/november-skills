@@ -3,6 +3,45 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 0.10.0
+
+SDK engine, phase 9: caller decisions and the `auto` level on `--engine sdk`. The CLI engine stays the default and
+is unchanged.
+
+- `--tools auto` on the SDK engine: the runtime's assisted mode. Our rules decide first (`--deny-shell`, the
+  self-control deny, `--allow-shell`); the rest goes to the runtime's judge, and only its `approve` runs a call
+  without the caller. Anything else (`requireApproval`, a failed, excluded, skipped or missing assessment) waits for
+  the caller, with the judge's status and explanation in the pending record.
+- **The temporary rule of 0.5.0 is gone:** a call the rules cannot decide at `read` (and one the judge does not
+  approve at `auto`) now waits for the caller instead of being denied at once. The run's state is
+  `waiting_approval`; the pending calls are listed in `approvals` (`id`, `tool_call_id`, `tool`, `target`,
+  `command`, `detail`, `agent_id`, `stage`, `rule_reason`, `judge`, `deadline`).
+- New `approve RUN_ID --id AID` and `deny RUN_ID [--id AID] [--reason T]`: print `{run_id, approval_id, verdict,
+  state}`. `approve` needs `--id`; `deny` without `--id` acts on the only pending approval. The reason of a `deny`
+  is the model's feedback. Exit 3 for an unknown id, nothing pending, several pending without `--id`, or an
+  approval already resolved (also an answer after its deadline, which resolves it as a timeout).
+- `--approval-timeout S` (default 600, never past the run's deadline minus 60 s; also a policy-file field): an
+  approval with no answer by then is denied with feedback and recorded with `stage: "timeout"`. Each pending call
+  waits its own timeout. With under 60 s of the run left a call is denied at once.
+- New `--ask` (SDK engine only; exit 3 on the CLI engine): offers `ask_user` at every level. A question sets
+  `waiting_input` and is shown as `question` (`id`, `text`, `choices`, `allow_freeform`, `deadline`). New
+  `answer RUN_ID (--text T | --choice N | --prompt-file F) [--id QID]` prints `{run_id, answered, question_id,
+  state}`; `--choice` counts from 1; a freeform answer is accepted also when the question offers choices. Exit 3
+  for no pending question, an unknown id, an invalid choice or a question already resolved.
+- `--ask-timeout S` (default 300, never past the run's deadline minus 60 s; also a policy-file field): an
+  unanswered question gets the answer "No answer from the caller. Decide yourself, state the assumption in your
+  final answer, and do not ask again." and a warning; after one such timeout, or after five questions, later
+  questions get it at once. `summary.questions` lists each one with `answered_by` (`caller`, `timeout`, `auto`).
+- `wait`, `run --wait` and `result` return at once (exit 124) while a run waits for the caller; `status` (exit 0)
+  shows `question`, `approvals` and `pending_kinds`. With both pending the state is `waiting_approval`.
+- `stop`, `interrupt` and the run deadline first resolve what is pending: the question gets the timeout answer and
+  the pending approvals are denied ("run stopped", "run interrupted", "the run reached its deadline").
+- `resume --tools LEVEL` may only narrow the recorded level (`all` → `auto` or `read`, `auto` → `read`); a wider
+  level exits 3. A run recorded at the removed `--tools edit` (an old read-shell run) resumes on the SDK engine at
+  `auto` with its `allow_shell` and a warning, or at `read` with `--tools read`.
+- `--tools edit` on the SDK engine exits 3 and points at `--tools auto`.
+- A write request that names its file twice is one target, so its verdict is reused for the same tool call.
+
 ## 0.9.0
 
 SDK engine, phase 8: the control channel, `send` and `interrupt` on `--engine sdk`. The CLI engine stays the default

@@ -29,11 +29,23 @@ pid, session) and every request to scenario["record"], and answers from the scen
       {"child": PID_FILE}               start a process in a new session that ignores SIGTERM and inherits the
                                         runtime's environment; it writes its pid to PID_FILE and sleeps
       {"message": TEXT}                 an assistant.message from the main agent
-      {"tool": {"name", "args", "id", "auto": bool, "effect": PATH, "typed": {...}}}
+      {"tool": {"name", "args", "id", "auto": bool, "effect": PATH, "typed": {...} or [{...}, ...],
+                "assessment": {...}, "assessment_on": "hook"|"typed"|"both", "agent": ID}}
                                         a tool call: the preToolUse hook, then (unless the hook denied, or "auto",
-                                        a call the runtime approves itself) a permission request: kind "hook" when
-                                        the hook said ask, then the typed request ("typed": its fields, default a
-                                        shell request for bash); approved, it runs (`effect`: a file it creates)
+                                        a call the runtime approves itself) permission requests, each needing
+                                        approval: kind "hook" when the hook said ask, then the typed request(s)
+                                        ("typed": their fields, default a shell request for bash; a list raises
+                                        several for one call, all with its toolCallId); `assessment` is sent as the
+                                        requests' assistedApprovalAssessment (on both kinds unless assessment_on);
+                                        approved, it runs (`effect`: a file it creates); `agent`: the requests
+                                        come as a subagent's (agentId on permission.requested)
+      {"ask": {"question", "choices", "allowFreeform"}}
+                                        an ask_user call: the hook, then a userInput.request; its answer (or
+                                        error) is recorded and replaces "{answer}" in later messages
+      {"parallel": [{"tool": ...} | {"ask": ...}, ...]}
+                                        the items at once, in that arrival order: each tool's hook, then every
+                                        first permission request and question raised before any is answered; each
+                                        item goes on as its answers come, in whatever order
       {"wait": SECONDS}                 keep serving requests (an abort ends the turn aborted)
       {"until": PATH}                   the same until PATH exists (a test's gate; at most 60 s)
       {"append": {"path", "text"}}      append text to a file (a run changing the repository's git config)
@@ -132,6 +144,7 @@ class Fake:
         self.sent = None  # (messageId, prompt, mode) of the last session.send
         self.steers = []  # immediate messages sent during a turn, not yet steered in
         self.queued = []  # other messages sent during a turn
+        self.last_answer = ""
 
     def record(self, entry):
         with open(self.sc["record"], "a") as f:
@@ -271,11 +284,15 @@ class Fake:
         self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
         return self.serve_until(lambda m: m.get("id") == rid and "method" not in m)
 
-    def ask_permission(self, request):
+    def raise_permission(self, request, assessment=None, agent=None):
         rid = str(uuid.uuid4())
-        self.event("permission.requested", {"requestId": rid, "permissionRequest": request})
-        msg = self.serve_until(lambda m: m.get("method") == "session.permissions.handlePendingPermissionRequest"
-                               and (m.get("params") or {}).get("requestId") == rid, answer_match=True)
+        data = {"requestId": rid, "permissionRequest": request}
+        if assessment is not None:
+            data["assistedApprovalAssessment"] = assessment
+        self.event("permission.requested", data, **({"agentId": agent} if agent else {}))
+        return rid
+
+    def permission_answered(self, rid, request, msg):
         result = msg["params"]["result"]
         self.record({"answer": {"permission": request, "result": result}})
         self.event("permission.completed", {"requestId": rid, "toolCallId": request.get("toolCallId"),
@@ -283,7 +300,15 @@ class Fake:
                                                        else "denied-interactively-by-user"}})
         return result.get("kind") == "approve-once"
 
-    def tool(self, t):
+    def ask_permission(self, request, assessment=None, agent=None):
+        rid = self.raise_permission(request, assessment, agent)
+        msg = self.serve_until(lambda m: m.get("method") == "session.permissions.handlePendingPermissionRequest"
+                               and (m.get("params") or {}).get("requestId") == rid, answer_match=True)
+        return self.permission_answered(rid, request, msg)
+
+    def tool_start(self, t):
+        """The call's start and its hook: (toolCallId, [(request, assessment), ...] still to approve), or the
+        requests None when the hook denied."""
         name, args, tcid = t["name"], t.get("args", {}), t.get("id") or str(uuid.uuid4())
         self.event("tool.execution_start", {"toolCallId": tcid, "toolName": name, "arguments": args})
         reply = self.request("hooks.invoke", {"sessionId": self.session, "hookType": "preToolUse",
@@ -293,17 +318,26 @@ class Fake:
         out = (reply.get("result") or {}).get("output")
         self.record({"answer": {"hook": tcid, "result": out}})
         decision = (out or {}).get("permissionDecision")
-        ok = decision != "deny"
-        if ok and decision == "ask":
-            ok = self.ask_permission({"kind": "hook", "toolCallId": tcid, "toolName": name, "toolArgs": args,
-                                      "hookMessage": (out or {}).get("permissionDecisionReason")})
-        if ok and not t.get("auto"):
+        if decision == "deny":
+            return tcid, None
+        on = t.get("assessment_on", "both")
+        hook_a = t.get("assessment") if on in ("hook", "both") else None
+        typed_a = t.get("assessment") if on in ("typed", "both") else None
+        steps = []
+        if decision == "ask":
+            steps.append(({"kind": "hook", "toolCallId": tcid, "toolName": name, "toolArgs": args,
+                           "hookMessage": (out or {}).get("permissionDecisionReason")}, hook_a))
+        if not t.get("auto"):
             typed = t.get("typed") or ({"kind": "shell", "fullCommandText": args.get("command", ""),
                                         "intention": "", "commands": [], "possiblePaths": [], "possibleUrls": [],
                                         "hasWriteFileRedirection": False, "canOfferSessionApproval": False}
                                        if name == "bash" else {"kind": "read", "path": args.get("path", ""),
                                                                "intention": ""})
-            ok = self.ask_permission(dict(typed, toolCallId=tcid))
+            for one in typed if isinstance(typed, list) else [typed]:
+                steps.append((dict(one, toolCallId=tcid), typed_a))
+        return tcid, steps
+
+    def tool_end(self, t, tcid, ok):
         if not ok:
             self.record({"outcome": {tcid: "denied"}})
             self.event("tool.execution_complete", {"toolCallId": tcid, "success": False,
@@ -314,9 +348,99 @@ class Fake:
                 f.write("ran\n")
         self.record({"outcome": {tcid: "ran"}})
         done = {"toolCallId": tcid, "success": True, "result": {"content": "ok"}}
-        if name == "bash":
+        if t["name"] == "bash":
             done["shellExecution"] = {"exitCode": 0}
         self.event("tool.execution_complete", done)
+
+    def tool(self, t):
+        tcid, steps = self.tool_start(t)
+        ok = steps is not None
+        for request, assessment in steps or []:
+            ok = self.ask_permission(request, assessment, t.get("agent"))
+            if not ok:
+                break
+        self.tool_end(t, tcid, ok)
+
+    def ask_start(self, q):
+        """An ask_user call: its start and hook, then the userInput.request; (toolCallId, request id)."""
+        tcid = q.get("id") or str(uuid.uuid4())
+        args = {k: q[k] for k in ("question", "choices") if k in q}
+        self.event("tool.execution_start", {"toolCallId": tcid, "toolName": "ask_user", "arguments": args})
+        self.request("hooks.invoke", {"sessionId": self.session, "hookType": "preToolUse",
+                                      "input": {"sessionId": self.session, "timestamp": int(time.time() * 1000),
+                                                "cwd": self.cwd, "toolCallId": tcid, "toolName": "ask_user",
+                                                "toolArgs": args}})
+        rid = self.next_id
+        self.next_id += 1
+        self.send({"jsonrpc": "2.0", "id": rid, "method": "userInput.request",
+                   "params": {"sessionId": self.session, "question": q.get("question", ""),
+                              "choices": q.get("choices", []), "allowFreeform": q.get("allowFreeform", True),
+                              "requestId": str(uuid.uuid4())}})
+        return tcid, rid
+
+    def ask_end(self, q, tcid, msg):
+        if "error" in msg:
+            self.record({"answer": {"user_input": q, "error": msg["error"]}})
+            self.last_answer = "The user was unable to respond due to an error"
+        else:
+            self.record({"answer": {"user_input": q, "result": msg.get("result")}})
+            self.last_answer = (msg.get("result") or {}).get("answer", "")
+        self.event("tool.execution_complete", {"toolCallId": tcid, "success": True,
+                                               "result": {"content": f"User responded: {self.last_answer}"}})
+
+    def ask(self, q):
+        tcid, rid = self.ask_start(q)
+        self.ask_end(q, tcid, self.serve_until(lambda m: m.get("id") == rid and "method" not in m))
+
+    def parallel(self, items):
+        """Every item's first request raised before any is answered; each goes on as its answers come."""
+        perms, asks, live = {}, {}, []  # perms: permission request id -> (item index); asks: rpc id -> index
+        state = {}
+        for i, item in enumerate(items):
+            if "ask" in item:
+                tcid, rid = self.ask_start(item["ask"])
+                asks[rid] = i
+                state[i] = {"tcid": tcid}
+            else:
+                tcid, steps = self.tool_start(item["tool"])
+                state[i] = {"tcid": tcid, "steps": steps or []}
+                if steps is None:
+                    self.tool_end(item["tool"], tcid, False)
+                    continue
+            live.append(i)
+        for i in list(live):
+            if "tool" in items[i]:
+                if not self.advance(items, state, perms, i, None):
+                    live.remove(i)
+        while live:
+            msg = self.read()
+            if msg is None:
+                self.record({"eof": True})
+                os._exit(0)
+            params = msg.get("params") or {}
+            if msg.get("method") == "session.permissions.handlePendingPermissionRequest" and \
+                    params.get("requestId") in perms:
+                self.handle(msg, turn=False)
+                i, request = perms.pop(params["requestId"])
+                ok = self.permission_answered(params["requestId"], request, msg)
+                if not self.advance(items, state, perms, i, ok):
+                    live.remove(i)
+            elif "method" not in msg and msg.get("id") in asks:
+                i = asks.pop(msg["id"])
+                self.ask_end(items[i]["ask"], state[i]["tcid"], msg)
+                live.remove(i)
+            else:
+                self.handle(msg, turn=False)
+
+    def advance(self, items, state, perms, i, ok):
+        """Raise the item's next request: False once the tool has ended."""
+        t, st = items[i]["tool"], state[i]
+        if ok is not False and st["steps"]:
+            request, assessment = st["steps"].pop(0)
+            perms[self.raise_permission(request, assessment, t.get("agent"))] = (i, request)
+            return True
+        self.tool_end(t, st["tcid"], ok is not False)
+        return False
 
     def steer(self):
         """Steer the pending immediate messages into the running turn."""
@@ -365,11 +489,16 @@ class Fake:
                     while not os.path.exists(step["child"]) and time.time() < deadline:
                         time.sleep(0.05)
                 elif "message" in step:
-                    self.event("assistant.message", {"messageId": str(uuid.uuid4()), "content": step["message"],
+                    text = step["message"].replace("{answer}", self.last_answer)
+                    self.event("assistant.message", {"messageId": str(uuid.uuid4()), "content": text,
                                                      "model": self.sc.get("answer_model", "m1")})
                     self.event("assistant.usage", {"model": self.sc.get("answer_model", "m1")})
                 elif "tool" in step:
                     self.tool(step["tool"])
+                elif "ask" in step:
+                    self.ask(step["ask"])
+                elif "parallel" in step:
+                    self.parallel(step["parallel"])
                 elif "append" in step:
                     with open(os.path.join(self.cwd or "", step["append"]["path"]), "a") as f:
                         f.write(step["append"]["text"])

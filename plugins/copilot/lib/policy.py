@@ -27,7 +27,10 @@ SELF_RULES = tuple(f"{h} {v}" for h in SELF_HEADS for v in SELF_VERBS)
 DENY_FEEDBACK = "the command text matches deny rule {rule}; use the grep or view tools to search text"
 TIMEOUT_FEEDBACK = ("No approval from the caller within {n} s, so this call was denied. Do not retry it; continue "
                     "without it or explain in your final answer.")
-APPROVAL_MARGIN = 60  # an approval never waits past the run deadline minus this
+APPROVAL_MARGIN = 60  # an approval or a question never waits past the run deadline minus this
+FALLBACK_ANSWER = ("No answer from the caller. Decide yourself, state the assumption in your final answer, and do not "
+                   "ask again.")
+MAX_QUESTIONS = 5  # after this many questions (or one timeout) later ones get FALLBACK_ANSWER at once
 
 # --- parser ---------------------------------------------------------------------------------------------------------
 
@@ -1072,17 +1075,23 @@ class Approval:
 
 class Approvals:
     """Pending caller approvals (plan §1 Caller decisions): ids a1, a2, …; the first resolution wins under one lock;
-    a caller answer after the approval's wall-clock deadline resolves it as a timeout and is refused."""
+    a caller answer after the approval's wall-clock deadline resolves it as a timeout and is refused. `on_change`
+    gets the pending list after every add or resolution; `on_event(kind, approval)` ("add" or "resolve") is called
+    after it, outside the lock, so the resolution is recorded before the caller's answer returns."""
 
-    def __init__(self, timeout=600, run_deadline=None, clock=time.time, on_change=None):
+    def __init__(self, timeout=600, run_deadline=None, clock=time.time, on_change=None, on_event=None):
         self.timeout, self.run_deadline, self.clock, self.on_change = timeout, run_deadline, clock, on_change
+        self.on_event = on_event
         self.lock = threading.Lock()
         self.items = {}
         self.seq = 0
 
-    def _publish(self):
+    def _publish(self, events=()):
         if self.on_change:
             self.on_change(self.pending())
+        if self.on_event:
+            for kind, a in events:
+                self.on_event(kind, a)
 
     def pending(self):
         with self.lock:
@@ -1099,10 +1108,11 @@ class Approvals:
                 deadline = min(deadline, self.run_deadline - APPROVAL_MARGIN)
             a = Approval(f"a{self.seq}", dict(record), deadline)
             self.items[a.id] = a
+            events = [("add", a)]
             if deadline <= now:
                 self._settle(a, "deny", "deadline", "Less than 60 s of the run are left, so this call was denied.")
-                return a
-        self._publish()
+                events.append(("resolve", a))
+        self._publish(events)
         return a
 
     def _settle(self, a, verdict, resolution, reason):
@@ -1129,9 +1139,9 @@ class Approvals:
                 err = None
         if err is not None:
             if changed:
-                self._publish()
+                self._publish([("resolve", a)])
             raise err
-        self._publish()
+        self._publish([("resolve", a)])
         return a
 
     def deny_only(self, reason=None):
@@ -1153,7 +1163,7 @@ class Approvals:
                     self._settle(a, "deny", "timeout", TIMEOUT_FEEDBACK.format(n=self._waited(a)))
                     out.append(a)
         if out:
-            self._publish()
+            self._publish([("resolve", a) for a in out])
         return out
 
     def end(self, resolution, reason):
@@ -1165,7 +1175,7 @@ class Approvals:
                     self._settle(a, "deny", resolution, reason)
                     out.append(a)
         if out:
-            self._publish()
+            self._publish([("resolve", a) for a in out])
         return out
 
     def _waited(self, a):
@@ -1187,6 +1197,166 @@ class Approvals:
             except asyncio.TimeoutError:
                 pass
         return a
+
+
+class QuestionError(Exception):
+    def __init__(self, error, **fields):
+        super().__init__(error)
+        self.payload = {"error": error, **fields}
+
+
+class Question:
+    def __init__(self, qid, text, choices, allow_freeform, deadline):
+        self.id, self.text, self.choices, self.allow_freeform = qid, text, list(choices), allow_freeform
+        self.deadline = deadline
+        self.resolution = None   # caller, timeout, stop, interrupt, deadline, clamped, auto
+        self.answer, self.was_freeform = None, None
+        self.future = None
+        self.loop = None
+
+    def record(self):
+        return {"id": self.id, "text": self.text, "choices": self.choices, "allow_freeform": self.allow_freeform,
+                "deadline": self.deadline}
+
+    @property
+    def answered_by(self):
+        """The summary's caller|timeout|auto: stop, interrupt and the run deadline give the timeout answer."""
+        return {None: None, "caller": "caller", "auto": "auto"}.get(self.resolution, "timeout")
+
+
+class Questions:
+    """ask_user questions waiting for the caller (plan §1 Caller decisions): ids q1, q2, …; the engine asks one at a
+    time. No answer by the question's deadline (the ask timeout, never past the run deadline minus 60 s) gives
+    FALLBACK_ANSWER and a warning; after one timeout or MAX_QUESTIONS questions later ones get it at once. Callbacks
+    as in Approvals."""
+
+    def __init__(self, timeout=300, run_deadline=None, clock=time.time, on_change=None, on_event=None):
+        self.timeout, self.run_deadline, self.clock = timeout, run_deadline, clock
+        self.on_change, self.on_event = on_change, on_event
+        self.lock = threading.Lock()
+        self.items = {}
+        self.seq = 0
+        self.timed_out = False
+        self.warnings = []
+        self.generation = 0  # bumped by end(): a handler that arrived before a stop or interrupt is answered at once
+
+    def _publish(self, events=()):
+        if self.on_change:
+            self.on_change(self.pending())
+        if self.on_event:
+            for kind, q in events:
+                self.on_event(kind, q)
+
+    def pending(self):
+        """The question waiting for the caller, as its record, or None."""
+        with self.lock:
+            open_ = [q for q in self.items.values() if q.resolution is None]
+        return open_[0].record() if open_ else None
+
+    def add(self, text, choices=(), allow_freeform=True):
+        with self.lock:
+            now = self.clock()
+            self.seq += 1
+            deadline = now + self.timeout
+            if self.run_deadline is not None:
+                deadline = min(deadline, self.run_deadline - APPROVAL_MARGIN)
+            q = Question(f"q{self.seq}", text if isinstance(text, str) else str(text),
+                         [str(c) for c in choices or []], allow_freeform is not False, deadline)
+            self.items[q.id] = q
+            events = [("add", q)]
+            if self.timed_out or self.seq > MAX_QUESTIONS:
+                self._settle(q, "auto", FALLBACK_ANSWER, True)
+                events.append(("resolve", q))
+            elif deadline <= now:  # the run deadline clamp left no time to ask
+                self._settle(q, "clamped", FALLBACK_ANSWER, True)
+                events.append(("resolve", q))
+        self._publish(events)
+        return q
+
+    def _settle(self, q, resolution, answer, was_freeform):
+        q.resolution, q.answer, q.was_freeform = resolution, answer, was_freeform
+        if resolution in ("timeout", "deadline", "clamped"):
+            self.timed_out = True
+            why = {"timeout": "no answer in time", "deadline": "the run reached its deadline",
+                   "clamped": "less than 60 s of the run were left"}[resolution]
+            self.warnings.append(f"question {q.id} was answered by the fallback with no caller answer ({why}); the "
+                                 "model was told to decide itself")
+        if q.future is not None and not q.future.done():
+            q.loop.call_soon_threadsafe(lambda f=q.future: f.done() or f.set_result(None))
+
+    def answer(self, qid=None, text=None, choice=None):
+        """A caller answer: `text` (freeform) or `choice` (counted from 1). Raises QuestionError when no question is
+        pending, the id differs, the choice is invalid, or the question was already resolved (also when its deadline
+        has passed: it then resolves as a timeout)."""
+        changed = False
+        with self.lock:
+            if qid is not None and qid not in self.items:
+                raise QuestionError("unknown question id", id=qid)
+            open_ = [q for q in self.items.values() if q.resolution is None]
+            q = self.items[qid] if qid is not None else (open_[0] if open_ else None)
+            if q is None:
+                raise QuestionError("no question pending")
+            if q.resolution is None and self.clock() >= q.deadline:
+                self._settle(q, "timeout", FALLBACK_ANSWER, True)
+                changed = True
+            if q.resolution is not None:
+                err = QuestionError("question already resolved", resolution=q.answered_by, id=q.id)
+            elif choice is not None and not (isinstance(choice, int) and not isinstance(choice, bool)
+                                             and 1 <= choice <= len(q.choices)):
+                err = QuestionError("invalid choice", id=q.id, choices=q.choices)
+            else:
+                if choice is not None:
+                    self._settle(q, "caller", q.choices[choice - 1], False)
+                else:
+                    self._settle(q, "caller", text, True)
+                err = None
+        if err is not None:
+            if changed:
+                self._publish([("resolve", q)])
+            raise err
+        self._publish([("resolve", q)])
+        return q
+
+    def expire(self):
+        out = []
+        with self.lock:
+            now = self.clock()
+            for q in self.items.values():
+                if q.resolution is None and now >= q.deadline:
+                    self._settle(q, "timeout", FALLBACK_ANSWER, True)
+                    out.append(q)
+        if out:
+            self._publish([("resolve", q) for q in out])
+        return out
+
+    def end(self, resolution):
+        """stop, interrupt or the run deadline: the pending question gets the timeout answer."""
+        out = []
+        with self.lock:
+            self.generation += 1
+            for q in self.items.values():
+                if q.resolution is None:
+                    self._settle(q, resolution, FALLBACK_ANSWER, True)
+                    out.append(q)
+        if out:
+            self._publish([("resolve", q) for q in out])
+        return out
+
+    async def wait(self, q):
+        loop = asyncio.get_running_loop()
+        with self.lock:
+            if q.resolution is None:
+                q.loop, q.future = loop, loop.create_future()
+        while q.resolution is None:
+            left = q.deadline - self.clock()
+            if left <= 0:
+                self.expire()
+                break
+            try:
+                await asyncio.wait_for(asyncio.shield(q.future), timeout=min(left, 5.0))
+            except asyncio.TimeoutError:
+                pass
+        return q
 
 
 REUSE_CLASSES = ("shell", "read-path", "write-path")
@@ -1222,8 +1392,8 @@ class Policy:
     run's inputs/ and tmp/, the session's state directory); `path` is build_env's PATH; `home` its HOME."""
 
     def __init__(self, level, *, cwd, home, path, roots=(), allow_shell=(), deny_shell=(), subagents=True, ask=False,
-                 sandbox=False, approval_timeout=600, run_deadline=None, clock=time.time, on_decision=None,
-                 on_waiting=None):
+                 sandbox=False, approval_timeout=600, ask_timeout=300, run_deadline=None, clock=time.time,
+                 on_decision=None, on_waiting=None, on_approval=None, on_question=None):
         if level not in LEVELS:
             raise ValueError(f"unknown tool level {level!r}")
         self.level, self.home, self.path = level, home, path
@@ -1235,11 +1405,13 @@ class Policy:
         self.subagents, self.ask = subagents, ask
         self.sandbox = sandbox or level == "read"
         self.on_decision = on_decision
-        self.approvals = Approvals(approval_timeout, run_deadline, clock, on_waiting)
+        self.approvals = Approvals(approval_timeout, run_deadline, clock, on_waiting, on_approval)
+        self.questions = Questions(ask_timeout, run_deadline, clock, on_event=on_question)
         self.clock = clock
         self.lock = threading.Lock()
         self.decisions, self.denied, self.warnings = [], [], []
-        self.verdicts = {}   # tool_call_id → (class, target, Decision)
+        self.verdicts = {}   # (tool_call_id, class, target) → Decision
+        self.asking = {}     # (tool_call_id, class, target) → future of the caller's Decision, while it is pending
         self.hook_verdicts = {}
         self._which = {}
 
@@ -1961,7 +2133,7 @@ class Policy:
             if p == "~" or p.startswith("~/"):
                 p = self.home + p[1:]
             out.append(os.path.realpath(os.path.join(self.cwd, p)))
-        return "\n".join(sorted(out))
+        return "\n".join(sorted(set(out)))  # a live write request names its file in fileName and fileEdits
 
     def _bypass(self, request):
         return self.sandbox and bool(_get(request, "request_sandbox_bypass", "requestSandboxBypass") or
@@ -1986,19 +2158,18 @@ class Policy:
         tcid = _get(request, "tool_call_id", "toolCallId")
         if self._bypass(request):
             d = Decision("deny", "a sandbox-bypass request is refused while the sandbox is on")
-            self._check_mismatch(tcid, d)
+            self._check_mismatch(tcid, cls, target, d)
             return d
-        if tcid and tcid in self.verdicts and cls in REUSE_CLASSES and target:
-            pcls, ptarget, prev = self.verdicts[tcid]
-            if (pcls, ptarget) == (cls, target):
-                again = self._deny_checks(text, self.parse(text), self.level != "all") if text is not None else None
-                if again:
-                    return again
-                d = Decision(prev.verdict, prev.reason, prev.stage, prev.judge)
-                d.reused = True
-                return d
+        prev = self.verdicts.get((tcid, cls, target)) if tcid and cls in REUSE_CLASSES and target else None
+        if prev is not None:
+            again = self._deny_checks(text, self.parse(text), self.level != "all") if text is not None else None
+            if again:
+                return again
+            d = Decision(prev.verdict, prev.reason, prev.stage, prev.judge)
+            d.reused = True
+            return d
         d = self._decide_kind(request)
-        self._check_mismatch(tcid, d)
+        self._check_mismatch(tcid, cls, target, d)
         if d.verdict == "judge":
             v, judge = judge_verdict(invocation)
             explanation = judge and (judge.get("rationale") or judge.get("reason") or judge.get("message"))
@@ -2008,8 +2179,11 @@ class Policy:
                 d = Decision("caller", explanation or d.reason, "judge", judge)
         return d
 
-    def _check_mismatch(self, tcid, d):
-        if tcid and tcid in self.hook_verdicts:
+    def _check_mismatch(self, tcid, cls, target, d):
+        """The hook and the handler disagree on the same call and operation class (another class is another
+        question: one bash call can bring a shell and a read request; another target of the same class is a real
+        mismatch, M7)."""
+        if tcid and self.hook_verdicts.get(tcid, (None, None))[1] == cls:
             hook = self.hook_verdicts[tcid][0]
             if (hook == "deny") != (d.verdict == "deny") or (hook == "approve") != (d.verdict == "approve"):
                 self.warnings.append(f"policy_mismatch: tool call {tcid}: hook {hook}, handler {d.verdict}")
@@ -2054,9 +2228,9 @@ class Policy:
             tcid = _get(request, "tool_call_id", "toolCallId")
             agent = _get(request, "agent_id", "agentId")
             if d.verdict == "caller":
-                d = await self._ask_caller(request, d, tool, target, tcid, agent)
+                d = await self._caller_once(request, d, cls, tool, target, tcid, agent)
             if tcid:
-                self.verdicts[tcid] = (cls, target, d)
+                self.verdicts[(tcid, cls, target)] = d
             hook = self.hook_verdicts.get(tcid) if tcid else None
             # the hook already logged this verdict for the same call and target
             logged = hook is not None and hook == (d.verdict, cls, target) and d.verdict in ("approve", "deny")
@@ -2068,6 +2242,29 @@ class Policy:
         if d.verdict == "approve":
             return {"kind": "approve-once"}
         return {"kind": "reject", "feedback": d.reason}
+
+    async def _caller_once(self, request, d, cls, tool, target, tcid, agent):
+        """One approval per call, class and target: a matching request that comes while the first waits gets its
+        verdict (AC-C11)."""
+        key = (tcid, cls, target) if tcid and cls in REUSE_CLASSES and target else None
+        if key in self.asking:
+            prev = await asyncio.shield(self.asking[key])
+            again = Decision(prev.verdict, prev.reason, prev.stage, prev.judge)
+            again.reused = True
+            return again
+        fut = asyncio.get_running_loop().create_future() if key else None
+        if key:
+            self.asking[key] = fut
+        try:
+            out = await self._ask_caller(request, d, tool, target, tcid, agent)
+        except BaseException:
+            out = Decision("deny", "policy error: caller wait failed")
+            raise
+        finally:
+            if key:
+                del self.asking[key]
+                fut.set_result(out)
+        return out
 
     async def _ask_caller(self, request, d, tool, target, tcid, agent):
         record = {"tool_call_id": tcid, "tool": tool, "target": target, "command": self._shell_text(request),
