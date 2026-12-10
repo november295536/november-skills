@@ -81,6 +81,26 @@ def tool_target(args):
     return None
 
 
+# Equal to policy.PATCH_FILE (a test checks): the files an apply_patch call names.
+PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$", re.M)
+
+
+def progress_target(args):
+    """What `status` and `tail` show for a tool call: tool_target, plus the files of a patch and the paths of a
+    search, which tool_target leaves out."""
+    if not isinstance(args, dict):
+        return None
+    patch = args.get("input") or args.get("patch")
+    files = [m.group(1) or m.group(2) for m in PATCH_FILE.finditer(patch)] if isinstance(patch, str) else []
+    if files:
+        return (files[0] + (f" (+{len(files) - 1} more)" if len(files) > 1 else ""))[:300]
+    where = [p for k in ("path", "paths") for p in (args[k] if isinstance(args.get(k), list) else [args.get(k)])
+             if isinstance(p, str) and p]
+    if args.get("pattern") and where:
+        return f"{args['pattern']} in {', '.join(where)}"[:300]
+    return tool_target(args)
+
+
 def _number(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
 
@@ -336,7 +356,7 @@ def tail(events, since=0):
             kind, text = ("message" if not agent else "subagent_message"), _short(d["content"])
         elif t == "tool.execution_start":
             starts[d.get("toolCallId")] = d
-            target = tool_target(d.get("arguments"))
+            target = progress_target(d.get("arguments"))
             kind, text = "tool", who + f"{d.get('toolName')}" + (f" {_short(target)}" if target else "")
         elif t == "tool.execution_complete":
             s = starts.pop(d.get("toolCallId"), {})
@@ -407,7 +427,7 @@ class Progress:
             if main:
                 self.state = "active"
                 self.running[d.get("toolCallId")] = {"name": d.get("toolName"),
-                                                     "target": tool_target(d.get("arguments")),
+                                                     "target": progress_target(d.get("arguments")),
                                                      "since": e.get("timestamp")}
         elif t == "tool.execution_complete" and main:
             self.running.pop(d.get("toolCallId"), None)

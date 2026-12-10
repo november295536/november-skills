@@ -82,6 +82,26 @@ class Recorder(unittest.TestCase):
         self.assertEqual(out["forwarded"], [["session.event", n] for n in notes])
 
 
+class ProgressThrottle(unittest.TestCase):
+    def setUp(self):
+        require_sdk(self)
+
+    def test_a_held_change_is_written_when_the_interval_ends(self):
+        out = probe("progress", {})
+        interval = cd.sdk_events.PROGRESS_INTERVAL
+        self.assertEqual(out["initial"]["phase"], "starting")
+        self.assertEqual(out["held"], "starting")  # within the interval: not written at once
+        self.assertEqual((out["flushed"]["phase"], out["flushed"]["turn"]), ("model", 1))
+        # Written by the timer one interval after the first write (timer jitter only; no process start-up inside).
+        self.assertGreaterEqual(out["second_written"] - out["first_written"], interval - 0.01)
+        self.assertLess(out["flushed_s"], interval + 0.5)
+        self.assertIsNone(out["held_tool"])
+        self.assertTrue(out["pending"])
+        self.assertEqual(out["closed"]["current_tool"]["name"], "view")
+        self.assertFalse(out["pending_after_close"])
+        self.assertEqual(out["after_close"], out["closed"])
+
+
 class Fixtures(unittest.TestCase):
     def setUp(self):
         require_sdk(self)

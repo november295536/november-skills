@@ -3,6 +3,20 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 0.8.0
+
+SDK engine, phase 7: live progress on `--engine sdk`. The CLI engine stays the default and is unchanged.
+
+- `status RUN_ID` on an active SDK-engine run adds `progress`: `phase` (`starting`, `model`, `tool`, `idle`),
+  `turn`, `current_tool` (`name`, `target`, `since`), `tool_calls`, `text_tail` (the last streamed text), `queued`,
+  `question`, `approvals` and `updated`. It is rewritten at most once a second and never lags the run by more.
+- New `tail RUN_ID [--since N] [--wait S]`: the run's events from number `N` on, one line each (`n`, `at`, `kind`,
+  `text`), with `next` for the following call and the current `progress`. `--wait S` waits up to `S` seconds for a
+  new listed event while the run is active. SDK-engine runs only (exit 3 on a CLI-engine run).
+- In `progress` and `tail`, an `apply_patch` call shows the files its patch names and a search shows its paths.
+- Streaming deltas reach only `progress.json`, never `events.jsonl`.
+- Still not on the SDK engine (exit 3): `--tools auto` (0.10.0).
+
 ## 0.7.0
 
 SDK engine, phase 6: `--isolate` on `--engine sdk`, and gc of what the SDK engine leaves. The CLI engine stays the

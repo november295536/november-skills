@@ -1,6 +1,6 @@
 # copilot-delegate as a plugin on the Copilot SDK: implementation plan
 
-Date: 2026-12-08 (revision 10, after review rounds 1–9 and spikes A1–A9; phase 4b, 5 and 6 outcomes added 2026-12-10).
+Date: 2026-12-08 (revision 10, after review rounds 1–9 and spikes A1–A9; phase 4b, 5, 6 and 7 outcomes added 2026-12-10).
 Inputs: `2026-12-08-sdk-engine-context.md`, `2026-12-08-rpc-engine-spike-results.md` (T1–T10, R1–R7, A1–A9),
 `2026-12-08-sdk-engine-acceptance.md` (criteria, `AC-…`), `2026-12-08-sdk-engine-crosscheck.md` (X1–X5, G1–G7),
 `2026-12-08-plugin-distribution.md`, `reviews/2026-12-08-plan-review-consolidated.md` (not published; B1–B4, M1–M19, m1–m9,
@@ -849,7 +849,7 @@ set. Phase 4b (V14, §5 outcomes): `.github/agents` and skills are not loaded, `
 | `answer RUN_ID (--text T \| --choice N \| --prompt-file F) [--id QID]` | `{run_id, answered, question_id, state}` | 0; 3 if no question is pending, the id differs, the choice is invalid, or it was already resolved |
 | `approve RUN_ID --id AID` | `{run_id, approval_id, verdict: "approve", state}` | 0; 3 if `--id` is missing, unknown, or already resolved |
 | `deny RUN_ID [--id AID] [--reason T]` | `{run_id, approval_id, verdict: "deny", state}` | 0; 3 if none pending, several pending without `--id`, unknown id, or already resolved; the reason is the model's feedback |
-| `tail RUN_ID [--since N] [--wait S]` | `{run_id, state, next, progress, events: [{n, at, kind, text}]}` | 0 |
+| `tail RUN_ID [--since N] [--wait S]` | `{run_id, state, next, progress, events: [{n, at, kind, text}]}` | 0; 3 for an unknown or CLI-engine run, or a negative or non-finite `--since` or `--wait` (phase 7); `--wait` ends on a listed event, not on skipped bookkeeping |
 | `doctor [--set-account LOGIN [--host H]] [--adopt-state] [--engine cli\|sdk]` | `{ok, python, plugin_version, engine: {dir, hash, complete, setup_failed}, sdk: {pinned, installed}, cli: {pinned, path, installed_cli}, account: {expected, source, login, host}, env: {refused_present}, platform, sandbox: {supported, features, read_paths, git_grants}, problems}` | 0 or 1 |
 
 Exit codes stay `0`, `1`, `2`, `3`, `124`. `waiting_input` and `waiting_approval` are active states (124 from
@@ -1507,6 +1507,38 @@ phase 4b.
   `Resumes` and `Followups`, `--session --isolate` pinning, parallel isolated runs), `SdkSnapshots` (the
   `test_snapshot.py` cases end to end), `SdkGc`, `SdkWatchdog`, `SdkLeftovers`. `Pruning` is engine-independent
   (pure functions); its new `RUN_DROPPED` names are asserted through `SdkGc`.
+
+**Phase 7 outcomes (0.8.0; live on runtime 1.0.122, macOS, SDK 2.0.9, `claude-haiku-4.5`, `--subagents off`):**
+
+- **`progress.json`:** the recorder feeds every event of the run's session, deltas included, to the progress
+  state and writes `<run_dir>/progress.json` at most once a second. A change the throttle holds back is written by
+  a timer when the second ends, so `status` is never more than one interval behind the last event; the first
+  snapshot (`phase: "starting"`) is written when the recorder starts and the last when it closes. Phases:
+  `starting`, `model` (the main agent is working without a main-agent tool in flight), `tool` (one is; the latest
+  is `current_tool`), `idle` (after the main agent's `session.idle`), and `waiting_input` / `waiting_approval`,
+  which phase 9 publishes (questions and approvals are not built yet; the authority for those states stays
+  `waiting.json`). `text_tail` is the last 400 characters of the main agent's streamed text in the current turn.
+- **`status RUN_ID`** adds `progress` (the contents of `progress.json`, `null` before the first write) while the
+  run is active on the SDK engine; an ended run's status is its summary, unchanged.
+- **`tail RUN_ID [--since N] [--wait S]`** prints `{run_id, state, next, progress, events}`; `n` is the event's
+  line number in `events.jsonl` (or its `.xz`), `next` the cursor for the next call. Only events with something
+  to show are listed (session bookkeeping such as `session.start` or usage samples is skipped, though `next` moves
+  past it). With `--wait` it returns as soon as a listed event numbered `N` or later exists, the run is no longer
+  active, or `S` seconds pass; a skipped event does not end the wait. It exits 0; a negative or non-finite
+  `--since` or `--wait`, an unknown run, or a run whose `run.json` names another engine exits 3 (a CLI-engine run
+  has no `events.jsonl`).
+- **Tool targets in `progress` and `tail`:** as in the summary (`command`, `path`, `url`, `pattern`, `prompt`),
+  except that an `apply_patch` call shows the files its patch names (the first, plus "(+N more)") and a search with
+  `path`/`paths` shows "PATTERN in PATHS".
+- **Live:** a run that called `bash` with `sleep 12 && echo …` showed, through `status` polled about once a second,
+  `starting`, then `model`, then `tool` with `current_tool` `bash` and the command as its target, then `model` with
+  `text_tail` growing from deltas before the final `assistant.message`, then `idle`, then the summary. `tail
+  --since` returned each event once (`user`, `tool`, `tool_done`, `message`, `idle`). The compressed
+  `events.jsonl.xz` held no delta event.
+- **Test locations:** `tests/test_sdk_progress.py` (`SdkProgress`: phases and the current tool through `status`,
+  `tail --since`/`--wait`, deltas only in progress, refusals); the throttle's held-back write is checked on the
+  recorder itself in `tests/test_sdk_engine_runs.py` (`ProgressThrottle`). The fake runtime gained an `until`
+  step (a test's gate file).
 
 ## 6. Documented parity changes
 

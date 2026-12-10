@@ -187,9 +187,48 @@ def followup_halt(arg):
     return out
 
 
+def progress(arg):
+    """Recorder's progress.json: a change the throttle holds back is written when the interval ends, not before;
+    close writes the last state at once and nothing is written after it."""
+    d = tempfile.mkdtemp()
+    ppath = os.path.join(d, "progress.json")
+
+    def read():
+        with open(ppath) as f:
+            return json.load(f)
+
+    def note(type_, data):
+        return {"sessionId": "S1", "event": {"type": type_, "id": type_, "timestamp": "2026-01-01T00:00:00.000Z",
+                                             "data": data}}
+
+    async def run():
+        rec = sdk_engine.Recorder(os.path.join(d, "events.jsonl"), "S1", ppath)
+        out = {"initial": read(), "first_written": rec.progress.written}
+        rec.raw(note("user.message", {"content": "go"}))
+        out["held"] = read()["phase"]
+        t = time.monotonic()
+        while read()["phase"] == "starting" and time.monotonic() - t < 10:
+            await asyncio.sleep(0.01)
+        out["flushed_s"] = time.monotonic() - t
+        out["flushed"] = read()
+        out["second_written"] = rec.progress.written
+        rec.raw(note("tool.execution_start", {"toolCallId": "t1", "toolName": "view", "arguments": {"path": "a"}}))
+        out["held_tool"] = read()["current_tool"]
+        out["pending"] = rec.flush is not None
+        rec.close()
+        out["closed"] = read()
+        out["pending_after_close"] = rec.flush is not None
+        rec.raw(note("session.idle", {}))
+        await asyncio.sleep(sdk_events.PROGRESS_INTERVAL + 0.2)
+        out["after_close"] = read()
+        return out
+
+    return asyncio.run(run())
+
+
 CHECKS = {"hooks": lambda a: asyncio.run(hooks(a)), "recorder": recorder, "parse": parse,
           "options": lambda a: asyncio.run(options(a)), "supervise_hook": supervise_hook,
-          "followup_halt": followup_halt}
+          "followup_halt": followup_halt, "progress": progress}
 
 if __name__ == "__main__":
     print(json.dumps(CHECKS[sys.argv[2]](json.load(sys.stdin)), default=str))

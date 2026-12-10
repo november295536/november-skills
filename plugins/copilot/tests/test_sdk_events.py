@@ -106,6 +106,26 @@ class Module(unittest.TestCase):
         for args in ({"command": "ls"}, {"path": "a"}, {"url": "u"}, {"pattern": "p"}, {"prompt": "x" * 400}, {},
                      None, "s", {"command": "", "path": "b"}):
             self.assertEqual(se.tool_target(args), cd.tool_target(args))
+        self.assertEqual(se.PATCH_FILE.pattern, cd.policy.PATCH_FILE.pattern)
+
+    def test_progress_targets_name_patch_files_and_search_paths(self):
+        patch = "*** Begin Patch\n*** Update File: src.py\n@@\n-a\n+b\n*** Add File: new.py\n+x\n*** End Patch\n"
+        cases = [({"input": patch}, "src.py (+1 more)"),
+                 ({"input": "*** Begin Patch\n*** Delete File: old.py\n*** End Patch"}, "old.py"),
+                 ({"pattern": "TODO", "paths": ["lib", "tests"]}, "TODO in lib, tests"),
+                 ({"pattern": "TODO", "path": "lib"}, "TODO in lib"),
+                 ({"pattern": "TODO"}, "TODO"), ({"command": "ls"}, "ls"), ({"input": "no files"}, None), (None, None)]
+        for args, want in cases:
+            self.assertEqual(se.progress_target(args), want, args)
+        start = {"type": "tool.execution_start", "timestamp": "t",
+                 "data": {"toolCallId": "c1", "toolName": "apply_patch", "arguments": {"input": patch}}}
+        search = {"type": "tool.execution_start", "timestamp": "t",
+                  "data": {"toolCallId": "c2", "toolName": "rg", "arguments": {"pattern": "TODO", "paths": ["lib"]}}}
+        self.assertEqual([e["text"] for e in se.tail([start, search])["events"]],
+                         ["apply_patch src.py (+1 more)", "rg TODO in lib"])
+        p = se.Progress(now=0)
+        p.update(start, now=1)
+        self.assertEqual(p.snapshot()["current_tool"]["target"], "src.py (+1 more)")
 
     def test_deltas_are_not_recorded(self):
         for t in ("assistant.message_delta", "assistant.reasoning_delta", "assistant.streaming_delta",

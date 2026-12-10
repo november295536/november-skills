@@ -372,6 +372,8 @@ class Recorder:
         self.idles = 0
         self.progress = sdk_events.Progress()
         self.progress_path = progress_path
+        self.flush = None  # the timer that writes a change the throttle held back
+        self.publish(force=True)
 
     def write(self, obj):
         line = json.dumps(obj, ensure_ascii=False) + "\n"
@@ -410,21 +412,31 @@ class Recorder:
         if sdk_events.recorded(t):
             self.write(event)
         self.progress.update(event)
-        if self.progress_path:
-            try:
-                sdk_events.write_progress(self.progress_path, self.progress)
-            except OSError:
-                pass
+        self.publish()
         if t == "session.idle" and not event.get("agentId"):
             self.idles += 1
             self.idle.set()
 
+    def publish(self, force=False):
+        """Write progress.json, at most once per PROGRESS_INTERVAL: a change the throttle holds back is written when
+        the interval ends, so `status` is never more than one interval behind. Runs on the event loop."""
+        if not self.progress_path or self.f.closed:
+            return
+        if self.flush is not None and not force:
+            return
+        if self.flush is not None:
+            self.flush.cancel()
+        self.flush = None
+        try:
+            if sdk_events.write_progress(self.progress_path, self.progress, force=force):
+                return
+        except OSError:
+            return
+        delay = self.progress.written + sdk_events.PROGRESS_INTERVAL - time.time()
+        self.flush = asyncio.get_running_loop().call_later(max(0.0, delay), self.publish, True)
+
     def close(self):
-        if self.progress_path:
-            try:
-                sdk_events.write_progress(self.progress_path, self.progress, force=True)
-            except OSError:
-                pass
+        self.publish(force=True)
         with self.lock:
             self.f.close()
 

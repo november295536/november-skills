@@ -1795,7 +1795,12 @@ def cmd_status(args):
     if args.run:
         rdir = run_path(args.run)
         st = current_state(rdir)
-        emit(dict(st, pruned=True) if (read_json(os.path.join(rdir, "run.json")) or {}).get("pruned") else st)
+        meta = read_json(os.path.join(rdir, "run.json")) or {}
+        if meta.get("pruned"):
+            st = dict(st, pruned=True)
+        if st["state"] in ACTIVE and meta.get("engine") == "sdk":
+            st = dict(st, progress=read_json(os.path.join(rdir, "progress.json")))
+        emit(st)
         return EXIT_OK
     out = []
     for rid in sorted(os.listdir(runs_dir()), reverse=True)[:50] if os.path.isdir(runs_dir()) else []:
@@ -1808,6 +1813,32 @@ def cmd_status(args):
                     "started": datetime.fromtimestamp(meta["created"]).isoformat(timespec="seconds"),
                     **({"pruned": True} if meta.get("pruned") else {})})
     emit({"runs": out})
+    return EXIT_OK
+
+
+TAIL_POLL = 0.2
+
+
+def cmd_tail(args):
+    """The run's recorded events from number --since on, digested; with --wait, wait up to S seconds for one while
+    the run is active."""
+    if args.since < 0 or not (0 <= args.wait < float("inf")):  # also NaN
+        raise UsageError("--since and --wait take finite numbers of 0 or more")
+    rdir = run_path(args.run)
+    meta = read_json(os.path.join(rdir, "run.json")) or {}
+    if unknown_format(meta):
+        raise UsageError(f"run {args.run} was {unknown_format(meta)}")
+    if meta and meta.get("engine", "cli") != "sdk":
+        raise UsageError(f"run {args.run} ran on the CLI engine: tail reads SDK-engine runs")
+    deadline = time.time() + args.wait
+    while True:
+        st = current_state(rdir)
+        digest = sdk_events.tail(sdk_events.read_events(os.path.join(rdir, "events.jsonl")), args.since)
+        if digest["events"] or st["state"] not in ACTIVE or time.time() >= deadline:
+            break
+        time.sleep(min(TAIL_POLL, max(0, deadline - time.time())))
+    emit({"run_id": args.run, "state": st["state"], "next": digest["next"],
+          "progress": read_json(os.path.join(rdir, "progress.json")), "events": digest["events"]})
     return EXIT_OK
 
 
@@ -3150,6 +3181,8 @@ def make_parser():
     p = sub.add_parser("result"); p.add_argument("run")
     p = sub.add_parser("status"); p.add_argument("run", nargs="?")
     p = sub.add_parser("stop"); p.add_argument("run")
+    p = sub.add_parser("tail"); p.add_argument("run"); p.add_argument("--since", type=int, default=0)
+    p.add_argument("--wait", type=float, default=0)
     p = sub.add_parser("models"); p.add_argument("--refresh", action="store_true")
     p.add_argument("--engine", choices=["cli", "sdk"])
     p = sub.add_parser("gc"); p.add_argument("--older-than", dest="older_than", type=float, default=7)
@@ -3161,7 +3194,7 @@ def make_parser():
 
 
 COMMANDS = {"run": cmd_run, "resume": cmd_resume, "wait": cmd_wait, "result": cmd_result, "status": cmd_status,
-            "stop": cmd_stop, "gc": cmd_gc, "models": cmd_models, "doctor": cmd_doctor}
+            "stop": cmd_stop, "tail": cmd_tail, "gc": cmd_gc, "models": cmd_models, "doctor": cmd_doctor}
 
 
 def main(argv=None):
@@ -3175,7 +3208,7 @@ def main(argv=None):
     try:
         args = make_parser().parse_args(argv)
         if not args.command:
-            raise UsageError("a command is required: run, resume, wait, result, status, stop, models, gc, doctor")
+            raise UsageError("a command is required: run, resume, wait, result, status, tail, stop, models, gc, doctor")
         if args.command == "run" and args.subagents is not None:
             args.subagents = args.subagents == "on"
         if args.command == "doctor" and args.adopt_state:

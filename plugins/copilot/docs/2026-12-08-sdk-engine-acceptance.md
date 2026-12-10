@@ -106,7 +106,7 @@ These criteria determine when the Copilot SDK (`microsoft-copilot-sdk`, Python, 
   - **Verify:** Automated test + Live check — in a scratch repo with `AGENTS.md` holding a sentinel rule and an instructions directory holding a second sentinel: (a) default run + append rule produces the `AGENTS.md` and append sentinels, (b) `--no-instructions` omits the `AGENTS.md` sentinel, (c) `--instructions-dir` adds its sentinel, (d) resuming a `--no-instructions` run still omits the `AGENTS.md` sentinel.
 
 - **AC-B8 (SHOULD)** Live progress for an active run (phase, active tool name/target, recent streamed text, pending question or approvals) is inspectable via `status RUN_ID` and `tail RUN_ID` without blocking the run or corrupting the event stream.
-  - **Verify:** Automated test — while a simulated run emits `tool.execution_start` and text deltas, `status RUN_ID` reflects the active tool within 1 s and `tail --since` returns new events, while the run completes normally and `events.jsonl` holds no delta events.
+  - **Verify:** Automated test — while a simulated run emits `tool.execution_start` and text deltas, `status RUN_ID` reflects the active tool within 1 s and `tail --since` returns new events, while the run completes normally and `events.jsonl` holds no delta events. Phase 7: automated in `tests/test_sdk_progress.py` and `test_sdk_engine_runs.ProgressThrottle` (a change held back by the one-second throttle is written when the second ends); live, a `bash` call showed in `status` as `current_tool` with its command, `text_tail` grew from deltas, and `events.jsonl.xz` held no delta event.
 
 ---
 

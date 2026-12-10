@@ -35,6 +35,7 @@ pid, session) and every request to scenario["record"], and answers from the scen
                                         the hook said ask, then the typed request ("typed": its fields, default a
                                         shell request for bash); approved, it runs (`effect`: a file it creates)
       {"wait": SECONDS}                 keep serving requests (an abort ends the turn aborted)
+      {"until": PATH}                   the same until PATH exists (a test's gate; at most 60 s)
       {"append": {"path", "text"}}      append text to a file (a run changing the repository's git config)
     (a relative `effect` or `append` path is taken from the session's working directory: an isolated run's clone)
       {"run_file": NAME}                create NAME beside COPILOT_HOME (an unnamed run's run dir: stop-requested)
@@ -341,6 +342,10 @@ class Fake:
                 elif "wait" in step:
                     end = time.time() + step["wait"]
                     self.serve_until(lambda m: False, until=end)
+                elif "until" in step:
+                    end = time.time() + 60
+                    while not os.path.exists(step["until"]) and time.time() < end:
+                        self.serve_until(lambda m: False, until=min(end, time.time() + 0.05))
                 elif "exit" in step:
                     self.record({"exit": step["exit"]})
                     os._exit(step["exit"])
