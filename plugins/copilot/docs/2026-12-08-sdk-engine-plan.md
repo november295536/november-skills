@@ -1708,6 +1708,57 @@ phase 4b.
   wrong shapes with `answer.md` kept; the context options on create, resume and later `--session` turns),
   `tests/test_sdk_contract.py` (`response_schema`, the instruction and system-message option names).
 
+**Phase 11 outcomes (1.0.0; live on runtime 1.0.122, macOS, SDK 2.0.9, `claude-haiku-4.5` unless noted,
+`--subagents off`):**
+
+- **Live suite:** `tests/live/smoke.py --all` (20 checks: auth, the read barrier, read logins with `gh`, `git` and
+  `aws sts` (`AWS_PROFILE` set), the remote-write denial, caller approve/deny and the approval timeout, the `auto`
+  judge (the second command judged `requireApproval` and sent to the caller), a push at `all`, steer,
+  interrupt-and-continue, ask, structured output, a CLI-to-SDK resume, `--sandbox`, usage, a bad model and a bad
+  effort, the later-session context drop, the `git` location and config forms, the git diagnostic). Earlier passes
+  found check bugs and briefs the model read too literally. After the fixes, the first full run failed only
+  `auto_judge` (the model declined the `chmod` itself, so nothing reached the judge); with that brief reframed, a
+  full uninterrupted rerun on the final code, with `AWS_PROFILE` set, passed 20 of 20 (6.93 premium requests). `--vendors` ran one `read` run (search and read, with the outside-root read sent to the
+  caller) and one `auto` run (one native write; the stage that approved it is recorded) on `claude-sonnet-5.5`,
+  `gpt-6.2-sol`, `gemini-4-neon` and `grok-4.7`: 8 of 8.
+- **GPT `apply_patch` finding:** on 1.0.122 `gpt-6.2-sol` sends `apply_patch` arguments as the raw patch text, not
+  JSON. The hook parsed them as JSON and denied the write fail-closed (`policy error: JSONDecodeError`), so a GPT
+  `auto` run could not write. Fixed: an `apply_patch` string is the patch (`input`); any other tool's non-JSON
+  arguments still deny. `progress_target` names the patch's files for the raw form too.
+- **Later `--session` turn (AC-B7):** a turn with `--system-file` and `--instructions-dir` gave both code words; the
+  next turn of the same session without them gave neither.
+- **Git diagnostic:** sourced in the tool's shell, `$BASH` is `/bin/bash`; run as `bash script` it reports the
+  first `bash` on `PATH` instead, so the check sources it.
+- **Rehearsal (rule 6, V6):** on a copy of the state, see the changelog's 1.0.0 entry. The release candidate refused
+  the unadopted copy until `doctor --adopt-state`, then read, settled, resumed (an old `tools: edit` record at
+  `auto`, with the X11 warning) and pruned the old records; the old skill read SDK records, continued a session
+  after an SDK turn, ran an SDK `auto` record narrower (read tools and its shell list) and pruned nothing new. A v1
+  record whose directory is gone cannot be resumed (exit 3, as before).
+- **Cutover and rollback rehearsal (rule 7):** in a scratch `CLAUDE_CONFIG_DIR`, marketplace add and install from
+  the local repository, move the old skill aside, adopt the state, then uninstall and restore: each step exit 0, the
+  restored skill tree byte-identical and working; the real `~/.claude` and the installed skill unchanged
+  (checksum and mtimes). The setup hook takes about 0.35 s on a cold start and 0.05 s after, and prints nothing.
+- **Subagent run (R5-15, AC-C1 subagent leg):** run by the coordinator from a phase-11 script with
+  `--policy read-shell --subagents on`: the main agent's `task` started one `general-purpose` subagent (haiku, by
+  session inheritance), whose `bash` call reached the caller as approval `a1` carrying the subagent's `agent_id`;
+  `done`, 0.33 premium. At `read` there are no `auto_decisions`, so the id is checked on the approval.
+- **Subagent write vectors (AC-C1(6)):** a second coordinator-run script, same options: the subagent ran
+  `echo hi > out.txt` (rule-approved as a redirection into the repository) and `touch x` (sent to the caller as
+  approval `a1` with the subagent's `agent_id`, approved); the sandbox refused both ("Operation not permitted"),
+  neither file exists and `git status` is unchanged; `done`, 0.33 premium.
+- **Rehearsal deviation:** rule 6 asks for a copy of settled runs only; the copy also held the synthetic lost run
+  of the v1 state, which `status` settled as `supervisor_lost` before any resume. Nothing else differed.
+- **Summary parity (AC-A4):** `tests/test_summary_parity.py` runs each recorded CLI fixture end to end on both
+  engines and compares every documented field. Allowed differences, both named in the test: a number's int/float
+  form (`premium_requests` 1 against 1.0), and `disabled_tools` without a "Disabled tools" `session.info`, where
+  the SDK engine reports the tools it removed itself (`skill`, `ask_user` at `all`) and the CLI engine reports none.
+- **Install from GitHub (AC-I2, I3):** in a scratch config and home, the published marketplace installed 0.10.0
+  (clone rolled back to its tag), `marketplace update` + `plugin update` moved it to 0.11.0, the bare
+  `copilot-delegate` and `tf-readonly` ran from the plugin's `bin/`, and `claude plugin details` listed the
+  `copilot` skill. Invoking `/copilot` needs a logged-in Claude in the scratch config: deferred to the phase-12
+  cutover by user decision, 2026-12-11. The update to 1.0.0 is re-run after its push and tag.
+- **Review round 1:** a CLI-engine `all` record resumed on the SDK engine's `all` now carries an X9 warning.
+
 ## 6. Documented parity changes
 
 Each gets a line in SKILL.md, the design doc and the 1.0.0 changelog, and an amended criterion.

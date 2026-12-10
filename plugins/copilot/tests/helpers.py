@@ -107,6 +107,7 @@ class Env(unittest.TestCase):
                           COPILOT_DELEGATE_CONFIG=os.path.join(self.tmp, "config.json"),
                           COPILOT_DELEGATE_ENGINE_DIR=os.path.join(self.tmp, "engines"),
                           COPILOT_DELEGATE_USER_HOME=self.user_home, FAKE_RECORD=self.record,
+                          COPILOT_DELEGATE_ENGINE="cli",
                           FAKE_FIXTURE=fixture("normal.jsonl"), FAKE_MODE="replay")
         os.environ.pop("FAKE_EXIT", None)
         os.environ.pop("COPILOT_DELEGATE_FOLLOWUP_MIN_SECONDS", None)

@@ -3,6 +3,64 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 1.0.0
+
+The SDK engine is the default. Runs drive the pinned Copilot runtime through the Copilot SDK; `--engine cli` (the old
+`copilot -p` engine) stays as an emergency fallback until the soak ends. Design:
+`docs/2026-12-10-sdk-engine-design.md`; upgrade procedure: `docs/upgrade-checklist.md`.
+
+Parity changes (each is in SKILL.md and the design doc):
+
+- **X1** `--allow-shell` is valid with `--tools read` (the shell is offered; the entries join the known reads, each
+  keeping its built-in flag allowlist) and `--tools auto` (approved without the judge); it is a usage error with
+  `--tools all`.
+- **X2** The event stream is `events.jsonl`, compressed to `events.jsonl.xz` after the summary; runs of the CLI
+  engine keep `stdout.raw(.xz)`.
+- **X3** `models` reports `source: "sdk"`, `multiplier` as a number, and `"unpriced": true` for a model without
+  billing data; `source: "cache"` is gone.
+- **X4** `interrupt` without `--prompt-file` ends the run `aborted` / `interrupted`; continue it with `resume` or the
+  session's next turn.
+- **X5** `policies/read-shell.json` is `{"tools": "read", "allow_shell": ["tf-readonly"]}` (it was `tools: edit` plus a
+  read-only allowlist). Read runs run in the macOS sandbox and write nothing; the answer is the handoff.
+- **X8** `--tools edit` is removed and exits 3 on both engines ("`--tools edit` was removed; use `--tools auto`"),
+  for `run`, policy files and `resume --tools`.
+- **X9** `--tools all` no longer denies outward actions (`git push`, `gh`, `aws`, `terraform`, publishes) and
+  approves every permission kind; only `--deny-shell` and the always-applied exclusions refuse calls. At `read` with a
+  shell, the brief starts with the line "You may read with gh, aws and terraform. Do not push, publish, deploy,
+  comment or change anything remote; leave that to the caller." A run the CLI engine recorded at `all` resumes at
+  the SDK engine's `all` with a warning that outward actions are now allowed.
+- **X10** `wait`, `run --wait` and `result` exit 124 on `waiting_input` and `waiting_approval`; `read` runs may pause
+  for the caller.
+- **X11** Legacy `tools: edit` records, including every old `--policy read-shell` run, resume at `auto` with their
+  `allow_shell` as stage-0 approvals and a warning: **an old read-shell review resumes with write capability**.
+  `resume --tools read` keeps it read-only. On the CLI engine such a record is refused.
+
+Other changes:
+
+- The default engine is `sdk` for `run`, `resume`, `models` and `doctor` (`--engine` or `COPILOT_DELEGATE_ENGINE`
+  still choose). `doctor` now reports a missing or failed engine as a problem by default.
+- `--engine cli` accepts `--tools read` (no shell) and `--tools all` only, with their old semantics, and every run on
+  it, and its `models` and `doctor` output, carry a warning that it is an emergency fallback and narrower than the SDK engine (its `all` still denies
+  outward actions). `--tools auto`, read-shell (`--allow-shell` at `read`) and the SDK-only options exit 3 there.
+- `hooks/hooks.json` ships: a `SessionStart` hook runs `bin/copilot-delegate-setup`, which starts the engine install
+  in the background when no engine exists, prints nothing and never fails the session.
+- SKILL.md is rewritten for the SDK engine: the three levels, the new commands (`send`, `interrupt`, `answer`,
+  `approve`, `deny`, `tail`, `doctor`), the waiting states, structured output and context control, and the
+  provider strict-mode rules for `--schema`.
+- New `tests/live/smoke.py`: the opt-in live smoke suite (`--all`, `--check NAME`, `--vendors M1,M2,…`), and
+  `tests/test_skill_doc.py`, which checks SKILL.md against the CLI's options, its size and its examples.
+- New `docs/upgrade-checklist.md` and `docs/2026-12-10-sdk-engine-design.md`.
+- Fixed: GPT models send `apply_patch` arguments as raw patch text, which the `preToolUse` hook denied as a policy
+  error, so they could not write at `auto` or `all`. The raw text is now read as the patch; other tools' non-JSON
+  arguments are still denied.
+
+What the rehearsal on a copied state showed (plan §2 rule 6): no record is lost. The release candidate refuses an
+unadopted state until `doctor --adopt-state`, then reads, settles, resumes and prunes the old records; the old skill
+reads, gc's and continues conversations after SDK turns. Two behaviours change: an old `tools: edit` run resumes at
+`auto` (X11), and the old skill, if it resumes an SDK `auto` run (it does not know `auto`), offers only the read tools
+and the run's `--allow-shell` list, so it is narrower, never wider. Known limitations stay as recorded in the design
+doc.
+
 ## 0.11.0
 
 SDK engine, phase 10: structured output and context control on `--engine sdk`. The CLI engine stays the default and

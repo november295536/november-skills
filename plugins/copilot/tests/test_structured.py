@@ -208,7 +208,7 @@ class Options(Env):
         self.assertFalse(os.path.exists(cd.runs_dir()) and os.listdir(cd.runs_dir()))
 
     def test_older_records_read_the_new_options_as_unset(self):
-        opts, _ = cd.resumed_level("r1", {"tools": "all", "model": "m1"}, None, "sdk")
+        opts, _ = cd.resumed_level("r1", {"tools": "all", "model": "m1"}, None)
         self.assertEqual({k: opts[k] for k in ("schema", "system_file", "system_append", "instructions_dirs")},
                          {"schema": None, "system_file": None, "system_append": None, "instructions_dirs": []})
 

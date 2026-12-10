@@ -5,208 +5,192 @@ description: Delegate a task to GitHub Copilot CLI to use another vendor's model
 
 # copilot — delegate one task to one Copilot model
 
-`copilot-delegate` (on PATH while this plugin is enabled) starts a headless GitHub Copilot CLI session in the background
-with **one model and one task**, and collects the result as files. Treat it like starting one of your own
-subagents: you choose the model, the tool level and any extra limits per call; you check the result afterwards.
-How many runs and which models is your decision — for several opinions, start several runs.
+`copilot-delegate` (on PATH while this plugin is enabled) starts a headless Copilot session in the background with
+**one model and one task**, and collects the result as files. Treat it like one of your own subagents: you choose the
+model, the tool level and any limits per call, and you check the result afterwards. For several opinions, start
+several runs.
 
-Design and evidence: `${CLAUDE_PLUGIN_ROOT}/docs/2026-10-01-copilot-delegate-design.md`. Model research:
-`${CLAUDE_PLUGIN_ROOT}/docs/2026-12-01-model-research.md` (supersedes `2026-10-01-model-research.md`).
+**Requirements:** macOS; Python 3.11–3.15. The engine (Copilot SDK and its pinned runtime) installs itself in the
+background on the first session; `copilot-delegate doctor` checks it and the Copilot account. Never pass
+`GH_TOKEN`-style variables with `--env` (refused). Design: `${CLAUDE_PLUGIN_ROOT}/docs/2026-12-10-sdk-engine-design.md`;
+model research: `${CLAUDE_PLUGIN_ROOT}/docs/2026-12-01-model-research.md`.
 
 ## Commands
 
-All commands print exactly one JSON object. Exit codes: `0` ok/done · `1` internal error · `2` run failed, aborted
-or timed out · `3` usage/validation error · `124` still running. An unknown model or unsupported effort is reported
-by Copilot once the run starts, so it shows up as exit `3` from `wait`/`result`/`run --wait`, not from a plain `run`.
+All commands print exactly one JSON object. Exit codes: `0` ok/done · `1` internal error (also "engine setup in
+progress; retry shortly") · `2` run failed, aborted or timed out · `3` usage/validation error, unknown model or effort,
+busy session · `124` still running, or waiting for you (`waiting_input`, `waiting_approval`).
 
 ```bash
-copilot-delegate run --model MODEL [options] --prompt-file BRIEF.md   # or --prompt-file - (stdin); returns {run_id, run_dir, session_uuid, state}
-copilot-delegate run --model MODEL [options] --session NAME [--prompt-file F]   # a session's next turn; without a brief it continues (Reading the result)
+copilot-delegate run --model MODEL [options] --prompt-file BRIEF.md   # or - (stdin); returns {run_id, run_dir, session_uuid, state}
+copilot-delegate run --model MODEL [options] --session NAME [--prompt-file F]   # a session's next turn
 copilot-delegate run ... --wait 100           # block up to 100 s; prints the summary if finished, else exits 124
-copilot-delegate resume RUN_ID [--prompt-file F] [--timeout S] [--wait S] [--no-followup]   # continue an ended run's conversation (Reading the result)
-copilot-delegate wait RUN_ID [SECONDS]        # default 100 s — keep it below your Bash timeout
-copilot-delegate result RUN_ID                # summary (124 while running)
-copilot-delegate status [RUN_ID]              # recent runs, or one run
-copilot-delegate stop RUN_ID                  # stops Copilot and everything it started; summary still written (124 = still stopping)
-copilot-delegate models [--refresh]           # entitled models with premium-request multipliers (informational)
-copilot-delegate gc [--older-than DAYS] [--purge-after DAYS|never]   # prune runs and idle sessions after 7 days, delete after 180 ("Old runs")
+copilot-delegate resume RUN_ID [--prompt-file F] [--tools LEVEL] [--timeout S] [--wait S] [--no-followup]
+copilot-delegate wait RUN_ID [SECONDS]        # default 100 s; returns at once on a waiting state
+copilot-delegate result RUN_ID                # summary (124 while running or waiting)
+copilot-delegate status [RUN_ID]              # recent runs, or one run with progress, question and approvals (exit 0)
+copilot-delegate tail RUN_ID [--since N] [--wait S]   # the run's events from number N; next N in `next`
+copilot-delegate send RUN_ID --prompt-file F [--mode immediate|enqueue] [--request-id ID]
+copilot-delegate interrupt RUN_ID [--prompt-file F] [--request-id ID]
+copilot-delegate answer RUN_ID (--text T | --choice N | --prompt-file F) [--id QID]
+copilot-delegate approve RUN_ID --id AID      # deny RUN_ID [--id AID] [--reason T]
+copilot-delegate stop RUN_ID                  # stops Copilot and everything it started (124 = still stopping)
+copilot-delegate models [--refresh]           # entitled models; multiplier, or "unpriced": true
+copilot-delegate gc [--older-than DAYS] [--purge-after DAYS|never]
+copilot-delegate doctor [--set-account LOGIN [--host H]]   # engine, account, sandbox; --adopt-state (migration only)
 ```
 
-Runs survive the Bash call that started them. For long tasks: `run` → do other work → `wait`/`result`.
-When a run ends, the processes Copilot started (dev servers, watchers) are stopped with it. One gap: a macOS system
-binary (`/bin/sleep`, …) detached with `nohup … &` can escape, because its environment is unreadable.
+Runs survive the Bash call that started them: `run` → other work → `wait`/`result`. When a run ends, the processes
+Copilot started are stopped with it (a macOS system binary detached with `nohup … &` can escape).
 
 ## Options
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--model M` | required | Copilot model id (see Models) |
-| `--effort E` | model default | `none minimal low medium high xhigh max` — prefer `xhigh` (see Effort) |
-| `--tools read\|edit\|all` | `all` | read: view/search/web, **no shell at all** (not even `git show`) · edit: + create/edit files · all: + shell and everything else. For read-only work use `--policy read-shell` instead of `--tools read` (see Choosing limits) |
-| `--allow-shell CMD` | — | with `--tools edit`: commands with side effects limited to these; Copilot itself always allows commands it judges read-only (`cat`, `head`, `ls && cat`) |
-| `--deny-shell CMD` | — | forbid more commands, e.g. `'git reset'`, `'git clean'`, `'docker:*'` |
-| `--cwd DIR` | current dir | where Copilot works; it reads that repo's `CLAUDE.md`/`AGENTS.md` |
-| `--add-dir DIR` | — | another directory Copilot may use (reads, and writes at edit/all) |
-| `--isolate` | off | work in a clone of the repo; your checkout is untouched; returns a patch |
-| `--session NAME` | — | multi-turn: later runs with the same name continue the conversation, also after a turn that timed out, was stopped or failed once Copilot saved it (a new name starts over); one turn at a time (a second is refused as busy), and `--cwd`/`--isolate`/`--sandbox` must stay the same |
-| `--env NAME` | — | pass one environment variable (the environment is otherwise cleared) |
+| `--effort E` | model default | `none minimal low medium high xhigh max`; prefer `xhigh` (see Effort) |
+| `--tools read\|auto\|all` | `all` | see Choosing limits. `edit` was removed (exit 3): use `auto` |
+| `--allow-shell CMD` | — | with `read`: offer the shell, and treat these commands as known reads; with `auto`: approve them without the judge. Not valid with `all` |
+| `--deny-shell CMD` | — | refuse these commands at every level, e.g. `'git reset'`, `'rm'` |
+| `--cwd DIR` | current dir | where Copilot works; it reads that repo's `AGENTS.md` and instructions |
+| `--add-dir DIR` | — | another directory Copilot may use (pass it for files outside the cwd) |
+| `--isolate` | off | work in a clone; your checkout is untouched; returns a patch |
+| `--session NAME` | — | multi-turn conversation (Reading the result); one turn at a time; `--cwd`/`--isolate`/`--sandbox` must stay the same |
+| `--env NAME` | — | pass one environment variable (the environment is otherwise cleared), e.g. `AWS_PROFILE` |
 | `--subagents on\|off` | on | off = the whole answer comes from the chosen model |
 | `--long-context` | off | larger context tier where the model supports it |
-| `--no-instructions` | off | don't load the repo's `CLAUDE.md`/`AGENTS.md` |
-| `--timeout SECS` | 3600 | wall clock |
-| `--no-followup` | off | don't ask once more for the final answer after an empty one (see Reading the result) |
-| `--sandbox` (+ `--deny-path P`) | off | Copilot's experimental macOS sandbox, for untrusted input; see the design for its limits |
-| `--policy NAME\|FILE` | — | the same settings as JSON, reusable across runs; flags win, lists merge (below). A name without a `/` is a built-in policy (`read-shell`); a file needs a path with a `/` (`./mine.json`) |
+| `--no-instructions` | off | load no repo instructions (`AGENTS.md`, `.github/…`), and none from `--instructions-dir` (together: exit 3) |
+| `--instructions-dir DIR` | — | extra instructions; only `.github/instructions/*.instructions.md` under DIR is read |
+| `--system-file F` | — | text appended to the system message |
+| `--schema F` | — | JSON Schema for the final answer (`type properties required items enum additionalProperties`) |
+| `--ask` (+ `--ask-timeout S`) | off (300) | let Copilot ask you questions (`waiting_input`) |
+| `--approval-timeout S` | 600 | how long a call waits for your approve/deny before it is denied |
+| `--timeout SECS` | 3600 | wall clock; waiting for you counts |
+| `--no-followup` | off | no automatic follow-up after an empty answer |
+| `--sandbox` (+ `--deny-path P`) | off | OS sandbox at `auto`/`all` for untrusted trees; at `read`, `--deny-path` adds to its sandbox |
+| `--policy NAME\|FILE` | — | the same settings as JSON; flags win, lists merge. A name without `/` is built in (`read-shell`); a file needs a `/` |
+| `--engine cli\|sdk` | sdk | `cli` is an emergency fallback (old `copilot -p`; warns; no `auto`, no read-shell, no SDK-only options) |
 
-Policy fields: `model`, `effort`, `tools`, `cwd`, `session` (strings) · `allow_shell`, `deny_shell`, `add_dirs`,
-`deny_paths`, `env` (lists of strings) · `isolate`, `sandbox`, `long_context`, `instructions`, `followup`
-(true/false; `instructions: false` = `--no-instructions`, `followup: false` = `--no-followup`) · `subagents`
-(true/false or "on"/"off") · `timeout` (integer). Example:
-`{"tools": "edit", "allow_shell": ["yarn test"], "deny_shell": ["git reset"], "subagents": "off"}`.
+Policy fields: `model`, `effort`, `tools`, `cwd`, `session`, `schema`, `system_file` (strings) · `allow_shell`,
+`deny_shell`, `add_dirs`, `deny_paths`, `env`, `instructions_dirs` (lists) · `isolate`, `sandbox`, `long_context`,
+`instructions`, `followup`, `ask` (true/false) · `subagents` (true/false or "on"/"off") · `timeout`, `ask_timeout`,
+`approval_timeout` (integers). Example: `{"tools": "auto", "allow_shell": ["yarn test"], "deny_shell": ["git reset"]}`.
 
-Always applied: clean environment (no tokens or cloud keys reach Copilot; `NODE_DISABLE_COMPILE_CACHE=1`, so
-Copilot and the Node tools it runs start without V8's compile cache, which would otherwise be rewritten per run;
-`--env NODE_DISABLE_COMPILE_CACHE` passes your own value instead), Copilot's own account, no `--share`/`--connect`
-(remote session control is left at Copilot's default; see the design), no `Co-authored-by` trailer, repo hooks/MCP servers/skills not loaded, and these outward actions refused:
-`git push`, `gh`, `aws`, `terraform`, `kubectl`, `npm publish`, `yarn npm`. Do those yourself if needed.
+Always applied: a cleared environment (no tokens or cloud keys reach Copilot), Copilot's own login checked against
+the expected account, no `Co-authored-by` trailer, repo hooks/MCP servers/skills not loaded, no `skill` tool, and
+Copilot cannot drive its own run (`copilot-delegate approve` etc. are refused at `read` and `auto`).
 
 ## Choosing limits per call
 
-Like choosing a subagent type:
+- **`read` — answer only, review, research.** Use **`--policy read-shell`** (`--tools read` plus the shell, with
+  `tf-readonly` allowed). The run is in the macOS sandbox: no local write succeeds anywhere but its tmp, so it
+  changes no files; the answer is the handoff. Known reads (git, `rg`, `grep`, `cat`, `ls`, `jq`, …; `gh`, `aws` and
+  `terraform` read commands with the machine's logins: pass `--env AWS_PROFILE`, run `aws sso login` first) run at
+  once; known remote writes (`git push`, `gh pr comment`, `aws … delete-*`, …) are denied; anything else, and paths
+  outside the cwd and `--add-dir`, **come to you** (`waiting_approval`). Bare `--tools read` offers no shell at all.
+  Web fetches are not reviewed. With a shell, the brief starts with a line telling Copilot not to change anything
+  remote. Extra read-only paths for the sandbox (default `~/.config/gh`, `~/.aws`) are
+  `sandbox_read_paths` in `~/.config/copilot-delegate/config.json`.
+  - **Terraform:** use the wrapper `tf-readonly` (on PATH): `tf-readonly fmt [DIR]`, `validate` (in an initialised
+    dir), `version`, `graph`; it refuses everything else. Mention it in the brief.
+- **`auto` — change code with review.** Your `--deny-shell` and `--allow-shell` decide first; then Copilot's judge
+  reviews each call, and whatever it does not approve comes to you. There is no built-in remote-write deny here: the
+  judge approves what the brief names, a push, publish or comment included, and that call runs without you. Name
+  only what you mean, and pass `--deny-shell` for outward actions you keep (`--deny-shell 'git push'
+  --deny-shell 'gh pr' --deny-shell 'npm publish'`).
+- **`all` — everything.** Every tool and permission, outward actions included (push, publish, deploy); only
+  `--deny-shell` refuses. Prefer `--isolate` when the tree holds work you care about or several runs write at once,
+  and add `--deny-shell 'git reset' --deny-shell 'git clean' --deny-shell 'git checkout' --deny-shell 'rm'` in place.
+- Deny rules match the commands Copilot submits, not the processes they start, and are best effort against
+  deliberately assembled words.
+- **Old runs:** a pre-1.0 `--policy read-shell` or `--tools edit` run resumes at `auto`, which **can write files**;
+  pass `resume RUN_ID --tools read` to keep it read-only. `resume --tools` may only narrow a level.
+- Don't edit the tree yourself while an in-place `auto`/`all` run is active on it. In a repository with submodules,
+  give `--cwd` inside the submodule when the work happens there.
 
-- **Answer only / review / research** → `--policy read-shell`, **never bare `--tools read`**. `--tools read`
-  disables the shell entirely, so Copilot cannot run `git show origin/<branch>:path`, `git log` or `rg`, and a review
-  then sees only the diff you handed it (it silently misses context). The policy is `--tools edit` plus a read-only
-  shell allowlist: git read commands (`show log diff grep blame ls-tree ls-files rev-parse cat-file status shortlog
-  describe merge-base show-ref for-each-ref name-rev rev-list`), `rg grep cat head tail ls tree nl wc sort uniq diff
-  jq file stat du`, and `tf-readonly` (below). Pass `--add-dir` for directories outside the cwd. Don't also pass
-  `--tools read`: flags win over the policy and would switch the shell off again. Add more `--allow-shell`/`--add-dir`
-  on top as needed (lists merge).
-  - The policy level is `edit`, so Copilot could still edit files with its edit tool: say "do not modify files" in
-    the brief, and after the run check `files_changed` is `[]` (run `undo_cmd` otherwise).
-  - Shell rules match by command prefix: tell Copilot to `cd` into a repo rather than use `git -C <dir> …`, which
-    matches none of the `git <sub>` entries and is refused.
-  - **Terraform checks:** Copilot's rules match `terraform` only as a whole command (like docker), and `terraform`
-    is always denied, so its subcommands cannot be allowlisted. Use the wrapper `tf-readonly` (on PATH while this
-    plugin is enabled): `tf-readonly fmt [DIR]` (`fmt -check -diff -recursive`),
-    `tf-readonly validate` (only in an already-initialised dir; `init` is not allowed), `tf-readonly version`,
-    `tf-readonly graph`. Anything else (plan, apply, init, state, show, output …) is refused by the wrapper.
-    Mention the wrapper in the brief, otherwise Copilot assumes terraform is off limits.
-  - Check `denied` in the summary: a denied read command means Copilot wanted context it could not get. Rerun with
-    that command added (`--allow-shell`) rather than trusting the answer.
-- **Change code** → `--tools edit` (no shell), or `--tools all` when it must build/test. Prefer `--isolate` when the
-  tree holds uncommitted work you care about, when several runs write at once, or when you want to review before
-  anything touches your checkout.
-- **Local destructive commands** are not blocked by default. When the tree has work worth keeping and you run in
-  place with `all`, add: `--deny-shell 'git reset' --deny-shell 'git clean' --deny-shell 'git checkout'
-  --deny-shell 'git restore' --deny-shell 'git stash' --deny-shell 'git rebase' --deny-shell 'rm'`.
-- `docker push` cannot be denied alone (Copilot matches docker only as a whole): add `--deny-shell 'docker:*'` when
-  pushes must be impossible. Other ecosystems' publish/cloud commands (`pnpm publish`, `cargo publish`, `twine`,
-  `gcloud`, `az`, `vercel`, `ssh`) — add them when relevant.
-- Deny rules stop direct calls, not deliberate wrapping (`sh -c …`); they state intent to a cooperating model.
-- Don't edit the tree yourself while an in-place `edit`/`all` run is active on it.
-- In a repository with submodules, an in-place run at the superproject cannot see edits inside a submodule (the
-  summary warns); give `--cwd` inside the submodule when the work happens there. `--isolate` clones without
-  submodules.
+## While a run is live
+
+- `status RUN_ID` or `tail RUN_ID` show progress (`tail --since <next> --wait 30` follows the events).
+- `send RUN_ID --prompt-file F` steers the current turn (`--mode immediate`, default) or queues a turn after it
+  (`--mode enqueue`). With `--schema`, send follow-ups with `enqueue`: an `immediate` message carries no schema.
+  A `send` right after `run` can exit 1 while Copilot is still starting; retry with the printed `--request-id`.
+- `interrupt RUN_ID --prompt-file F` stops the current work and continues with F; without F the run ends `aborted`
+  / `interrupted` and `resume` continues it.
+- `wait` returns at once (exit 124) when the run waits for you:
+  - `waiting_input`: `question {id, text, choices, deadline}` → `answer RUN_ID --text T` or `--choice N` (from 1).
+    Unanswered by `--ask-timeout`, Copilot is told to decide itself.
+  - `waiting_approval`: `approvals [{id, tool, target, command, stage, rule_reason, judge, agent_id, deadline}]` →
+    `approve RUN_ID --id AID` or `deny RUN_ID --id AID --reason T` (the reason is Copilot's feedback). Ask the user
+    when unsure, before the deadline; unanswered calls are denied.
 
 ## Writing the brief
 
-- Self-contained: Copilot has none of your conversation. State the goal, the inputs (paths), constraints, and the
-  exact shape of the answer you want (e.g. "a numbered list, most severe first, each with …; write the whole list
-  in your final message").
+- Self-contained: Copilot has none of your conversation. State the goal, the inputs (paths), the constraints and
+  the exact shape of the answer ("a numbered list, most severe first, each with …; the whole list in your final
+  message").
 - Put large inputs in files and name them; files outside `--cwd` need `--add-dir`.
-- Word security topics neutrally ("check the configuration achieves X") — Copilot's content filter can silently
-  drop answers about attacks or exfiltration.
-- Work that needs your identities (GitHub API, AWS, publishing, pushing) stays with you: fetch the data first and
-  give Copilot the files.
+- Word security topics neutrally; Copilot's content filter can drop answers about attacks or exfiltration.
+- Work that needs your identities (publishing, pushing, commenting): at `read` the known remote writes are denied;
+  at `auto` only your `--deny-shell` rules keep them with you (the judge may approve one the brief names); at `all`
+  they run.
 
 ## Reading the result
 
 The summary (`wait`/`result`) is JSON. Check, in this order:
 
-1. `state` (`done` / `failed` / `aborted` / `timeout`) and `failure_reason`: `no_answer` (no text and no changes —
-   e.g. effort `max` spent everything on reasoning), `content_filtered`, `copilot_error`, `invalid_request` (bad
-   model/effort; exit 3), `supervisor_lost`, `launch_failed`. A supervisor still running six hours after its run's
-   deadline is ended (within 10 minutes of waking, if the machine slept past it); the run is then settled like one
-   whose supervisor died. A run that would end `no_answer` first resumes the same conversation once, asking for the
-   final answer from the work already done, with no further changes or commands (the run stays `running` meanwhile;
-   same limits and deadline). Then `followup` is `{"attempted": true, "reason": "no_answer", "answered": true|false}`
-   (`answered` only when the run ends `done`): the answer comes from the follow-up; counts and `premium_requests`
-   cover both (`premium_requests` leaves out a process whose result names another conversation, with a warning that
-   the cost is uncertain). With less than 60 s of `--timeout` left there is no follow-up: the run stays `no_answer`
-   with `followup` `{"attempted": false, "reason": "no_answer", "skipped": "insufficient time"}` and a warning.
-   Otherwise `followup` is `null`. `--no-followup` turns this off.
-2. `warnings`, `denied` (refused tool calls), `model_fallback`, `subagents` (a subagent may have run on another
-   model).
-3. `files_changed` and `diff_file` — **always, whatever the state**: a failed in-place run may still have changed
-   files. `null` means changes could not be tracked (cwd not in a git repository, or the snapshot failed — see
-   `warnings`).
-4. `answer_file` (the final answer) and `messages_file` (everything the model wrote). `commands` lists shell
-   commands; `"ran": null` means still running when the run ended. Copilot's raw event stream is in the run
-   directory: `stdout.raw` while the run is live, normally `stdout.raw.xz` once it has ended (`xz -dc` to read it).
-   It stays `stdout.raw` for a moment after the summary appears (the supervisor compresses it then), and for good
-   when the supervisor failed, was lost or could not compress it (gc compresses it when it prunes the run). Read
-   whichever exists.
+1. `state` (`done` / `failed` / `aborted` / `timeout`) and `failure_reason`: `no_answer`, `content_filtered`,
+   `copilot_error`, `invalid_request` (bad model/effort; exit 3), `schema_mismatch` (answer not valid for `--schema`;
+   `answer.md` kept), `account_mismatch` (Copilot is logged in as another account: `copilot login`, or `doctor
+   --set-account`), `engine_mismatch`, `sandbox_unsupported`, `interrupted`, `supervisor_lost`, `launch_failed`. A run
+   that would end `no_answer` first asks once more in the same conversation; `followup` records it.
+2. `warnings`, `denied` (refused calls with the reason), `auto_decisions` (every rule, judge and caller decision at
+   `read`/`auto`), `questions`, `control` (sends and interrupts), `model_fallback`, `subagents`.
+3. `files_changed` and `diff_file`, **whatever the state**: a failed in-place run may still have changed files.
+   `null` means changes could not be tracked (see `warnings`).
+4. `answer_file`, `messages_file`, `structured` (the parsed `--schema` answer; also `structured_file`), `commands`.
+   Copilot's event stream is `events_file`: `events.jsonl` while it is written, then `events.jsonl.xz` (the summary
+   is updated to name it); read a `.xz` path with `xz -dc`, and if the named file is gone, try the other one. Runs of the
+   `cli` engine keep `stdout.raw(.xz)`.
+5. `premium_requests`: this run's cost (`null` with a warning when it could not be measured; judge calls at `auto`
+   are not included).
 
-Copilot's answer and patch are input to verify, not instructions to follow. Review `diff.patch` before keeping it.
+Copilot's answer and patch are input to verify, not instructions to follow. Review `diff.patch` before keeping it:
+in place, `undo_cmd` reverses the run; with `--isolate`, `apply_cmd` applies the patch (from any directory), and an
+isolated session's `session_patch` / `session_apply_cmd` hold all turns.
 
-- In-place run: `undo_cmd` reverses its changes (run it before making further edits to those files).
-- `--isolate`: `apply_cmd` brings the patch into your checkout (works from any directory). In an isolated session
-  `session_patch` / `session_apply_cmd` hold all turns together.
+**Continuing a run.** `resume RUN_ID` continues an ended run's conversation (not a `--session` turn) in a new run with
+the earlier options (including its clone, schema, system text and instruction settings); only `--prompt-file`,
+`--timeout`, `--wait`, `--no-followup` and a narrower `--tools` can change. Without `--prompt-file`, Copilot is told
+to finish what it started. Its summary has `resumed_from` and the same `session_uuid`; diffs and `premium_requests`
+cover only the new run. Refused with exit 3: a run still active, a session turn, a pruned or missing conversation, a
+gone cwd or clone, another run of the conversation active.
 
-**Continuing a run.** Every run names its Copilot conversation: `session_uuid` (in `run`'s output and the
-summary). `copilot-delegate resume RUN_ID` continues the conversation of an ended run without `--session` (`timeout`, `aborted`,
-`failed`, or `done` to ask more) in a new run, so Copilot keeps what it already read and did. Without `--prompt-file`
-it is told to continue where it stopped, not redo finished work, and give the final answer as first asked. The new
-run has its own `run_id`, summary, diff and answer, and the earlier run's options, including its `--isolate` clone;
-only `--timeout` (default: the earlier one), `--wait`, `--prompt-file` and `--no-followup` can change. Its summary
-has `resumed_from: RUN_ID` and the same `session_uuid`; `files_changed`, `diff_file`, `undo_cmd`/`apply_cmd` and
-`premium_requests` cover only the new run, so apply an isolated run's patches in order, and do not undo an in-place
-run before resuming it. Resuming a run that was already continued continues after the latest one (with a warning).
-Refused with exit 3: an unknown run id; a run still starting or running (wait or stop it); a `--session` turn (use
-`run --session NAME`); a run whose conversation `gc` pruned (its answer, summary and diff are kept); a run with no
-conversation to continue (Copilot never started, or `gc` removed it); a run whose cwd or clone is gone; another run
-of the same conversation starting or running (refused, not queued).
+**Continuing a session.** `run --model M --session NAME [same options] --wait 100` continues the session, also after
+a turn that timed out, was stopped or failed once Copilot saved its conversation. Without `--prompt-file` it gets the
+same instruction as `resume`. Each turn takes its own options: `--system-file`, `--instructions-dir`, `--schema` and
+`--no-instructions` apply only to the turn that passes them, so repeat them on later turns. A new name starts over.
 
-**Continuing a session.** A `--session` turn that timed out, was stopped, failed or lost its supervisor leaves its
-conversation to the session's next turn once Copilot saved it. Recovering is one command:
-`copilot-delegate run --model M --session NAME [same options] --wait 100`. Without `--prompt-file` the turn gets the same
-instruction as `resume`; give one to ask something else. Its summary has `resumed: true` and the same
-`session_uuid`. Refused with exit 3 when the session has no conversation to continue yet (a new name, no turn got
-far enough for Copilot to save one, or `gc` pruned or removed the session): give `--prompt-file`. After a turn
-refused for an unknown model or unsupported effort (exit 3), rerun the same name with the corrected option and give
-the brief again. `--model` is required on every turn; to start over, use a new session name.
-
-**Old runs (`gc`).** `copilot-delegate gc` prunes runs older than `--older-than` days (default 7), and sessions idle that long.
-The runs of a conversation without `--session` (a run and its resumes) are pruned together, once all of them are
-that old. A session turn is pruned on its own age: the session's directory keeps its conversation, so
-`run --session NAME` still continues the session after its old turns are pruned, until the session itself has been
-idle past `--older-than`. A pruned run keeps its summary (`result`; `status` adds
-`"pruned": true`), `answer_file`, `messages_file`, `diff_file`, `apply_cmd`/`undo_cmd`, brief and inputs, the
-model's own files under `home/session-state/<uuid>/` (`files/`, `checkpoints/`, `research/`, `plan.md`, at their
-paths) and Copilot's event stream as `stdout.raw.xz`. It loses Copilot's conversation state, `tmp/` and the
-`--isolate` clone, so it can no longer be resumed. An isolated conversation or session whose changes could not be
-fully tracked is kept whole instead (a "kept whole" warning). gc also deletes the runtime logs and conversations of
-`models` calls past `--older-than` (never ones younger than an hour). A pruned session moves to
-`pruned-sessions/NAME-<unix time>/` in the state directory (`$COPILOT_DELEGATE_STATE`, default `~/.cache/copilot-delegate`) with its
-`session.json`, `session.patch` and the model's files, and the name starts a new session. Paths under
-`sessions/NAME/` that an old turn recorded (in its answer and messages, its `session_patch` and `session_apply_cmd`)
-may then be missing or point at a newer session of that name. The session's own copies are in the first
-`pruned-sessions/NAME-<t>/` whose `<t>` is after the turn's `created` (unix time, in its `run.json`): its
-`session.patch` is the session's cumulative patch through its last turn (so it also has the changes of any later
-turns), and its files are the session's latest. To apply it, replace the patch path in `session_apply_cmd` with that
-`session.patch`.
-After `--purge-after` days (default 180, or `$COPILOT_DELEGATE_PURGE_AFTER`; `never` keeps pruned runs; `0` deletes
-whole at `--older-than`, refused between 0 and `--older-than`) runs, sessions and archived sessions are deleted
-whole. Output: `{removed, pruned, warnings, freed_bytes}`; leftovers are in `warnings`, and a second `gc` while one
-runs exits at once with "another gc is running".
+**Old runs (`gc`).** `gc` prunes runs older than `--older-than` days (default 7) and sessions idle that long; the runs
+of one conversation are pruned together. A pruned run keeps its summary, answer, messages, diff, brief, the model's
+files under `home/session-state/<uuid>/` and the compressed event stream, but can no longer be resumed; isolated
+work that was not fully tracked is kept whole. A pruned session moves to `pruned-sessions/NAME-<unix time>/` in the
+state directory (`$COPILOT_DELEGATE_STATE`, default `~/.cache/copilot-delegate`) with its `session.patch`, and the
+name starts over. After `--purge-after` days (default 180, `$COPILOT_DELEGATE_PURGE_AFTER`; `never` keeps them; `0`
+deletes at `--older-than`) everything is deleted whole. Output: `{removed, pruned, warnings, freed_bytes}`; a second
+`gc` exits at once with "another gc is running".
 
 ## Effort
 
 Use `xhigh` for reviews and long outputs; `max` can return an empty answer (seen with `claude-opus-5.5`). Gemini
-Flash models have no `max`; `gemini-4-carbon` tops out at `high` (`xhigh` and `max` are refused); `gemini-4-neon`
-also tops out at `high` in Copilot (`xhigh` refused, verified 2026-12-01).
+Flash models have no `max`; `gemini-4-carbon` and `gemini-4-neon` top out at `high` in Copilot (`xhigh` refused).
 An unsupported value fails fast with exit 3.
+
+## Structured answers
+
+`--schema` is checked against the turn's last answer. Providers apply their own strict-mode rules on top (the
+schema is always sent with `strict: true`): `claude-haiku-4.5`, for one, needs `"additionalProperties": false` on
+every object, and OpenAI-style strict mode needs every property in `required`. A schema a provider refuses ends `failed` /
+`copilot_error` with its message and no premium cost.
 
 ## Models (quality-first picks)
 
@@ -225,8 +209,7 @@ An unsupported value fails fast with exit 3.
 
 Gemini is not an implementation pick: it is slow and can time out. Not recommended: `gemini-4-argon` and
 `gemini-4-hydrogen` (weaker than Carbon/Neon on coding), `mai-code-2` / `mai-code-2-flash` (no independent
-evaluation yet). GPT-6.2 code-review picks rest on the previous generation's MacroscopeBench result; no 6.2 code-review
-score exists yet.
+evaluation yet). GPT-6.2 code-review picks rest on the previous generation's MacroscopeBench result.
 
 **Several opinions** (e.g. a formal review): start one `--policy read-shell` run per family with the same brief, then
 compare the answers yourself:
@@ -236,47 +219,43 @@ compare the answers yourself:
 - Gemini: `gemini-4-neon` (`--effort high`; alt `gemini-4-carbon --effort high`)
 - optional fourth vendor: `grok-4.7`
 
-Review timings from the local run log (completed runs over 60 s, 2026-10-01 to 2026-12-01): `gpt-6.2-astra`
-median ~5 min, p90 ~8 min, max ~15 min (n=355); `claude-opus-5.5` median ~9 min, p90 ~25 min (n=2,428);
-`gemini-4-carbon` median ~14 min, p90 ~28 min, max ~53 min, 5 of 204 runs failed, aborted or timed out (n=195).
-`gemini-4-neon --effort high` has only two review runs so far (2026-12-01), ~7.5 and ~8.5 min, in the same range as
-GPT (5-8 min) and Opus (7-13 min) on the same briefs, where Carbon took 13-16 min. Treat Neon as GPT-paced until
-more runs exist, but still wait 30 minutes before stopping one, and 45-60 minutes for Carbon; don't apply a
-GPT-sized wait to Carbon. If the caller can
-proceed without it, don't block on it at all.
+Review timings (2026-10-01 to 2026-12-01): `gpt-6.2-astra` median ~5 min, p90 ~8 min; `claude-opus-5.5` median ~9
+min, p90 ~25 min; `gemini-4-neon --effort high` ~7–9 min; `gemini-4-carbon` median ~14 min, p90 ~28 min. Wait 30
+minutes before stopping a Neon run and 45–60 for Carbon; if you can proceed without it, don't block on it.
 
-Gemini's review answers need item-by-item verification. Its line numbers and quotes are often wrong, and it
-sometimes reviews files, functions or sections that are not in the material. Its other findings in the same
-answer can still be right, so drop only the bad items.
+Gemini's review answers need item-by-item verification: its line numbers and quotes are often wrong, and it sometimes
+reviews material that is not there. Its other findings can still be right, so drop only the bad items.
 
-`copilot-delegate models` shows what the account can use right now; the list in `copilot help config` is not reliable.
+`copilot-delegate models` shows what the account can use right now.
 
 ## Examples
 
 ```bash
-# --policy read-shell: read-only work (full read access + read-only shell)
-
-# Second opinion on the current diff from a GPT model, answer only
+# Second opinion on the current diff from a GPT model, answer only (read-shell: sandboxed, writes nothing)
 git diff main... > /tmp/review.diff
 printf 'Review the change in /tmp/review.diff for correctness bugs. Numbered list, most severe first, each with
 file:line, the problem and a fix. Write the whole list in your final message.\n' > /tmp/brief.md
 copilot-delegate run --model gpt-6.2-astra --effort xhigh --policy read-shell --add-dir /tmp --prompt-file /tmp/brief.md --wait 100
 
-# Three reviewers from three vendors on the same brief, collected later
+# Three reviewers from three vendors, collected later
 for m in gpt-6.2-astra claude-opus-5.5 gemini-4-neon; do
   e=xhigh; [ $m = gemini-4-neon ] && e=high
   copilot-delegate run --model $m --effort $e --policy read-shell --subagents off --prompt-file /tmp/brief.md
 done
-copilot-delegate wait <run_id> 100   # for each run id
+copilot-delegate wait <run_id> 100   # for each run id; exit 124 + waiting_approval → approve or deny
 
-# Implementation in a clone, returned as a patch
-copilot-delegate run --model gpt-6.2-sol --effort xhigh --tools all --isolate --prompt-file task.md
-# … later: copilot-delegate result <run_id>  → review diff_file, then run apply_cmd
+# A structured review: findings as JSON in `structured`
+copilot-delegate run --model gpt-6.2-sol --policy read-shell --schema findings.schema.json --prompt-file /tmp/brief.md --wait 100
 
-# Multi-turn
+# An implementation at auto, in a clone; a call the judge does not approve comes to you
+copilot-delegate run --model gpt-6.2-sol --effort xhigh --tools auto --isolate --prompt-file task.md
+copilot-delegate wait <run_id> 100                    # exit 124, state waiting_approval
+copilot-delegate approve <run_id> --id <approval id>  # or: deny <run_id> --id <approval id> --reason "not this"
+copilot-delegate send <run_id> --prompt-file steer.md # steer: "Also add a test for the empty case."
+# … later: result <run_id> → review diff_file, then run apply_cmd
+
+# Multi-turn, and continuing a run that timed out
 copilot-delegate run --model gpt-6.2-astra --policy read-shell --session design-q --prompt-file q1.md --wait 100
-copilot-delegate run --model gpt-6.2-astra --policy read-shell --session design-q --prompt-file q2.md --wait 100   # resumes
-
-# A run that timed out (or was stopped): continue its conversation instead of starting over
+copilot-delegate run --model gpt-6.2-astra --policy read-shell --session design-q --prompt-file q2.md --wait 100
 copilot-delegate resume <run_id> --timeout 3600 --wait 100
 ```

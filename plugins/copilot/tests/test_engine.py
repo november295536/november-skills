@@ -22,7 +22,7 @@ from helpers import Env, cd
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN = os.path.realpath(os.path.join(HERE, ".."))
-HOOKS = os.path.join(HERE, "fixtures", "hooks", "hooks.json")
+HOOKS = os.path.join(PLUGIN, "hooks", "hooks.json")
 es = cd.engine_setup
 PLATFORM = es.runtime_platform()
 REAL_UV = shutil.which("uv")
@@ -322,8 +322,13 @@ class Pins(unittest.TestCase):
             self.assertRegex(r[0], r"^[a-z0-9-]+==[0-9][0-9a-z.]*$")
             self.assertTrue(r[1:] and all(h.startswith("--hash=sha256:") for h in r[1:]), r[0])
 
-    def test_no_hook_is_shipped_before_1_0_0(self):
-        self.assertFalse(os.path.exists(os.path.join(PLUGIN, "hooks")))
+    def test_the_setup_hook_ships_from_1_0_0(self):
+        with open(os.path.join(PLUGIN, ".claude-plugin", "plugin.json")) as f:
+            self.assertGreaterEqual(int(json.load(f)["version"].split(".")[0]), 1)
+        with open(HOOKS) as f:
+            hooks = json.load(f)["hooks"]
+        self.assertEqual(hooks, {"SessionStart": [{"hooks": [
+            {"type": "command", "command": '"${CLAUDE_PLUGIN_ROOT}/bin/copilot-delegate-setup"'}]}]})
 
 
 class Setup(EngineTest):

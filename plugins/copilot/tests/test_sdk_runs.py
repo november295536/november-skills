@@ -5,6 +5,7 @@ from sdk_helpers import SdkEnv, cd  # noqa: F401 (first: offline guard)
 import json
 import lzma
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -313,7 +314,7 @@ class SdkRuns(SdkRunEnv):
 
 class SdkOptions(SdkRunEnv):
     def test_levels_and_options_this_release_refuses(self):
-        for argv, text in ((("--tools", "edit"), "was removed on the SDK engine; use --tools auto"),
+        for argv, text in ((("--tools", "edit"), "--tools edit was removed; use --tools auto"),
                            (("--tools", "all", "--allow-shell", "x"), "not valid with --tools all"),
                            (("--tools", "all", "--deny-path", "/x"), "--deny-path")):
             code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp, *argv)
@@ -321,12 +322,27 @@ class SdkOptions(SdkRunEnv):
             self.assertIn(text, out["error"], argv)
         self.assertEqual(os.listdir(cd.runs_dir()) if os.path.isdir(cd.runs_dir()) else [], [])
 
-    def test_cli_engine_keeps_its_levels(self):
+    def test_the_default_engine_is_sdk(self):
+        os.environ.pop("COPILOT_DELEGATE_ENGINE")
+        self.save_scenario(turn=[{"message": "done"}])
+        code, s = self.run_sdk("--tools", "all")
+        self.assertEqual((code, s["state"]), (0, "done"), s)
+        self.assertEqual(cd.read_json(os.path.join(s["run_dir"], "run.json"))["engine"], "sdk")
+        self.assertNotIn(cd.CLI_FALLBACK, s["warnings"])
+        self.assertEqual(len(self.create_params()), 1)
+
+    def test_cli_engine_is_a_narrower_fallback(self):
+        # X8, plan §1 Migration: read without shell and all only; read-shell and auto need the SDK engine.
         os.environ["COPILOT_DELEGATE_ENGINE"] = "cli"
-        code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--tools", "read",
-                             "--allow-shell", "x")
-        self.assertEqual(code, cd.EXIT_USAGE)
-        self.assertIn("--tools edit", out["error"])
+        for argv, text in ((("--tools", "edit"), "--tools edit was removed; use --tools auto"),
+                           (("--tools", "auto"), "--tools auto needs the SDK engine"),
+                           (("--tools", "read", "--allow-shell", "x"), "read-shell needs the SDK engine"),
+                           (("--policy", "read-shell"), "read-shell needs the SDK engine"),
+                           (("--tools", "all", "--allow-shell", "x"), "not valid with --tools all")):
+            code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp, *argv)
+            self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), argv)
+            self.assertIn(text, out["error"], argv)
+        self.assertEqual(os.listdir(cd.runs_dir()) if os.path.isdir(cd.runs_dir()) else [], [])
 
     def test_unknown_model_exits_3_with_no_premium_and_no_session(self):
         code, s = self.run_sdk("--model", "nope", "--tools", "all")
@@ -731,6 +747,158 @@ class Lifecycle(SdkRunEnv):
         code, s = self.cli("result", out["run_id"])
         self.assertEqual((s["state"], s["failure_reason"]), ("failed", "supervisor_lost"), s)
         self.runtime_gone(s)
+
+
+SUMMARY_KEYS = {"run_id", "run_dir", "state", "failure_reason", "error", "engine", "warnings", "denied",
+                "answer_file", "premium_requests"}
+ERROR_KEYS = {"error", "kind"}
+NO_RUN = "20990101-000000-abcdef"
+
+
+class DefaultEngine(SdkRunEnv):
+    """AC-A1, AC-A3, AC-A5, AC-A8, AC-F3 with no --engine and no COPILOT_DELEGATE_ENGINE: the default sdk engine."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ.pop("COPILOT_DELEGATE_ENGINE")
+
+    def has(self, result, keys, code=0):
+        self.assertEqual(result[0], code, result[1])
+        self.assertLessEqual(keys, set(result[1]), result[1])
+        return result[1]
+
+    def test_every_subcommand_prints_one_json_object(self):  # AC-A1 (Env.cli asserts the single JSON line)
+        brief = self.brief()
+        out = self.has(self.cli("run", "--model", "m1", "--prompt-file", brief, "--cwd", self.tmp, "--tools", "all"),
+                       {"run_id", "run_dir", "state"})
+        rid = out["run_id"]
+        s = self.quiet(self.has(self.cli("wait", rid, "180"), SUMMARY_KEYS))
+        self.assertEqual((s["state"], s["engine"]), ("done", "sdk"), s)
+        for argv in (("result", rid), ("status", rid)):
+            self.assertEqual(self.has(self.cli(*argv), SUMMARY_KEYS)["state"], "done", argv)
+        self.assertEqual(self.has(self.cli("stop", rid), {"run_id", "state"})["state"], "done")
+        self.assertIn(rid, [r["run_id"] for r in self.has(self.cli("status"), {"runs"})["runs"]])
+        r = self.quiet(self.has(self.cli("resume", rid, "--prompt-file", self.brief("Go on."), "--wait", "180"),
+                                SUMMARY_KEYS))
+        self.assertEqual((r["state"], r["resumed_from"], r["engine"]), ("done", rid, "sdk"), r)
+        t = self.quiet(self.has(self.cli("run", "--model", "m1", "--prompt-file", brief, "--cwd", self.tmp,
+                                         "--tools", "all", "--session", "s1", "--wait", "180"), SUMMARY_KEYS))
+        self.assertEqual((t["state"], t["session"], t["engine"]), ("done", "s1", "sdk"), t)
+        self.assertEqual(self.has(self.cli("models", "--refresh"), {"models", "source"})["source"], "sdk")
+        self.has(self.cli("gc"), {"removed", "pruned", "warnings", "freed_bytes"})
+        for argv in (("run", "--prompt-file", brief, "--cwd", self.tmp),
+                     ("run", "--model", "m1", "--prompt-file", brief, "--cwd", self.tmp, "--tools", "bogus"),
+                     ("run", "--model", "m1", "--prompt-file", brief, "--cwd", self.tmp, "--session", ".s"),
+                     ("resume", NO_RUN, "--prompt-file", brief), ("wait", "not-a-run"), ("result", NO_RUN),
+                     ("status", NO_RUN), ("stop", NO_RUN), ("models", "--engine", "bogus"),
+                     ("gc", "--purge-after", "soon")):
+            code, out = self.cli(*argv)
+            self.assertEqual((code, set(out), out["kind"]), (cd.EXIT_USAGE, ERROR_KEYS, "usage"), argv)
+
+    def test_option_refusals_and_the_read_shell_policy(self):  # AC-A3
+        for argv, text in ((("--tools", "auto", "--deny-path", "/x"), "--deny-path is only valid with --sandbox"),
+                           (("--tools", "all", "--deny-path", "/x"), "--deny-path is only valid with --sandbox"),
+                           (("--tools", "all", "--session", ".s"), "may not start with '.'")):
+            code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp, *argv)
+            self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), argv)
+            self.assertIn(text, out["error"], argv)
+        self.assertEqual(os.listdir(cd.runs_dir()) if os.path.isdir(cd.runs_dir()) else [], [])
+        code, s = self.run_sdk("--policy", "read-shell")
+        self.assertEqual((code, s["state"], s["tools"], s["engine"]), (0, "done", "read", "sdk"), s)
+        opts = self.meta(s)["options"]
+        self.assertEqual((opts["tools"], opts["allow_shell"]), ("read", ["tf-readonly"]))
+        self.assertEqual(self.create_params()[0]["tools"]["availableTools"],
+                         list(cd.policy.READ_TOOLS + cd.policy.SHELL_TOOLS + cd.policy.AGENT_TOOLS))
+
+    def test_a_large_brief_the_skill_tool_and_the_runs_own_home(self):  # AC-A5
+        big = "Do the task.\n" + "x" * cd.LARGE_BRIEF
+        code, s = self.run_sdk("--tools", "read", brief=big)
+        self.assertEqual((code, s["state"]), (0, "done"), s)
+        inputs = os.path.join(s["run_dir"], "inputs")
+        with open(os.path.join(inputs, "brief.md")) as f:
+            self.assertEqual(f.read(), big)
+        sent = [e["params"]["prompt"] for e in self.runtime_calls() if e.get("method") == "session.send"]
+        self.assertEqual(sent, [f"Your full task is in the file {inputs}/brief.md. Read it completely, then do it."])
+        p = self.create_params()[0]
+        self.assertIn(inputs, p["permissions"]["sandbox"]["userPolicy"]["filesystem"]["readonlyPaths"])
+        self.assertNotIn("skill", p["tools"]["availableTools"])
+        self.assertIn("skill", s["disabled_tools"])
+        code, s2 = self.run_sdk("--tools", "all")
+        self.assertEqual((code, s2["state"]), (0, "done"), s2)
+        self.assertIn("skill", self.create_params()[1]["tools"]["excludedTools"])
+        user = cd.load_commented_json(os.path.join(self.user_home, "config.json"))
+        self.assertTrue(user["trustedFolders"])
+        homes = []
+        for run, start in zip((s, s2), self.starts()):
+            home = self.meta(run)["home"]
+            homes.append(home)
+            self.assertEqual(start["env"]["COPILOT_HOME"], home)
+            self.assertTrue(home.startswith(run["run_dir"] + os.sep), home)
+            cfg = cd.load_commented_json(os.path.join(home, "config.json"))
+            self.assertNotIn("trustedFolders", cfg)
+            self.assertEqual(cfg["loggedInUsers"], user["loggedInUsers"])
+        self.assertNotEqual(homes[0], homes[1])
+
+    def test_content_filtered_exits_2(self):  # AC-A8
+        self.save_scenario(turn=[{"message": cd.sdk_events.CONTENT_FILTER + "."}])
+        code, s = self.run_sdk("--tools", "all")
+        self.assertEqual((code, s["state"], s["failure_reason"]), (cd.EXIT_RUN_FAILED, "failed", "content_filtered"),
+                         s)
+        self.save_scenario(turn=[{"message": "The notice reads: " + cd.sdk_events.CONTENT_FILTER}])
+        code, s = self.run_sdk("--tools", "all")
+        self.assertEqual((code, s["state"]), (0, "done"), s)
+
+    def test_a_runtime_on_another_protocol_fails_before_the_session(self):  # AC-F3
+        self.save_scenario(protocol=99)
+        code, s = self.run_sdk("--tools", "all")
+        self.assertEqual((code, s["state"], s["failure_reason"]), (cd.EXIT_RUN_FAILED, "failed", "engine_mismatch"),
+                         s)
+        self.assertIn("protocol", " ".join(s["error"]))
+        self.assertIn("connect", self.methods())
+        self.assertNotIn("session.create", self.methods())
+        self.assertEqual(s["premium_requests"], 0)
+
+
+class UserCopilotHome(SdkRunEnv):
+    def test_a_full_lifecycle_leaves_a_read_only_user_home_alone(self):  # AC-C10
+        from test_sdk_engine import snapshot
+        real = os.path.join(os.environ["HOME"], ".copilot")
+        os.makedirs(real)
+        with open(os.path.join(real, "config.json"), "w") as f:
+            f.write("{}\n")
+        homes = (self.user_home, real)
+        for h in homes:
+            os.chmod(h, 0o555)
+        try:
+            before = {h: snapshot(h) for h in homes}
+            code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
+                                 "--tools", "all")
+            self.assertEqual(code, 0, out)
+            code, s = self.cli("wait", out["run_id"], "180")
+            self.assertEqual((code, self.quiet(s)["state"]), (0, "done"), s)
+            self.assertEqual(self.cli("status", s["run_id"])[1]["state"], "done")
+            self.assertEqual(self.cli("result", s["run_id"])[1]["state"], "done")
+            code, r = self.cli("resume", s["run_id"], "--prompt-file", self.brief("Go on."), "--wait", "180")
+            self.assertEqual((code, self.quiet(r)["state"]), (0, "done"), r)
+            for _ in range(2):
+                code, t = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
+                                   "--tools", "read", "--session", "s1", "--wait", "180")
+                self.assertEqual((code, self.quiet(t)["state"]), (0, "done"), t)
+            os.unlink(self.runtime_record)
+            self.save_scenario(turn=[{"wait": 60}])
+            code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
+                                 "--tools", "read")
+            self.started("session.send")
+            self.assertEqual(self.cli("stop", out["run_id"])[1]["state"], "aborted")
+            self.assertEqual(self.cli("models", "--refresh")[0], 0)
+            self.assertEqual(self.cli("gc", "--older-than", "0")[0], 0)
+            self.assertEqual({h: snapshot(h) for h in homes}, before)
+        finally:
+            for h in homes:
+                os.chmod(h, 0o755)
+            shutil.rmtree(real)
+        for start in self.starts():
+            self.assertNotIn(start["env"]["COPILOT_HOME"], homes)
 
 
 if __name__ == "__main__":

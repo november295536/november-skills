@@ -206,6 +206,14 @@ DEFAULTS = {"model": None, "effort": None, "long_context": False, "tools": "all"
             "followup": True, "ask": False, "ask_timeout": 300, "approval_timeout": 600, "schema": None,
             "system_file": None, "instructions_dirs": []}
 SDK_ONLY = ("ask", "schema", "system_file", "instructions_dirs")
+EDIT_REMOVED = "--tools edit was removed; use --tools auto"
+# The CLI engine is chosen by --engine cli or by COPILOT_DELEGATE_ENGINE=cli: the way back names both.
+TO_SDK = "drop --engine cli, or unset COPILOT_DELEGATE_ENGINE if it is cli"
+ALL_WIDER = ("run {run} ran at the CLI engine's --tools all, which denied outward actions (git push, gh, aws, "
+             "terraform, publishes); it resumes at the SDK engine's --tools all, which allows them")
+CLI_FALLBACK = ("--engine cli is an emergency fallback, removed after the soak: it has no --tools auto and no shell "
+                "at --tools read, and its --tools all still denies outward actions, so it is narrower than the SDK "
+                "engine's")
 # Options recorded by older versions read as their defaults. `system_append` is the --system-file text as applied.
 CALLER_DEFAULTS = dict({k: DEFAULTS[k] for k in ("ask", "ask_timeout", "approval_timeout", "schema", "system_file",
                                                  "instructions_dirs")}, system_append=None)
@@ -263,7 +271,7 @@ def check_env_names(names):
         raise UsageError(f"--env may not pass {shell} (they change what the runtime's shell runs)")
 
 
-def resolve_options(args, engine="cli"):
+def resolve_options(args, engine="sdk"):
     """Merge --policy JSON with flags (flags win, lists merge) and validate for `engine`."""
     opts = dict(DEFAULTS)
     if args.policy:
@@ -300,17 +308,24 @@ def resolve_options(args, engine="cli"):
 
 
 def check_cli_options(opts):
-    """The CLI engine's levels and option combinations."""
-    if opts["tools"] not in ("read", "edit", "all"):
-        raise UsageError("--tools must be read, edit or all on the CLI engine (auto needs --engine sdk)")
-    if opts["allow_shell"] and opts["tools"] != "edit":
-        raise UsageError("--allow-shell is only valid with --tools edit")
+    """The CLI engine, an emergency fallback from 1.0.0: `read` without shell and `all`, with their old semantics
+    (plan §1 Migration)."""
+    if opts["tools"] == "edit":
+        raise UsageError(EDIT_REMOVED)
+    if opts["tools"] not in ("read", "auto", "all"):
+        raise UsageError("--tools must be read, auto or all")
+    if opts["tools"] == "auto":
+        raise UsageError(f"--tools auto needs the SDK engine ({TO_SDK})")
+    if opts["allow_shell"] and opts["tools"] == "all":
+        raise UsageError("--allow-shell is not valid with --tools all (every command may run there)")
+    if opts["allow_shell"]:
+        raise UsageError(f"read-shell needs the SDK engine: --allow-shell with --tools read ({TO_SDK})")
     if opts["deny_paths"] and not opts["sandbox"]:
         raise UsageError("--deny-path is only valid with --sandbox")
     for key in SDK_ONLY:
         # A `{}` schema or an empty path is still given: refused, never dropped.
         if opts.get(key) is not None if key in ("schema", "system_file") else opts.get(key):
-            raise UsageError(f"--{key.replace('_', '-').removesuffix('s')} needs the SDK engine (--engine sdk)")
+            raise UsageError(f"--{key.replace('_', '-').removesuffix('s')} needs the SDK engine ({TO_SDK})")
 
 
 def resolve_context(opts):
@@ -360,7 +375,7 @@ def check_sdk_options(opts):
     """The SDK engine's levels and the options this release supports on it (plan §1 Migration)."""
     tools = opts["tools"]
     if tools == "edit":
-        raise UsageError("--tools edit was removed on the SDK engine; use --tools auto")
+        raise UsageError(EDIT_REMOVED)
     if tools not in ("read", "auto", "all"):
         raise UsageError("--tools must be read, auto or all")
     if opts["allow_shell"] and tools == "all":
@@ -1534,9 +1549,11 @@ def cmd_resume(args):
             # Recorded by an older version, whose rules were looser.
             raise UsageError(f"run {args.run} cannot be resumed with its saved options ({e}); start a new run") \
                 from None
-        opts, notes = resumed_level(args.run, opts, getattr(args, "tools", None), engine)
+        opts, notes = resumed_level(args.run, opts, getattr(args, "tools", None))
         resume = dict(resume, warnings=resume["warnings"] + notes)
         check_resumed_options(args.run, opts, engine)
+        if engine == "sdk" and opts["tools"] == "all" and resume.get("engine", "cli") == "cli":
+            resume["warnings"].append(ALL_WIDER.format(run=args.run))
         if args.timeout is not None:
             opts["timeout"] = args.timeout
         if args.followup is False:
@@ -1556,22 +1573,20 @@ def cmd_resume(args):
 NARROWER = {"all": ("all", "auto", "read"), "auto": ("auto", "read"), "edit": ("auto", "read"), "read": ("read",)}
 
 
-def resumed_level(run_id, opts, wanted, engine):
-    """(options, warnings) of a resume at `wanted` (None: the record's level). On the SDK engine a legacy `tools:
-    edit` record (every pre-1.0.0 edit run, old read-shell runs included) resumes at `auto`, its `allow_shell` as
-    stage-0 approvals, with a warning (X11)."""
+def resumed_level(run_id, opts, wanted):
+    """(options, warnings) of a resume at `wanted` (None: the record's level). A legacy `tools: edit` record (every
+    pre-1.0.0 edit run, old read-shell runs included) resumes at `auto`, its `allow_shell` as stage-0 approvals, with
+    a warning (X11); the CLI engine then refuses it."""
     opts = dict(CALLER_DEFAULTS, **opts)
     level = opts["tools"]
-    if wanted == "edit" and engine == "sdk":  # the CLI engine keeps edit until 1.0.0
-        raise UsageError("--tools edit was removed on the SDK engine; use --tools auto")
+    if wanted == "edit":
+        raise UsageError(EDIT_REMOVED)
     allowed = NARROWER.get(level, (level,))
-    if engine != "sdk" and level in ("all", "edit"):
-        allowed = (*allowed, "edit")
     if wanted is not None and wanted not in allowed:
         raise UsageError(f"run {run_id} ran at --tools {level}: resume --tools may only narrow it (to "
                          f"{' or '.join(allowed)})")
     notes = []
-    if level == "edit" and engine == "sdk" and wanted is None:
+    if level == "edit" and wanted is None:
         opts["tools"] = "auto"
         notes.append(f"run {run_id} ran at the removed --tools edit: it resumes at --tools auto, which can write "
                      "files; resume it with --tools read to keep it read-only")
@@ -1592,8 +1607,8 @@ def check_resumed_options(run_id, opts, engine):
         try:
             check_cli_options(opts)
         except UsageError as e:
-            raise UsageError(f"run {run_id} cannot be resumed on the CLI engine ({e}); resume it with --engine sdk") \
-                from None
+            raise UsageError(f"run {run_id} cannot be resumed on the CLI engine ({e}); resume it on the SDK engine "
+                             f"({TO_SDK})") from None
 
 
 def sdk_engine_for_run():
@@ -1693,6 +1708,8 @@ def prepare_run(opts, brief, run_id, run_dir, created, resume=None, sdk=None):
     if resume:
         sid, resumed, premium_before, home = resume["session_uuid"], True, resume["premium_before"], resume["home"]
         warnings += resume["warnings"]
+    if sdk is None:
+        warnings.append(CLI_FALLBACK)
 
     if opts["session"]:
         sdir = session_dir(opts["session"])
@@ -2598,7 +2615,7 @@ def compress_file(rdir, name):
 
 
 def engine_kind(args):
-    engine = getattr(args, "engine", None) or os.environ.get("COPILOT_DELEGATE_ENGINE") or "cli"
+    engine = getattr(args, "engine", None) or os.environ.get("COPILOT_DELEGATE_ENGINE") or "sdk"
     if engine not in ("cli", "sdk"):
         raise UsageError(f"--engine must be cli or sdk, not {engine!r}")
     return engine
@@ -2610,7 +2627,8 @@ def cmd_models(args):
     cache = os.path.join(state_dir(), "models.json")
     cached = read_json(cache)
     if cached and not args.refresh and time.time() - cached["fetched"] < 86400:
-        emit({"models": cached["models"], "cached_at": cached["fetched"], "source": "cache"})
+        emit({"models": cached["models"], "cached_at": cached["fetched"], "source": "cache",
+              "warnings": [CLI_FALLBACK]})
         return EXIT_OK
     home = os.path.join(state_dir(), "models-home")
     prepare_home(home, {"includeCoAuthoredBy": False})
@@ -2661,7 +2679,7 @@ def cmd_models(args):
                        "category": meta.get("copilotPriceCategory")})
     os.makedirs(state_dir(), exist_ok=True)
     write_json_atomic(cache, {"fetched": time.time(), "models": models})
-    emit({"models": models, "cached_at": time.time(), "source": "acp"})
+    emit({"models": models, "cached_at": time.time(), "source": "acp", "warnings": [CLI_FALLBACK]})
     return EXIT_OK
 
 
@@ -2993,7 +3011,7 @@ def cmd_doctor(args):
     if args.host is not None and args.set_account is None:
         raise UsageError("--host needs --set-account")
     engine = engine_kind(args)
-    problems, warnings = [], []
+    problems, warnings = [], [CLI_FALLBACK] if engine == "cli" else []
     out = {"ok": False, "python": {"executable": sys.executable, "version": platform.python_version()},
            "plugin_version": plugin_version(), "engine_kind": engine}
     if args.adopt_state:

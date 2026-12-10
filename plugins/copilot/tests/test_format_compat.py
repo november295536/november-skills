@@ -81,9 +81,16 @@ class Previous(V1State):
         self.resume(RUNS["done"])
 
     def test_resume_tools_edit_record(self):
-        old, new = self.resume(RUNS["read_shell"])
-        self.assertEqual((new["options"]["tools"], new["options"]["allow_shell"]),
-                         ("edit", old["options"]["allow_shell"]))
+        # X11: it maps to auto (and --tools read to read-shell), which the CLI fallback refuses; the SDK engine's
+        # resume of it is in test_sdk_decisions.LegacyEdit.
+        adopt(self.state)
+        for extra, text in (([], "--tools auto needs the SDK engine"), (["--tools", "read"], "read-shell needs the SDK")):
+            code, out = self.cli("resume", RUNS["read_shell"], "--prompt-file", self.brief("Go on."), *extra)
+            self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), out)
+            self.assertIn(text, out["error"])
+            self.assertIn(f"resume it on the SDK engine ({cd.TO_SDK})", out["error"])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.state, "runs"))), sorted(
+            [RUNS["done"], RUNS["read_shell"], RUNS["lost"], *RUNS["session"]]))
 
     def test_session_turn(self):
         adopt(self.state)

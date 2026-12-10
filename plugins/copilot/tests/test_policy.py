@@ -625,7 +625,7 @@ class R6Fixtures(unittest.TestCase):
                 self.assertEqual(V(cmd, deny=[rule]), with_rule)
 
     def test_legacy_record(self):  # R6-03
-        with open(os.path.join(os.path.dirname(__file__), "..", "policies", "read-shell.json")) as f:
+        with open(os.path.join(os.path.dirname(__file__), "fixtures", "read-shell-v1.json")) as f:
             legacy = json.load(f)
         self.assertEqual(V("git grep -Ocat x", allow=legacy["allow_shell"]), "caller")
         self.assertEqual(V("git grep -n x", allow=legacy["allow_shell"]), "approve")
@@ -1303,6 +1303,22 @@ class VendorToolShapes(unittest.TestCase):
         cls, target, _ = p._classify({"kind": "hook", "tool_name": "create",
                                       "tool_args": {"path": "n.py", "file_text": "x"}})
         self.assertEqual((cls, target), ("write-path", f"{T.cwd}/n.py"))
+
+
+    def test_apply_patch_with_raw_patch_text(self):
+        # Live on 1.0.122 (phase 11): GPT's apply_patch sends the patch as raw text, not JSON. It must not trip the
+        # hook's fail-closed path; its files are the target.
+        patch = "*** Begin Patch\n*** Add File: new.py\n+x\n*** End Patch\n"
+        for level in ("auto", "all"):
+            self.assertIsNone(hook(pol(level), "apply_patch", patch), level)
+        self.assertEqual(hook(pol("read"), "apply_patch", patch)["permissionDecisionReason"],
+                         "apply_patch is not offered at the read level")
+        cls, target, _ = pol("auto")._classify({"kind": "hook", "tool_name": "apply_patch", "tool_args": patch})
+        self.assertEqual((cls, target), ("write-path", f"{T.cwd}/new.py"))
+        self.assertEqual(P._target_text("apply_patch", P._tool_args("apply_patch", patch)), "new.py")
+        # Any other tool's non-JSON text still fails closed in the hook.
+        self.assertEqual(hook(pol("all"), "bash", "not json")["permissionDecisionReason"],
+                         "policy error: JSONDecodeError")
 
 
 class Round1Blockers(unittest.TestCase):

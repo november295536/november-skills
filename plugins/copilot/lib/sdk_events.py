@@ -89,6 +89,8 @@ PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move
 def progress_target(args):
     """What `status` and `tail` show for a tool call: tool_target, plus the files of a patch and the paths of a
     search, which tool_target leaves out."""
+    if isinstance(args, str):  # GPT's apply_patch: the raw patch text
+        args = {"input": args}
     if not isinstance(args, dict):
         return None
     patch = args.get("input") or args.get("patch")

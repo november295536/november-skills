@@ -531,25 +531,25 @@ class SdkResumes(SdkConversationEnv):
 
     def test_options_the_target_engine_cannot_run_are_refused(self):
         os.environ.update(COPILOT_DELEGATE_ENGINE="cli", FAKE_MODE="replay")
-        _, edit = self.run_and_wait("--tools", "edit", "--allow-shell", "git log")
-        code, out = self.resume(edit, "--engine", "sdk", "--tools", "all")
+        _, read = self.run_and_wait("--tools", "read")
+        code, out = self.resume(read, "--engine", "sdk", "--tools", "all")
         self.assertEqual((code, out["kind"]), (3, "usage"), out)
         self.assertIn("may only narrow", out["error"])
         os.environ["COPILOT_DELEGATE_ENGINE"] = "sdk"
         _, rs = self.run_sdk("--tools", "read", "--allow-shell", "tf-readonly")
         code, out = self.resume(rs, "--engine", "cli")
         self.assertEqual((code, out["kind"]), (3, "usage"), out)
-        self.assertIn("cannot be resumed on the CLI engine (--allow-shell is only valid with --tools edit); resume it "
-                      "with --engine sdk", out["error"])
+        self.assertIn("cannot be resumed on the CLI engine (read-shell needs the SDK engine: --allow-shell with "
+                      f"--tools read ({cd.TO_SDK})); resume it on the SDK engine ({cd.TO_SDK})", out["error"])
         _, dp = self.run_sdk("--tools", "read", "--deny-path", "/secret")
         code, out = self.resume(dp, "--engine", "cli")
         self.assertEqual((code, out["kind"]), (3, "usage"), out)
         self.assertIn("--deny-path is only valid with --sandbox", out["error"])
-        self.assertIn("resume it with --engine sdk", out["error"])
+        self.assertIn("resume it on the SDK engine", out["error"])
         self.assertEqual(len(os.listdir(cd.runs_dir())), 3)
         # Refused before the engine is looked at: no setup starts for a record that cannot run.
         os.environ["COPILOT_DELEGATE_ENGINE_DIR"] = empty = os.path.join(self.tmp, "no-engine")
-        code, out = self.resume(edit, "--engine", "sdk", "--tools", "all")
+        code, out = self.resume(read, "--engine", "sdk", "--tools", "all")
         self.assertEqual((code, out["kind"]), (3, "usage"), out)
         self.assertFalse(os.path.exists(empty) and os.listdir(empty))
 

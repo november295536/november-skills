@@ -121,8 +121,7 @@ class Options(Env):
             with open("read-shell.json", "w") as f:  # a file of that name in the cwd is not taken for it
                 json.dump({"tools": "all"}, f)
             o = cd.resolve_options(args(policy="read-shell", model="m", cwd=self.tmp))
-            self.assertEqual(o["tools"], "edit")
-            self.assertIn("git log", o["allow_shell"])
+            self.assertEqual((o["tools"], o["allow_shell"]), ("read", ["tf-readonly"]))  # X5
             self.assertEqual(o["add_dirs"], [])
             self.assertEqual(cd.resolve_options(args(policy="./read-shell.json", model="m"))["tools"], "all")
             with self.assertRaises(cd.UsageError) as e:

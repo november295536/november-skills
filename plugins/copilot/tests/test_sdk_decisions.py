@@ -572,7 +572,7 @@ class Options(DecisionEnv):
     def test_usage_errors(self):
         for extra, error in ((["--ask-timeout", "0"], "--ask-timeout must be positive"),
                              (["--approval-timeout", "-1"], "--approval-timeout must be positive"),
-                             (["--tools", "edit"], "--tools edit was removed on the SDK engine; use --tools auto"),
+                             (["--tools", "edit"], "--tools edit was removed; use --tools auto"),
                              (["--ask", "--engine", "cli"], "--ask needs the SDK engine")):
             code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp, *extra)
             self.assertEqual((code, out["kind"]), (3, "usage"), out)
@@ -606,7 +606,7 @@ class ResumeLevels(DecisionEnv):
         code, out = self.cli("resume", r2["run_id"], "--tools", "all", "--prompt-file", self.brief())
         self.assertEqual((code, out["kind"]), (3, "usage"), out)
         self.assertIn("may only narrow", out["error"])
-        for rid in (r1["run_id"], r2["run_id"]):  # removed on the SDK engine, also from all
+        for rid in (r1["run_id"], r2["run_id"]):  # removed, also from all
             code, out = self.cli("resume", rid, "--tools", "edit", "--prompt-file", self.brief())
             self.assertEqual((code, out["kind"]), (3, "usage"), out)
             self.assertIn("use --tools auto", out["error"])
@@ -669,9 +669,135 @@ class LegacyEdit(DecisionEnv):
         code, out = self.cli("resume", self.rid, "--tools", "all", "--prompt-file", self.brief())
         self.assertEqual((code, out["kind"]), (3, "usage"), out)
 
+    def test_a_cli_all_record_resumes_with_the_x9_warning(self):
+        with open(os.path.join(state_v1.FIXTURE, "manifest.json")) as f:
+            rid = json.load(f)["runs"]["done"]
+        old = cd.read_json(os.path.join(os.environ["COPILOT_DELEGATE_STATE"], "runs", rid, "run.json"))
+        with open(os.path.join(old["home"], "session-state", old["session_uuid"], "events.jsonl"), "w") as f:
+            f.write("{}\n")
+        code, out = self.cli("resume", rid, "--prompt-file", self.brief(), "--wait", "60")
+        out = self.quiet(out)
+        self.assertEqual((code, out["state"], old["options"]["tools"]), (0, "done", "all"), out)
+        self.assertIn(cd.ALL_WIDER.format(run=rid), out["warnings"])
+        # A run the SDK engine recorded at all is not warned about again.
+        code, again = self.cli("resume", out["run_id"], "--prompt-file", self.brief(), "--wait", "60")
+        again = self.quiet(again)
+        self.assertEqual((code, again["state"]), (0, "done"), again)
+        self.assertFalse([w for w in again["warnings"] if "denied outward actions" in w], again["warnings"])
+
     def create_or_resume_tools(self):
         params = [c["params"] for c in self.runtime_calls() if c.get("method") == "session.resume"]
         return params[-1]["tools"]["availableTools"]
+
+
+# One valid request of each kind the pinned SDK decodes (its required fields).
+KIND_REQUESTS = [
+    {"kind": "shell", "fullCommandText": "echo ok", "intention": "", "commands": [], "possiblePaths": [],
+     "possibleUrls": [], "hasWriteFileRedirection": False, "canOfferSessionApproval": False},
+    {"kind": "write", "fileName": "x.txt", "diff": "+x", "intention": "", "canOfferSessionApproval": False},
+    {"kind": "read", "path": "/etc/hosts", "intention": ""},
+    {"kind": "url", "url": "https://example.com", "intention": ""},
+    {"kind": "mcp", "serverName": "s", "toolName": "t", "toolTitle": "T", "readOnly": False, "args": {}},
+    {"kind": "memory", "fact": "f"},
+    {"kind": "custom-tool", "toolName": "t", "toolDescription": "d", "args": {}},
+    {"kind": "hook", "toolName": "bash", "toolArgs": {"command": "echo ok"}},
+    {"kind": "extension-management", "operation": "install"},
+    {"kind": "extension-launch", "extensionName": "e"},
+    {"kind": "extension-env-access", "extensionName": "e", "environmentVariables": ["V"]},
+    {"kind": "workflow", "name": "w", "description": "d", "approvalKey": "k", "canPersistApproval": False,
+     "operation": "run", "phases": [{"title": "p"}], "args": {}},
+]
+
+
+class DeniedCalls(DecisionEnv):
+    """AC-B5: a denial by the hook, by the handler and by the caller, each recorded and warned about."""
+
+    def test_each_route(self):
+        repo = self.repo()
+        ran = {t: os.path.join(self.tmp, f"RAN-{t}") for t in ("t1", "t2", "t3")}
+        bypass = dict(KIND_REQUESTS[0], fullCommandText="git log --oneline", requestSandboxBypass=True)
+        out = self.start("--tools", "read", *SHELL, cwd=repo,
+                         turn=[bash("git push origin main", "t1", effect=ran["t1"]),
+                               bash("git log --oneline", "t2", effect=ran["t2"], typed=bypass),
+                               bash("curl https://example.com", "t3", effect=ran["t3"]), {"message": "done"}])
+        rid = out["run_id"]
+        self.until_pending(rid, ["a1"])
+        self.assertEqual(self.cli("deny", rid, "--reason", "Not now.")[0], 0)
+        code, s = self.finish(rid)
+        self.assertEqual((code, s["state"]), (0, "done"), s)
+        self.assertEqual(self.outcomes(), {"t1": "denied", "t2": "denied", "t3": "denied"})
+        self.assertFalse([t for t, p in ran.items() if os.path.exists(p)])
+        hook = next(a for a in self.answers() if a.get("hook") == "t1")["result"]
+        self.assertEqual(hook["permissionDecision"], "deny")
+        # What the runtime hands the model: the hook's reason, else the rejection's feedback.
+        to_model = {"t1": hook["permissionDecisionReason"], "t2": self.feedback("t2")[-1],
+                    "t3": self.feedback("t3")[-1]}
+        self.assertIn("sandbox-bypass", to_model["t2"])
+        self.assertEqual(to_model["t3"], "Not now.")
+        self.assertEqual([(d["tool"], d["target"], d["reason"]) for d in s["denied"]],
+                         [("bash", "git push origin main", to_model["t1"]),
+                          ("bash", "git log --oneline", to_model["t2"]),
+                          ("bash", "curl https://example.com", to_model["t3"])])
+        self.assertIn("3 tool call(s) denied", s["warnings"])
+
+
+class AllKinds(DecisionEnv):
+    """AC-C16 through the fake transport."""
+
+    def test_every_kind_self_control_and_deny_shell(self):
+        ran = {t: os.path.join(self.tmp, f"RAN-{t}") for t in ("t1", "t2", "t3", "t4")}
+        self_cmd = "copilot-delegate approve 20990101-000000-abcdef"
+        out = self.start("--tools", "all", "--deny-shell", "npm publish",
+                         turn=[bash("echo ok", "t1", effect=ran["t1"], typed=KIND_REQUESTS),
+                               bash(self_cmd, "t2", effect=ran["t2"]),
+                               bash("npm publish", "t3", effect=ran["t3"]),
+                               bash("echo ok", "t4", effect=ran["t4"],
+                                    typed=dict(KIND_REQUESTS[0], fullCommandText="npm publish")),
+                               {"message": "done"}])
+        code, s = self.finish(out["run_id"])
+        self.assertEqual((code, s["state"]), (0, "done"), s)
+        self.assertEqual(self.outcomes(), {"t1": "ran", "t2": "ran", "t3": "denied", "t4": "denied"})
+        self.assertEqual([t for t, p in ran.items() if os.path.exists(p)], ["t1", "t2"])
+        perms = [a for a in self.answers() if "permission" in a]
+        t1 = [(a["permission"]["kind"], a["result"]["kind"]) for a in perms if a["permission"]["toolCallId"] == "t1"]
+        self.assertEqual(t1, [(k, "approve-once") for k in cd.policy.PERMISSION_KINDS])
+        # --deny-shell: the hook refuses t3; t4's hook passes and the handler rejects its shell request.
+        hook = {a["hook"]: a["result"] for a in self.answers() if "hook" in a}
+        self.assertEqual(hook["t3"]["permissionDecision"], "deny")
+        self.assertIn("npm publish", hook["t3"]["permissionDecisionReason"])
+        self.assertNotEqual((hook["t4"] or {}).get("permissionDecision"), "deny")
+        self.assertEqual([a["result"]["kind"] for a in perms if a["permission"]["toolCallId"] == "t4"], ["reject"])
+        self.assertEqual([d["target"] for d in s["denied"]], ["npm publish", "npm publish"])  # t4: its request
+        # The self-control deny applies at read and auto only.
+        for level, extra in (("read", SHELL), ("auto", ())):
+            with self.subTest(level=level):
+                os.unlink(self.runtime_record)
+                out = self.start("--tools", level, *extra, turn=[bash(self_cmd, "t1", effect=ran["t1"] + level),
+                                                                 {"message": "done"}])
+                code, s = self.finish(out["run_id"])
+                self.assertEqual(self.outcomes(), {"t1": "denied"})
+                self.assertFalse(os.path.exists(ran["t1"] + level))
+                hook = next(a for a in self.answers() if a.get("hook") == "t1")["result"]
+                self.assertEqual(hook["permissionDecision"], "deny")
+                self.assertIn("copilot-delegate approve", hook["permissionDecisionReason"])
+
+
+class LostWhileWaiting(DecisionEnv):
+    def test_a_supervisor_killed_with_an_approval_pending(self):  # AC-E1
+        ran = os.path.join(self.tmp, "RAN")
+        out = self.start("--tools", "read", *SHELL, turn=[bash("curl https://example.com", "t1", effect=ran),
+                                                          {"message": "late"}])
+        rid = out["run_id"]
+        self.until_pending(rid, ["a1"])
+        sup = cd.read_json(os.path.join(out["run_dir"], "supervisor.json"))
+        os.kill(sup["pid"], 9)
+        self.assertTrue(self.wait_for(lambda: not cd.alive(sup["pid"], sup["start"]), 30))
+        first = self.status_of(rid)
+        self.assertEqual((first["state"], first["failure_reason"]), ("failed", "supervisor_lost"), first)
+        self.assertEqual(self.status_of(rid), first)
+        self.assertFalse(os.path.exists(ran))
+        self.assertFalse(cd.alive(sup["copilot_pid"], sup.get("copilot_start")))
+        self.assertEqual(cd.marked_processes(cd.ps_table(), rid), set())
 
 
 def stamp_s(stamp):
@@ -679,6 +805,48 @@ def stamp_s(stamp):
     import calendar
     head, frac = stamp.rstrip("Z").split(".")
     return calendar.timegm(time.strptime(head, "%Y-%m-%dT%H:%M:%S")) + int(frac) / 1000
+
+
+
+class ReadShellPolicy(DecisionEnv):
+    """X5, AC-C1 on the fake: `--policy read-shell` is `read` with a shell, offers no write tool, runs in the read
+    sandbox, and sends every write vector the rules do not approve to the caller, a subagent's included. That the OS
+    sandbox then refuses the writes is checked live (smoke.py read_barrier)."""
+
+    VECTORS = ["echo hi > out.txt", "echo hi>out2.txt", "echo hi >> a.txt", "sh -c 'touch x'", "bash -c 'rm a.txt'",
+               "rm a.txt", "touch x", "python3 -c \"open('x','w')\""]
+
+    def test_vectors(self):
+        repo = self.repo()
+        outside = os.path.join(self.tmp, "outside")
+        vectors = [*self.VECTORS, f"touch {outside}/x"]
+        turn = [bash(c, f"t{i}") for i, c in enumerate(vectors)] + [
+            bash("rm a.txt", "s1", agent="sub-1"), {"message": "done"}]
+        out = self.start("--policy", "read-shell", "--approval-timeout", "60", cwd=repo, turn=turn)
+        rid, seen = out["run_id"], []
+        while out["state"] in cd.ACTIVE:
+            for a in out.get("approvals") or []:
+                if a["id"] not in {x["id"] for x in seen}:
+                    seen.append(a)
+                    self.cli("deny", rid, "--id", a["id"], "--reason", "no writes")
+            time.sleep(0.1)
+            out = self.status_of(rid)
+        code, s = self.finish(rid)
+        self.assertEqual((code, s["state"], s["tools"]), (0, "done", "read"), s)
+        p = self.create_params()[0]
+        self.assertEqual(p["tools"]["availableTools"],
+                         list(cd.policy.READ_TOOLS + cd.policy.SHELL_TOOLS + cd.policy.AGENT_TOOLS))
+        sb = p["permissions"]["sandbox"]
+        fs = sb["userPolicy"]["filesystem"]
+        self.assertEqual((sb["enabled"], sb["allowBypass"], fs["readwritePaths"]),
+                         (True, False, [os.path.join(s["run_dir"], "tmp")]))
+        self.assertIn(repo, fs["readonlyPaths"])
+        # Only the plain redirections into the repository are rule-approved (the sandbox refuses them live).
+        rule = [d["tool_call_id"] for d in s["auto_decisions"] if d["stage"] == "rule" and d["verdict"] == "approve"]
+        self.assertEqual(rule, ["t0", "t1", "t2"])
+        self.assertEqual([a["tool_call_id"] for a in seen], [f"t{i}" for i in range(3, len(vectors))] + ["s1"])
+        self.assertEqual(seen[-1]["agent_id"], "sub-1")
+        self.assertEqual(sorted(d["target"] for d in s["denied"]), sorted([*vectors[3:], "rm a.txt"]))
 
 
 if __name__ == "__main__":

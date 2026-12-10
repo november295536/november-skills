@@ -59,6 +59,23 @@ PRUNED = "the conversation of run {} was pruned by gc on {}; its answer, summary
 
 
 class Runs(Env):
+    def test_the_cli_engine_warns_that_it_is_a_fallback(self):
+        # From 1.0.0 (plan §1 Migration): every CLI-engine run says so, in its start output and its summary.
+        code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp)
+        self.assertEqual((code, out["warnings"][0]), (0, cd.CLI_FALLBACK))
+        code, summary = self.cli("wait", out["run_id"], "30")
+        self.assertEqual((code, summary["warnings"].count(cd.CLI_FALLBACK)), (0, 1))
+        self.assertIn("narrower than the SDK engine", cd.CLI_FALLBACK)
+        # models (fresh and cached) and doctor say it too: a persistent COPILOT_DELEGATE_ENGINE=cli is otherwise silent.
+        for argv in (("models", "--refresh"), ("models",), ("doctor",)):
+            self.assertIn(cd.CLI_FALLBACK, self.cli(*argv)[1]["warnings"], argv)
+        policy = os.path.join(self.tmp, "bogus.json")
+        with open(policy, "w") as f:
+            json.dump({"tools": "bogus"}, f)
+        code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
+                             "--policy", policy)
+        self.assertEqual((code, out["error"]), (cd.EXIT_USAGE, "--tools must be read, auto or all"))
+
     def test_run_wait_done_and_json_contract(self):
         code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp)
         self.assertEqual(code, 0)
@@ -1594,7 +1611,7 @@ class Resumes(Env):
 
     def test_timed_out_run_continues_its_conversation_with_its_options(self):
         os.environ.update(FAKE_MODE="sleep,replay", FAKE_SLEEP="60")
-        code, a = self.run_and_wait("--timeout", "3", "--effort", "high", "--tools", "edit", "--allow-shell", "make",
+        code, a = self.run_and_wait("--timeout", "3", "--effort", "high", "--tools", "read",
                                     "--deny-shell", "rm", "--add-dir", self.tmp, "--subagents", "off",
                                     "--long-context", "--no-instructions", wait=40)
         self.assertEqual((code, a["state"]), (2, "timeout"))
@@ -1641,10 +1658,12 @@ class Resumes(Env):
         for extra in (["--tools", "all"], ["--tools", "auto"], ["--tools", "edit"]):
             code, out = self.cli("resume", b["run_id"], *extra)
             self.assertEqual((code, out.get("kind")), (3, "usage"), extra)
-        # On the CLI engine edit is a level until 1.0.0, so an all-run narrows to it.
-        code, c = self.resume(a["run_id"], "--tools", "edit")
-        self.assertEqual((code, self.meta(c)["options"]["tools"]), (0, "edit"), c)
-        self.assertEqual(self.run_count(), 3)
+        # From 1.0.0 edit is gone on the CLI engine too (X8), and auto needs the SDK engine.
+        for level, text in (("edit", cd.EDIT_REMOVED), ("auto", "--tools auto needs the SDK engine")):
+            code, out = self.cli("resume", a["run_id"], "--tools", level)
+            self.assertEqual((code, out.get("kind")), (3, "usage"), level)
+            self.assertIn(text, out["error"])
+        self.assertEqual(self.run_count(), 2)
 
     def test_prompt_file_timeout_and_no_followup(self):
         _, a = self.run_and_wait("--timeout", "50")

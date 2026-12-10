@@ -114,7 +114,8 @@ class Module(unittest.TestCase):
                  ({"input": "*** Begin Patch\n*** Delete File: old.py\n*** End Patch"}, "old.py"),
                  ({"pattern": "TODO", "paths": ["lib", "tests"]}, "TODO in lib, tests"),
                  ({"pattern": "TODO", "path": "lib"}, "TODO in lib"),
-                 ({"pattern": "TODO"}, "TODO"), ({"command": "ls"}, "ls"), ({"input": "no files"}, None), (None, None)]
+                 ({"pattern": "TODO"}, "TODO"), ({"command": "ls"}, "ls"), ({"input": "no files"}, None), (None, None),
+                 (patch, "src.py (+1 more)")]  # GPT's apply_patch: the raw patch text
         for args, want in cases:
             self.assertEqual(se.progress_target(args), want, args)
         start = {"type": "tool.execution_start", "timestamp": "t",

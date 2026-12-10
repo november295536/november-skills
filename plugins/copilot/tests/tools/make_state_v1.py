@@ -54,11 +54,7 @@ with open(os.path.join(user, "config.json"), "w") as f:
 repo = os.path.join(root, "repo")
 head = state_v1.make_repo(repo)
 # The read-shell policy as format 1 shipped it (tools: edit), without any personal add_dirs.
-policy = os.path.join(work, "read-shell-v1.json")
-with open(os.path.join(TESTS, "..", "policies", "read-shell.json")) as f:
-    shell = json.load(f)
-with open(policy, "w") as f:
-    json.dump({"tools": "edit", "allow_shell": shell["allow_shell"]}, f)
+policy = os.path.join(TESTS, "fixtures", "read-shell-v1.json")
 env = dict(os.environ, COPILOT_DELEGATE_STATE=state, COPILOT_DELEGATE_BIN=os.path.join(old, "tests", "fake_copilot.py"),
            COPILOT_DELEGATE_USER_HOME=user, FAKE_FIXTURE=os.path.join(TESTS, "fixtures", "normal.jsonl"),
            FAKE_MODE="replay", PYTHONDONTWRITEBYTECODE="1", COPILOT_DELEGATE_CONFIG=os.path.join(work, "config.json"),

@@ -1,5 +1,5 @@
 {
-  "description": "Test-only copy of the SessionStart hook that ships from 1.0.0 as hooks/hooks.json.",
+  "description": "Installs the copilot-delegate engine in the background at session start; prints nothing and never fails the session.",
   "hooks": {
     "SessionStart": [
       {

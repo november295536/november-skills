@@ -2066,11 +2066,7 @@ class Policy:
 
     def _pre_tool_use(self, inp):
         tool = _get(inp, "toolName", "tool_name")
-        args = _get(inp, "toolArgs", "tool_args", default={})
-        if isinstance(args, str):
-            args = json.loads(args) if args.strip() else {}
-        if args is None:
-            args = {}
+        args = _tool_args(tool, _get(inp, "toolArgs", "tool_args", default={}))
         lvl = self.level
         if tool == "skill" or (tool in AGENT_TOOLS and not self.subagents) or (tool == "ask_user" and not self.ask):
             return self._hook_out(Decision("deny", f"{tool} is not available in this run"), tool, args, inp)
@@ -2291,14 +2287,27 @@ class Policy:
             self.on_decision(rec)
 
 
-def _hook_args(request):
-    args = _get(request, "tool_args", "toolArgs") or {}
-    if isinstance(args, str):
+def _tool_args(tool, raw):
+    """A tool call's arguments as a dict. GPT's apply_patch sends the patch as raw text, not JSON (live, 1.0.122);
+    a non-JSON string from any other tool raises."""
+    if isinstance(raw, str):
+        if not raw.strip():
+            return {}
         try:
-            args = json.loads(args)
+            raw = json.loads(raw)
         except ValueError:
-            args = {"command": args}
-    return args
+            if tool == "apply_patch":
+                return {"input": raw}
+            raise
+    return {} if raw is None else raw
+
+
+def _hook_args(request):
+    raw = _get(request, "tool_args", "toolArgs") or {}
+    try:
+        return _tool_args(_get(request, "tool_name", "toolName"), raw)
+    except ValueError:
+        return {"command": raw}
 
 
 BASH_INPUT_KEYS = ("input", "text", "command", "keys")
