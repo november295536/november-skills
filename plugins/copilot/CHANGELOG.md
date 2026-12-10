@@ -3,6 +3,31 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 0.11.0
+
+SDK engine, phase 10: structured output and context control on `--engine sdk`. The CLI engine stays the default and
+is unchanged; it refuses the three new options (exit 3).
+
+- `--schema FILE` (also the policy-file field `schema`): a JSON Schema for the final answer, limited to `type`,
+  `properties`, `required`, `items`, `enum` and `additionalProperties`. Any other keyword, a malformed schema or an
+  unreadable file exits 3 before the run starts. The schema is kept in `run.json` and sent with the first message,
+  every `send --mode enqueue` turn, the `interrupt --prompt-file` continuation, the follow-up and resumed turns, never
+  with a `send --mode immediate` message.
+- The last answer message is checked against the schema. A match fills `structured` (the parsed value) and
+  `structured_file` (`structured.json` in the run directory). An answer that is not JSON, or does not match, ends
+  the run `failed` / `schema_mismatch` (exit 2) with `answer.md` kept and the reason first in `error`.
+- `--system-file FILE` (policy field `system_file`): its text is appended to the system message. An empty or
+  unreadable file exits 3.
+- `--instructions-dir DIR` (repeatable; policy field `instructions_dirs`, merged with the flags): extra
+  custom-instruction directories, read in the `.github/instructions/*.instructions.md` format (a directory without
+  such a file gets a warning). A path that is not a directory, an empty path, or the flag together with
+  `--no-instructions` (the runtime then loads none) exits 3.
+- With `--schema`, a blank final answer is `schema_mismatch`, and an empty first turn gets the follow-up (which
+  carries the schema) also when it changed files. A schema with `NaN`/`Infinity`, or an answer number too large to
+  represent, is refused (exit 3 and `schema_mismatch`).
+- `resume` re-applies the recorded schema, system text, instruction directories and `--no-instructions`, also when
+  the files have changed or gone since. Each `--session` turn takes its own.
+
 ## 0.10.0
 
 SDK engine, phase 9: caller decisions and the `auto` level on `--engine sdk`. The CLI engine stays the default and

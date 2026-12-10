@@ -4,6 +4,7 @@ collect its result as files. Design: ../docs/2026-10-01-copilot-delegate-design.
 import argparse
 import faulthandler
 import fcntl
+import glob
 import json
 import lzma
 import os
@@ -31,6 +32,7 @@ import engine_setup  # noqa: E402 (stdlib only, beside this file)
 import policy  # noqa: E402
 import sandbox_config  # noqa: E402
 import sdk_events  # noqa: E402
+import structured  # noqa: E402
 
 # --- environment-overridable locations (tests point these at temp dirs) -------------------------------------------
 
@@ -194,16 +196,19 @@ def flock(path, blocking=True):
 
 # --- options -------------------------------------------------------------------------------------------------------
 
-LIST_FIELDS = ("allow_shell", "deny_shell", "add_dirs", "env", "deny_paths")
+LIST_FIELDS = ("allow_shell", "deny_shell", "add_dirs", "env", "deny_paths", "instructions_dirs")
 BOOL_FIELDS = ("long_context", "isolate", "sandbox", "instructions", "subagents", "followup", "ask")
 INT_FIELDS = ("timeout", "ask_timeout", "approval_timeout")
-STR_FIELDS = ("model", "effort", "tools", "cwd", "session")
+STR_FIELDS = ("model", "effort", "tools", "cwd", "session", "schema", "system_file")
 DEFAULTS = {"model": None, "effort": None, "long_context": False, "tools": "all", "allow_shell": [],
             "deny_shell": [], "cwd": None, "add_dirs": [], "isolate": False, "sandbox": False, "deny_paths": [],
             "env": [], "subagents": True, "instructions": True, "timeout": 3600, "session": None,
-            "followup": True, "ask": False, "ask_timeout": 300, "approval_timeout": 600}
-# Options recorded by older versions read as their defaults.
-CALLER_DEFAULTS = {k: DEFAULTS[k] for k in ("ask", "ask_timeout", "approval_timeout")}
+            "followup": True, "ask": False, "ask_timeout": 300, "approval_timeout": 600, "schema": None,
+            "system_file": None, "instructions_dirs": []}
+SDK_ONLY = ("ask", "schema", "system_file", "instructions_dirs")
+# Options recorded by older versions read as their defaults. `system_append` is the --system-file text as applied.
+CALLER_DEFAULTS = dict({k: DEFAULTS[k] for k in ("ask", "ask_timeout", "approval_timeout", "schema", "system_file",
+                                                 "instructions_dirs")}, system_append=None)
 
 
 def check_policy(policy):
@@ -277,8 +282,10 @@ def resolve_options(args, engine="cli"):
             opts[key] = value
     if not opts["model"]:
         raise UsageError("--model is required")
+    opts["system_append"] = None  # recorded on every engine, so a resumed run records the same options
     if engine == "sdk":
         check_sdk_options(opts)
+        resolve_context(opts)
     else:
         check_cli_options(opts)
     check_env_names(opts["env"])
@@ -300,8 +307,48 @@ def check_cli_options(opts):
         raise UsageError("--allow-shell is only valid with --tools edit")
     if opts["deny_paths"] and not opts["sandbox"]:
         raise UsageError("--deny-path is only valid with --sandbox")
-    if opts.get("ask"):
-        raise UsageError("--ask needs the SDK engine (--engine sdk)")
+    for key in SDK_ONLY:
+        # A `{}` schema or an empty path is still given: refused, never dropped.
+        if opts.get(key) is not None if key in ("schema", "system_file") else opts.get(key):
+            raise UsageError(f"--{key.replace('_', '-').removesuffix('s')} needs the SDK engine (--engine sdk)")
+
+
+def resolve_context(opts):
+    """--schema, --system-file and --instructions-dir, read and checked once: run.json keeps what was applied, so a
+    resume re-applies the same even if the files changed since."""
+    for key in ("schema", "system_file"):
+        if opts[key] == "":
+            raise UsageError(f"--{key.replace('_', '-')} needs a file, not an empty path")
+    if opts["schema"] is not None:
+        try:
+            opts["schema"] = structured.load_schema(opts["schema"])
+        except structured.SchemaError as e:
+            raise UsageError(f"--schema: {e}") from None
+    opts["system_append"] = None
+    if opts["system_file"] is not None:
+        path = os.path.realpath(opts["system_file"])
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+        except (OSError, UnicodeDecodeError) as e:
+            raise UsageError(f"--system-file: cannot read {opts['system_file']}: {e}") from None
+        if not text.strip():
+            raise UsageError(f"--system-file {opts['system_file']} is empty")
+        opts["system_file"], opts["system_append"] = path, text
+    if opts["instructions_dirs"] and not opts["instructions"]:
+        # The runtime then loads no custom instructions at all, the directories' included.
+        raise UsageError("--instructions-dir has no effect with --no-instructions (the runtime then loads no custom "
+                         "instructions); drop one of them")
+    dirs = []
+    for d in opts["instructions_dirs"]:
+        if not d:
+            raise UsageError("--instructions-dir needs a directory, not an empty path")
+        real = os.path.realpath(d)
+        if not os.path.isdir(real):
+            raise UsageError(f"--instructions-dir is not a directory: {d}")
+        if real not in dirs:
+            dirs.append(real)
+    opts["instructions_dirs"] = dirs
 
 
 def read_sandboxed(meta):
@@ -1035,7 +1082,14 @@ def finalize_sdk(run_dir, meta, sup, stopped, timed_out, lost, post_tree):
     warnings = list(meta.get("warnings", []))
     top, pre = meta.get("snapshot_root"), sup.get("pre_tree")
     files_changed, diff_file, post_tree = tree_result(run_dir, top, pre, post_tree, warnings)
-    state, reason = sdk_events.decide_state_sdk(a, files_changed, stopped, timed_out, lost)
+    parsed = schema_error = None
+    if o.get("schema") is not None:
+        parsed, schema_error = structured.check_answer(a["final_message"], o["schema"])
+    state, reason = sdk_events.decide_state_sdk(a, files_changed, stopped, timed_out, lost, schema_error)
+    structured_file = None
+    if state == "done" and o.get("schema") is not None:
+        structured_file = os.path.join(run_dir, "structured.json")
+        write_json_atomic(structured_file, parsed)
     warnings += a["warnings"]
     requested = o["model"]
     fallback = any(m != requested for m in a["models"])
@@ -1048,6 +1102,8 @@ def finalize_sdk(run_dir, meta, sup, stopped, timed_out, lost, post_tree):
         warnings.append(f"{len(a['denied'])} tool call(s) denied")
     stderr_text = read_text(os.path.join(run_dir, "stderr.log")).strip()
     errors = a["errors"] + ([f"runtime stderr: {stderr_text[-800:]}"] if stderr_text and state != "done" else [])
+    if reason == "schema_mismatch":
+        errors.insert(0, schema_error)
     followup = None
     if a["followup"] is not None:
         followup = {"attempted": True, "reason": a["followup"].get("reason"),
@@ -1070,8 +1126,8 @@ def finalize_sdk(run_dir, meta, sup, stopped, timed_out, lost, post_tree):
         "cwd": meta["copilot_cwd"], "warnings": warnings,
         "engine": "sdk", "sdk_version": meta.get("sdk_version"), "cli_version": meta.get("cli_version"),
         "account": meta.get("account"), "turns": a["turns"], "control": a["control"], "questions": a["questions"],
-        "auto_decisions": a["auto_decisions"], "interrupted": a["interrupted"], "structured": None,
-        "structured_file": None,
+        "auto_decisions": a["auto_decisions"], "interrupted": a["interrupted"],
+        "structured": parsed if structured_file else None, "structured_file": structured_file,
         "events_file": events_file,
     }
     if o["tools"] == "read":
@@ -1762,6 +1818,11 @@ def prepare_sdk_run(opts, brief, run_id, run_dir, created, sdk, home, sid, cwd, 
     # The sandbox is configured on the session, never in settings.json.
     prepare_home(home, build_settings(dict(opts, sandbox=False), agent_names))
     prompt, inputs = compose_prompt(opts, brief, run_dir, "sdk")
+    for d in opts.get("instructions_dirs") or []:
+        if not glob.glob(os.path.join(glob.escape(d), ".github", "instructions", "**", "*.instructions.md"),
+                         recursive=True):
+            warnings.append(f"--instructions-dir {d} has no .github/instructions/*.instructions.md file, the only "
+                            "format the runtime reads there: it adds no instructions")
     add_dirs = opts["add_dirs"] + ([inputs] if inputs else [])
     tmpdir = os.path.join(run_dir, "tmp")
     state_path = os.path.join(home, "session-state", sid)
@@ -3245,7 +3306,9 @@ def sdk_request(run_dir, meta):
             "followup": bool(o["followup"]), "followup_prompt": FOLLOWUP_PROMPT,
             "followup_min": followup_min_seconds(), "ask": bool(o.get("ask")),
             "ask_timeout": o.get("ask_timeout", DEFAULTS["ask_timeout"]),
-            "approval_timeout": o.get("approval_timeout", DEFAULTS["approval_timeout"])}
+            "approval_timeout": o.get("approval_timeout", DEFAULTS["approval_timeout"]),
+            "schema": o.get("schema"), "system_append": o.get("system_append"),
+            "instructions_dirs": o.get("instructions_dirs") or []}
 
 
 # The runtime's built-in MCP servers (phase 4b live: configSource builtin), disabled on every run (AC-A5).
@@ -3318,7 +3381,8 @@ def sdk_followup_check(run_dir, meta, sup):
     # A sandboxed run gets no host-side git here: a process it left behind or a moved gitdir pointer could hand git
     # a config the restore never saw. Unknown changes count as none, as in finalize.
     sandboxed = o.get("sandbox") or os.path.exists(os.path.join(run_dir, "git-config.json"))
-    if top and pre and not sandboxed:
+    # With --schema the follow-up carries the schema, so changed files do not stand in for the answer.
+    if top and pre and not sandboxed and o.get("schema") is None:
         try:
             if tree_changes(top, pre, snapshot(top)):
                 return None
@@ -3403,6 +3467,9 @@ def add_run_options(p):
     p.add_argument("--ask", action="store_const", const=True)
     p.add_argument("--ask-timeout", dest="ask_timeout", type=int)
     p.add_argument("--approval-timeout", dest="approval_timeout", type=int)
+    p.add_argument("--schema")
+    p.add_argument("--system-file", dest="system_file")
+    p.add_argument("--instructions-dir", dest="instructions_dirs", action="append")
 
 
 def make_parser():

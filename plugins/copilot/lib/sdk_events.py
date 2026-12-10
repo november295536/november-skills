@@ -301,7 +301,9 @@ def analyse_sdk(events, tools=None, removed_tools=()):
     final = [flag for i, flag in usage_flags if i > last_msg]
     a["content_filtered"] = bool(final) and final[-1]
     boundary = max(last_tool, last_msg)
-    a["answer"] = "\n\n".join(c for i, c in a["messages"] if i > boundary and c.strip())
+    answer = [c for i, c in a["messages"] if i > boundary and c.strip()]
+    a["answer"] = "\n\n".join(answer)
+    a["final_message"] = answer[-1] if answer else ""  # what --schema checks: the turn's last answer message
     a["messages"] = [c for _, c in a["messages"]]
     a["subagents"] = list(a["subagents"].values())
     if a["disabled_tools"] is None:
@@ -339,10 +341,11 @@ def decide_state_sdk(a, files_changed, stopped=False, timed_out=False, lost=Fals
     answer = a["answer"].strip()
     if a["content_filtered"] or answer.startswith(CONTENT_FILTER):
         return "failed", "content_filtered"
-    if not answer and not files_changed:
-        return "failed", "no_answer"
+    # Before no_answer: with --schema a blank answer is a mismatch too (the follow-up check passes no schema_error).
     if schema_error:
         return "failed", "schema_mismatch"
+    if not answer and not files_changed:
+        return "failed", "no_answer"
     return "done", None
 
 

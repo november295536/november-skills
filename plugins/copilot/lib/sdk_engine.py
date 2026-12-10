@@ -270,8 +270,15 @@ def session_options(req, on_request, on_pre_tool_use, resume=False, on_user_inpu
             "events": {"streaming": True}}
     if inference:
         opts["inference"] = inference
+    instructions = {}
     if not req.get("instructions", True):
-        opts["instructions"] = {"skip_custom_instructions": True}
+        instructions["skip_custom_instructions"] = True
+    if req.get("instructions_dirs"):
+        instructions["directories"] = list(req["instructions_dirs"])
+    if instructions:
+        opts["instructions"] = instructions
+    if req.get("system_append"):
+        opts["system_message"] = {"mode": "append", "content": req["system_append"]}
     if req.get("ask"):
         opts["interaction"] = {"on_user_input_request": on_user_input}
     return opts
@@ -665,7 +672,7 @@ async def run_session(client, req, started, rec, state, host):
         check_mode(req["level"], mode_value(getattr(result, "mode", None)), getattr(result, "success", None),
                    state["warnings"])
     await sample(session, rec, "baseline", gt)
-    ctl = state["control"] = Control(req.get("run_dir"), rec, session, state, gt)
+    ctl = state["control"] = Control(req.get("run_dir"), rec, session, state, gt, req.get("schema"))
     stage[0] = "send"
     await ctl.send(req["prompt"], "initial")
     poller = asyncio.ensure_future(ctl.poll())
@@ -754,8 +761,9 @@ class Control:
     main-agent user.message carrying the messageId session.send returned; an immediate message sent while the
     session is idle runs as a turn of its own (delivery "idle"), and pending_messages.modified names no message."""
 
-    def __init__(self, run_dir, rec, session, state, gt):
+    def __init__(self, run_dir, rec, session, state, gt, schema=None):
         self.run_dir, self.rec, self.session, self.state, self.gt = run_dir, rec, session, state, gt
+        self.schema = schema  # --schema: sent with every message but an immediate one (the SDK forbids it there)
         self.fifo = collections.deque()  # (request_id, prompt) of accepted enqueue messages
         self.unconfirmed = {}  # message id -> request id: sent, not yet seen as a user.message
         self.sending = 0  # session.send calls in flight
@@ -792,8 +800,11 @@ class Control:
         self.rec.own(sdk_events.SEND, {"kind": kind, "request_id": rid})
         self.state["sent"] = True
         self.sending += 1
+        kw = {"mode": mode} if mode else {}
+        if self.schema is not None and mode != "immediate":
+            kw["response_schema"] = self.schema
         try:
-            mid = await asyncio.wait_for(self.session.send(prompt, **({"mode": mode} if mode else {})), self.gt)
+            mid = await asyncio.wait_for(self.session.send(prompt, **kw), self.gt)
         finally:
             self.sending -= 1
             self.rec.changed.set()

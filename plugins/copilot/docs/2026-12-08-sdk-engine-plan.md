@@ -423,7 +423,7 @@ not kept beside the new text.
 
 - **The hook decides first and never returns `allow`.** `on_pre_tool_use` sees every call, including calls the
   CLI auto-approves (`ls`, `git log`, `gh pr view`) that never reach the permission handler (A1, A4; at `manual`
-  mode on 1.0.122 none was seen in phase 4b, `assisted` is re-checked in phase 10). It returns
+  mode on 1.0.122 none was seen in phase 4b, nor at `assisted` in phase 10). It returns
   `deny`, `None` (the call may run: either the CLI approves it or the handler sees it), or `ask` (the handler must
   decide; the runtime then sends a `kind: "hook"` request, R2). `ask` is how undecided calls that the CLI would
   auto-approve still reach review; at `auto` that request carries the judge's assessment of the model's original
@@ -879,8 +879,10 @@ error only at `auto`/`all`; at `read` it adds to the read sandbox, and `--sandbo
 **Schema (M14):** the input is validated up front against a documented subset (`type`, `properties`, `required`,
 `items`, `enum`, `additionalProperties`; anything else → exit 3). It is stored in `run.json` and passed as
 `response_schema` on the initial send, every enqueue turn, the interrupt continuation, the follow-up and resumed
-turns; never on `immediate` (the SDK forbids it). The final answer is validated in stdlib; a non-JSON or
-non-conforming answer ends `failed` / `schema_mismatch` with `answer.md` kept.
+turns; never on `immediate` (the SDK forbids it). The final answer (the turn's last answer message; phase 10) is
+validated in stdlib; a non-JSON or non-conforming answer ends `failed` / `schema_mismatch` with `answer.md` kept.
+`--system-file` text and the `--instructions-dir` realpaths are likewise read once and kept in `run.json`, so a
+resume re-applies what the run used.
 
 ### New and changed summary fields
 
@@ -1352,7 +1354,8 @@ phase 4b.
 - **V1 (moot at `manual` mode on 1.0.122):** no canary among the sampled calls (`bash` including `ls`, `git log`,
   `gh api`; `view`, `rg`, `glob`, `web_fetch`; Claude and GPT) at `manual` mode (`read`/`all`): each reached both
   the `preToolUse` hook and the permission handler. `assisted` mode (`auto`), where A1/A4 saw CLI auto-approval
-  (`gh pr view`), is re-checked in phase 10. AC-C4 therefore tests our wrapper: the hook never raises, denies on an
+  (`gh pr view`), was re-checked in phase 10 with the same result (§5 Phase 10 outcomes). AC-C4 therefore tests
+  our wrapper: the hook never raises, denies on an
   exception and after a 30 s bound (the policy runs on a daemon thread, so an abandoned call holds neither the
   supervisor nor the process), and the handler rejects on any exception; "hook raises" and "hook unanswered" run
   end to end through the fake runtime (`test_sdk_runs.Decisions`). §7 records the runtime-level residual; the
@@ -1663,6 +1666,48 @@ phase 4b.
   (the `interaction` option), `tests/test_sdk_runs.py` (`Decisions`: an unanswered caller approval). The fake
   runtime gained `ask` and `parallel` steps, a list of typed requests per call and assessments.
 
+**Phase 10 outcomes (0.11.0; live on runtime 1.0.122, macOS, SDK 2.0.9, `claude-haiku-4.5` unless noted,
+`--subagents off`):**
+
+- **Structured output (AC-B6):** a `read` run with a schema requiring three keys and `additionalProperties: false`
+  ended `done` with `structured` equal to the answer's JSON (`structured.json` beside it); the same schema on
+  `gpt-6.2-sol` likewise. The SDK sends the schema as `responseFormat: {type: "json_schema", jsonSchema: {name:
+  "response", strict: true, schema}}`. **Provider rule:** with `claude-haiku-4.5`, a schema whose object omits
+  `additionalProperties: false` fails at the provider ("For 'object' type, 'additionalProperties' must be explicitly
+  set to false", HTTP 400) before any model output: the run ends `failed` / `copilot_error` with that message in
+  `error` and 0 premium. Our subset check does not add that rule (it is the provider's, and strict mode varies by
+  vendor); recorded for SKILL.md in phase 11.
+- **Which text is checked:** the turn's last answer message, so a model that writes a line before its JSON still
+  passes; `answer.md` keeps every answer message as before.
+- **Context control (AC-B7):** in a scratch repository whose `AGENTS.md` asks for one code word and a `--system-file`
+  for another: (a) a default run gave both; (b) `--no-instructions` gave only the system-file word; (c)
+  `--instructions-dir` added its word; (d) resuming the `--no-instructions` run still omitted the `AGENTS.md` word and
+  re-applied the system-file text. On 1.0.122 an instructions
+  directory is read only in the `.github/instructions/*.instructions.md` format: an `AGENTS.md` or
+  `.github/copilot-instructions.md` at its top was not loaded (the run's `system.message` holds only the
+  `.instructions.md` text), and `--no-instructions` also drops the `--instructions-dir` instructions.
+- **V1 at `assisted` (re-check from phase 4b):** at `--tools auto`, `ls`, `git log -1 --oneline`, `cat README.md`
+  (bash), a `view` and a `glob` each reached the `preToolUse` hook and produced exactly one permission request (the
+  three shell calls as the hook-kind request after the hook asked, the file tools as typed `read` requests), each with
+  one judge-approved `auto_decisions` entry. No canary: V1 is moot at `assisted` as well; AC-C4 is unchanged.
+- **Implementation notes:** `--schema`, `--system-file` and `--instructions-dir` need the SDK engine (exit 3 on the
+  CLI engine, and a resume onto the CLI engine of a record that has them is refused the same way). `run.json`
+  keeps the parsed schema, the system-file realpath and text (`system_append`) and the deduplicated instruction
+  directory realpaths; an older record reads them as unset. `instructions.directories` and `system_message` are
+  passed on create and resume only when set: every resume is a cold one in a new runtime process.
+- **Review round 1:** `--instructions-dir` with `--no-instructions` exits 3 (the runtime loads neither, so the pair
+  would silently do nothing); a directory with no `.github/instructions/**/*.instructions.md` gets a warning; empty
+  `--schema`, `--system-file` and `--instructions-dir` paths exit 3, and the CLI engine refuses a given-but-empty
+  value (a `{}` schema on resume included); `NaN`/`Infinity` in a schema exit 3 and an overflowing answer number is
+  `schema_mismatch`; with `--schema` a blank answer is `schema_mismatch` (after the runtime failures, before
+  `no_answer`) and changed files do not skip the follow-up, since it carries the schema; every engine records the
+  same option keys, so a resumed run's options equal its source's.
+- **Test locations:** `tests/test_structured.py` (the subset, the answer check, option validation and policy fields,
+  the CLI-engine refusal, the state order), `tests/test_sdk_structured.py` (the schema on the initial, enqueue,
+  interrupt-continuation, follow-up and resumed turns and not on `immediate`; `schema_mismatch` for non-JSON and
+  wrong shapes with `answer.md` kept; the context options on create, resume and later `--session` turns),
+  `tests/test_sdk_contract.py` (`response_schema`, the instruction and system-message option names).
+
 ## 6. Documented parity changes
 
 Each gets a line in SKILL.md, the design doc and the 1.0.0 changelog, and an amended criterion.
@@ -1693,7 +1738,7 @@ Also changed by distribution: commands are bare names on PATH, and policies are 
 | Personal data reaches the public repository | Reviewed staging tree, generated fixtures, generic-pattern + salted-hash CI test, local denylist scan before each push, the user's own commit author (2026-12-09) |
 | Our parser disagrees with the real shell | Only plain segments are rule-approved, anything else is undecidable (R5-01); deny rules match the normalised raw text whatever the parse (R5-02); phase 3 differential test against the runtime's bash (R4-01, R5-06); at `read` undecidable → caller and the sandbox blocks local writes; the handler re-parses `full_command_text`; `policy_mismatch` warnings; adversarial table |
 | A remote effect hides inside a known read (exec flag, repo config) | Flag allowlist matched by prefix and cluster; git hardening (V3); stated as best effort in §4 |
-| The hook adapter fails outside our wrapper and an auto-approved call runs (M2) | V1 is moot at `manual` mode on 1.0.122 (phase 4b: every sampled call reaches the hook and the handler); `assisted` (`auto`) is re-checked in phase 10. AC-C4 tests our wrapper (never raises, bounded time, end to end through the fake runtime). Residual: if a runtime auto-approves a call without a request and the SDK hook adapter fails outside our wrapper, the call runs (at `read` the sandbox still blocks local writes; `--sandbox` for untrusted trees at `auto`/`all`); the upgrade checklist looks for a canary (R2-10) |
+| The hook adapter fails outside our wrapper and an auto-approved call runs (M2) | V1 is moot at `manual` mode on 1.0.122 (phase 4b: every sampled call reaches the hook and the handler); `assisted` (`auto`) likewise in phase 10. AC-C4 tests our wrapper (never raises, bounded time, end to end through the fake runtime). Residual: if a runtime auto-approves a call without a request and the SDK hook adapter fails outside our wrapper, the call runs (at `read` the sandbox still blocks local writes; `--sandbox` for untrusted trees at `auto`/`all`); the upgrade checklist looks for a canary (R2-10) |
 | Words assembled at run time (`g$@it push`, `$(printf git) push`) defeat any static text match (R5-02) | Such commands are undecidable: caller at `read`, judge at `auto`. At `all`, `--deny-shell` is best effort against obfuscation; it guards against accidents, not an adversarial model (U3). The same holds for dashed git builtins (`<exec-path>/git-push` normalises to one word `git-push`; caller at `read`, judge at `auto`; R8-13). No further work |
 | The runtime's login-shell environment capture gives tool commands a profile's tokens or PATH (R5-03) | `COPILOT_DISABLE_LOGIN_SHELL_ENV=1` in `build_runtime_env` (the SDK engine's env); phase 2 found the name in the pinned runtime as its documented switch, and no capture (with or without it) at start, `auth.getStatus`, `models.list`, `session.create` or `session.shell.exec`, so only an agent shell command shows it: verified live in phase 4b; if not honoured, the token assertion covers the captured env and the upgrade checklist re-checks it |
 | A process in the run answers its own approvals at `auto` | `self_control` (§4, hook and handler) denies `copilot-delegate`, `copilot_delegate.py` or `copilot_delegate` with `approve\|deny\|answer\|send\|interrupt\|stop` at `read` and `auto` (R7-15) (not at `all`, where there are no approvals to forge; UD-3); at `read` the sandbox blocks writes to the run dir. Residual at `auto`: an unsandboxed process that writes the inbox directly (R2-14) |

@@ -554,7 +554,9 @@ class SummaryRows(unittest.TestCase):
 
     def test_schema_mismatch(self):
         self.assertEqual(state("normal", schema_error="not JSON"), ("failed", "schema_mismatch"))
-        self.assertEqual(state("empty_answer", schema_error="not JSON"), ("failed", "no_answer"))
+        # Phase 10: under --schema a blank answer is a mismatch; the follow-up check passes no schema_error.
+        self.assertEqual(state("empty_answer", schema_error="not JSON"), ("failed", "schema_mismatch"))
+        self.assertEqual(state("runtime_crash", schema_error="not JSON"), ("failed", "copilot_error"))
 
     def test_copilot_error_and_error_messages(self):
         self.assertEqual(state("runtime_crash"), ("failed", "copilot_error"))
