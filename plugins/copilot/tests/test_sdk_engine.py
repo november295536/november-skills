@@ -19,6 +19,8 @@ from helpers import Env
 
 TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN", "COPILOT_SDK_AUTH_TOKEN")
 FORWARDED = ["--headless", "--no-auto-update", "--stdio"]
+# Over a call's timeout, measured inside the engine: the reply's write and the event loop's own latency.
+HANG_MARGIN = 1.0
 
 
 def alive(pid):
@@ -124,9 +126,10 @@ class Gates(SdkEnv):
                 if os.path.exists(self.runtime_record):
                     os.unlink(self.runtime_record)
                 self.save_scenario(hang=method)
-                t0 = time.monotonic()
-                reply, req = self.engine_request("models", timeout=4)
-                self.assertLess(time.monotonic() - t0, 4 + 2)  # the engine's own start-up is the margin
+                # Timed inside the engine's process: the timeout bounds main(), not the interpreter's start-up or
+                # the SDK import. The margin covers writing the reply. A real hang meets the subprocess timeout.
+                reply, req, seconds = self.engine_request("models", timed=True, timeout=4)
+                self.assertLess(seconds, 4 + HANG_MARGIN)
                 if stage:
                     self.assertEqual((reply["failure_reason"], reply["stage"]), ("timeout", stage), reply)
                 else:

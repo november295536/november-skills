@@ -3,6 +3,19 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 0.4.1
+
+Tests only: two flakes on the slow hosted runners.
+
+- `test_policy_differential`: the two runs of a command (exit 0 and 1) run concurrently and share the stub
+  directory. The second could find a stub the first had created but not yet written and made executable, skip
+  creating it and run it, so bash ran nothing and the expected execution was missing. Stub creation is now
+  serialized.
+- `test_sdk_engine.Gates.test_hangs_are_bounded`: the bound was the whole subprocess's time, the timeout plus a
+  fixed 2 s for the interpreter's start-up and the SDK import, which a loaded runner exceeds. The engine's `main()`
+  is now timed inside its own process and must stay within the timeout plus 1 s; the subprocess timeout still
+  catches a real hang.
+
 ## 0.4.0
 
 SDK engine, phase 4a: the event analysis, not yet wired to any command (the CLI engine is unchanged).

@@ -20,6 +20,7 @@ import random
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 
 import offline  # noqa: F401
@@ -35,6 +36,9 @@ exit export fc fg getopts hash help history jobs kill let local logout popd push
 source suspend time times trap typeset ulimit umask unalias unset wait : .""".split()) - {"cd"}
 CORPUS = int(os.environ.get("DIFF_CORPUS", "900"))
 SEED = int(os.environ.get("DIFF_SEED", "20261209"))
+# The two runs of a command (exit 0 and 1) run concurrently and share the stub directory: one must not run a stub the
+# other has created but not yet written and made executable.
+STUBS_LOCK = threading.Lock()
 
 STUB = r"""#!/bin/bash
 trap '' PIPE
@@ -327,13 +331,14 @@ def run_one(command, exit_code, template, stubs, log_parent):
         why = excluded(p, tree, stubs, work, home)
         if why:
             return "excluded", why
-        for seg in p.segments:
-            a0 = seg.argv[0]
-            if "/" not in a0 and a0 not in FUNCS and a0 != "cd" and not os.path.exists(os.path.join(stubs, a0)):
-                try:
-                    write_stub(os.path.join(stubs, a0))
-                except OSError:
-                    return "excluded", "argv[0] is not a valid file name"
+        with STUBS_LOCK:
+            for seg in p.segments:
+                a0 = seg.argv[0]
+                if "/" not in a0 and a0 not in FUNCS and a0 != "cd" and not os.path.exists(os.path.join(stubs, a0)):
+                    try:
+                        write_stub(os.path.join(stubs, a0))
+                    except OSError:
+                        return "excluded", "argv[0] is not a valid file name"
         before = snapshot(work, home, os.path.join(tree, "other"))
         model = Model(p, exit_code, work, home, stubs)
         model.run()
