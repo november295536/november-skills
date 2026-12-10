@@ -1,0 +1,1 @@
+{"type": "copilot_delegate.engine_error", "timestamp": "2026-01-01T00:00:00.010Z", "data": {"reason": "invalid_request", "message": "Reasoning effort xhigh is not supported for model claude-haiku-4.5"}}

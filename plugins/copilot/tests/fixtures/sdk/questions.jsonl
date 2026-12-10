@@ -1,0 +1,14 @@
+{"type": "session.start", "data": {"copilotVersion": "1.0.122", "producer": "copilot-agent", "sessionId": "b3ebede8-0000-4000-8000-000000000001", "startTime": "2026-01-01T00:00:00.000Z", "version": 1, "selectedModel": "claude-haiku-4.5", "remoteSteerable": false}, "id": "b3ebede8-0000-4000-8000-000000000002", "timestamp": "2026-01-01T00:00:00.010Z", "parentId": null}
+{"type": "copilot_delegate.usage", "timestamp": "2026-01-01T00:00:00.020Z", "data": {"stage": "baseline", "value": 0}}
+{"type": "copilot_delegate.send", "timestamp": "2026-01-01T00:00:00.030Z", "data": {"kind": "initial", "request_id": null}}
+{"type": "user.message", "data": {"content": "Lorem ipsum dolor sit amet consectetur.", "source": "user"}, "id": "b3ebede8-0000-4000-8000-000000000003", "timestamp": "2026-01-01T00:00:00.040Z", "parentId": "b3ebede8-0000-4000-8000-000000000002"}
+{"type": "assistant.turn_start", "data": {"turnId": "1", "model": "claude-haiku-4.5"}, "id": "b3ebede8-0000-4000-8000-000000000004", "timestamp": "2026-01-01T00:00:00.050Z", "parentId": "b3ebede8-0000-4000-8000-000000000003"}
+{"type": "copilot_delegate.question", "timestamp": "2026-01-01T00:00:00.060Z", "data": {"id": "q1", "text": "Lorem ipsum dolor sit amet.", "choices": ["dolor", "sit"], "allow_freeform": true, "deadline": "2026-01-01T00:05:00.000Z", "answer": null, "answered_by": null}}
+{"type": "copilot_delegate.question", "timestamp": "2026-01-01T00:00:00.070Z", "data": {"id": "q1", "answer": "dolor", "answered_by": "caller"}}
+{"type": "copilot_delegate.approval", "timestamp": "2026-01-01T00:00:00.080Z", "data": {"id": "a1", "tool_call_id": "call_synthb3ebede800000001", "tool": "bash", "target": "make deploy", "stage": "caller"}}
+{"type": "copilot_delegate.approval", "timestamp": "2026-01-01T00:00:00.090Z", "data": {"id": "a1", "resolution": "deny"}}
+{"type": "assistant.message", "data": {"content": "Sit amet consectetur adipiscing elit sed do.", "messageId": "msg_synthb3ebede800000001", "model": "claude-haiku-4.5"}, "id": "b3ebede8-0000-4000-8000-000000000005", "timestamp": "2026-01-01T00:00:00.100Z", "parentId": "b3ebede8-0000-4000-8000-000000000004"}
+{"type": "assistant.usage", "data": {"model": "claude-haiku-4.5", "inputTokens": 1000, "outputTokens": 100}, "ephemeral": true, "id": "b3ebede8-0000-4000-8000-000000000006", "timestamp": "2026-01-01T00:00:00.110Z", "parentId": "b3ebede8-0000-4000-8000-000000000005"}
+{"type": "assistant.turn_end", "data": {"turnId": "1", "model": "claude-haiku-4.5"}, "id": "b3ebede8-0000-4000-8000-000000000007", "timestamp": "2026-01-01T00:00:00.120Z", "parentId": "b3ebede8-0000-4000-8000-000000000006"}
+{"type": "session.idle", "data": {}, "ephemeral": true, "id": "b3ebede8-0000-4000-8000-000000000008", "timestamp": "2026-01-01T00:00:00.130Z", "parentId": "b3ebede8-0000-4000-8000-000000000007"}
+{"type": "copilot_delegate.usage", "timestamp": "2026-01-01T00:00:00.140Z", "data": {"stage": "idle", "value": 1}}
