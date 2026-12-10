@@ -19,6 +19,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LIB = os.path.realpath(os.path.join(HERE, "..", "lib"))
 SDK_ENGINE = os.path.join(LIB, "sdk_engine.py")
 SHIM = os.path.join(LIB, "runtime_shim.py")
+# sdk_engine's main() timed in its own process; the time goes to stderr as main_s=. No .pyc in the plugin's lib/.
+TIMED_MAIN = """import sys, time
+sys.path.insert(0, sys.argv[1])
+sys.dont_write_bytecode = True
+import sdk_engine
+t0 = time.monotonic()
+code = sdk_engine.main(sys.argv[2:])
+sys.stdout.flush()
+sys.stderr.write(f"\\nmain_s={time.monotonic() - t0}\\n")
+sys.exit(code)
+"""
 NETGUARD = os.path.join(HERE, "sitecustomize", "netguard.py")
 SOURCE_PYTHON = os.environ.get("COPILOT_DELEGATE_TEST_SDK_PYTHON")
 PIN = cd.engine_setup.load_pin()
@@ -125,8 +136,10 @@ class SdkEnv(Env):
     def starts(self):
         return [e["start"] for e in self.runtime_calls() if "start" in e]
 
-    def engine_request(self, command="check", **changes):
-        """Run lib/sdk_engine.py directly, as copilot_delegate.sdk_call does; (reply, call dir)."""
+    def engine_request(self, command="check", timed=False, **changes):
+        """Run lib/sdk_engine.py directly, as copilot_delegate.sdk_call does; (reply, call dir). With timed, the
+        engine's main() runs under a wrapper in the same process, and (reply, call dir, seconds main() took) is
+        returned: what the call's timeout bounds, without the interpreter's start-up and the SDK import."""
         call = tempfile.mkdtemp(prefix="call-", dir=self.tmp)
         home = os.path.join(self.tmp, "models-home")
         os.makedirs(home, exist_ok=True)
@@ -136,9 +149,15 @@ class SdkEnv(Env):
                "pid_file": os.path.join(call, "runtime.pid"), "stderr_log": os.path.join(call, "stderr.log"),
                "expected": dict(ACCOUNT), "pin": {k: PIN[k] for k in ("sdk", "cli", "protocol")}, "timeout": 10}
         req.update(changes)
-        proc = subprocess.run([self.python, "-I", SDK_ENGINE, command], input=json.dumps(req), capture_output=True,
+        script = ["-c", TIMED_MAIN, LIB] if timed else [SDK_ENGINE]
+        argv = [self.python, "-I", *script, command]
+        proc = subprocess.run(argv, input=json.dumps(req), capture_output=True,
                               text=True, timeout=60, cwd=req["cwd"],
                               env={"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin"})
         lines = proc.stdout.splitlines()
         self.assertEqual(len(lines), 1, proc.stdout + proc.stderr)
+        if timed:
+            marks = [l for l in proc.stderr.splitlines() if l.startswith("main_s=")]
+            self.assertTrue(marks, f"no main_s line on stderr:\n{proc.stderr}")
+            return json.loads(lines[0]), req, float(marks[-1].removeprefix("main_s="))
         return json.loads(lines[0]), req
