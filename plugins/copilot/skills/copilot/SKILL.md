@@ -186,8 +186,9 @@ idle past `--older-than`. A pruned run keeps its summary (`result`; `status` add
 model's own files under `home/session-state/<uuid>/` (`files/`, `checkpoints/`, `research/`, `plan.md`, at their
 paths) and Copilot's event stream as `stdout.raw.xz`. It loses Copilot's conversation state, `tmp/` and the
 `--isolate` clone, so it can no longer be resumed. An isolated conversation or session whose changes could not be
-fully tracked is kept whole instead (a "kept whole" warning). A pruned session moves to `pruned-sessions/NAME-<unix
-time>/` in the state directory (`$COPILOT_DELEGATE_STATE`, default `~/.cache/copilot-delegate`) with its
+fully tracked is kept whole instead (a "kept whole" warning). gc also deletes the runtime logs and conversations of
+`models` calls past `--older-than` (never ones younger than an hour). A pruned session moves to
+`pruned-sessions/NAME-<unix time>/` in the state directory (`$COPILOT_DELEGATE_STATE`, default `~/.cache/copilot-delegate`) with its
 `session.json`, `session.patch` and the model's files, and the name starts a new session. Paths under
 `sessions/NAME/` that an old turn recorded (in its answer and messages, its `session_patch` and `session_apply_cmd`)
 may then be missing or point at a newer session of that name. The session's own copies are in the first

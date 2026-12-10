@@ -1,6 +1,6 @@
 # copilot-delegate as a plugin on the Copilot SDK: implementation plan
 
-Date: 2026-12-08 (revision 10, after review rounds 1–9 and spikes A1–A9; phase 4b outcomes added 2026-12-10).
+Date: 2026-12-08 (revision 10, after review rounds 1–9 and spikes A1–A9; phase 4b, 5 and 6 outcomes added 2026-12-10).
 Inputs: `2026-12-08-sdk-engine-context.md`, `2026-12-08-rpc-engine-spike-results.md` (T1–T10, R1–R7, A1–A9),
 `2026-12-08-sdk-engine-acceptance.md` (criteria, `AC-…`), `2026-12-08-sdk-engine-crosscheck.md` (X1–X5, G1–G7),
 `2026-12-08-plugin-distribution.md`, `reviews/2026-12-08-plan-review-consolidated.md` (not published; B1–B4, M1–M19, m1–m9,
@@ -364,8 +364,11 @@ not kept beside the new text.
   `engine_mismatch`; `auto` without `assisted` → a warning (every call then goes to the caller). **Verify in phase
   5.**
 - **gc:** unchanged rules for runs and sessions; `compress_stream` handles `events.jsonl` like `stdout.raw`;
-  `RUN_DROPPED` gains `control`, `progress.json`, `waiting.json`, `events.jsonl.xz.tmp`; plus the engine rule
-  above.
+  `RUN_DROPPED` gains `control`, `progress.json`, `waiting.json`, `events.jsonl.xz.tmp` (and `runtime-env.json`);
+  plus the engine rule above. The shared home of `models` and `doctor` (`<state>/models-home`) loses its runtime
+  logs (`logs/*`) and conversations (`session-state/*`), and `<state>/sdk-calls` the call directories a killed call
+  left, once past `--older-than` and never younger than an hour (`SHARED_MIN_AGE`, longer than any call); the home's
+  config and the runtime's dot-named lock files stay (phase 6).
 
 ### Supervisor, control channel, between turns
 
@@ -1455,7 +1458,8 @@ phase 4b.
   the runtime through the SDK's `session.options.update` after resume, as after create.
 - **CLI-engine conversations (AC-E7):** a `copilot -p` run (with `--no-instructions`, an `AGENTS.md` sentinel in the
   repository) resumed on the SDK engine recalled turn 1, did not apply `AGENTS.md`, ran under the `read` sandbox and
-  policy (a write request ended in a denial, no file), and wrote `resumed: true` with the same `session_uuid`.
+  policy (the one call denied was a `grep` of `/dev/null`, outside the read roots; no file was written), and wrote
+  `resumed: true` with the same `session_uuid`.
 - **Engine of a resume:** the current engine (flag, `COPILOT_DELEGATE_ENGINE`, default), whatever engine recorded the
   run. Options the target engine cannot run exit 3 before any run is made: a legacy `edit` record on the SDK engine
   ("needs 0.10.0", R3-09), `--isolate` on the SDK engine (0.7.0), and `read` with `--allow-shell` on the CLI engine.
@@ -1467,6 +1471,42 @@ phase 4b.
 - **Test locations:** `tests/test_sdk_sessions.py` (`SdkSessions`, `SdkFollowups`, `SdkResumes`), the SDK
   counterparts of `test_lifecycle`'s `Sessions`, `Followups` and `Resumes` (isolate cases arrive with phase 6); the
   resume mode calls and `continue_pending_work` in `test_sdk_contract.py`.
+
+**Phase 6 outcomes (0.7.0; live on runtime 1.0.122, macOS, SDK 2.0.9, `claude-haiku-4.5`, `--subagents off`):**
+
+- **`--isolate` on the SDK engine:** `run`, `run --session` and `resume` accept it; nothing engine-specific was
+  needed beyond lifting the refusal. The session's working directory is the clone (`workingDirectory` on create
+  and resume). At `read` the read sandbox's cwd is the clone and the git grants are taken for it, so a clone
+  subdirectory gets the clone's toplevel as a grant; the caller's repository is in no sandbox path. With
+  `--sandbox` the clone's git config is backed up and restored like an in-place repository's; a `--deny-path` inside the
+  caller's checkout is also denied at its counterpart in the clone (both engines; `run.json` keeps the paths as
+  given), and an empty `--cwd` directory, which git does not clone, is created in the clone.
+- **`--sandbox` at `all`** was already built in phase 4b (`sandbox_config.opt_in_config`, the fields
+  `build_settings` writes for the CLI engine plus `deniedPaths`); `build_settings` keeps writing no sandbox into an
+  SDK run's `settings.json`. Live: with `--sandbox --deny-path <repo>/secret.txt`, `cat secret.txt` and `touch
+  <outside>/x` failed with "Operation not permitted", `touch inside.txt` succeeded (`files_changed` has it), and an
+  append to `.git/config` also failed with "Operation not permitted": the runtime's sandbox keeps the repository's
+  git config read-only, so the "config edited, restored with a warning" path cannot be produced live; it is covered
+  through the fake runtime (`SdkIsolate`, `SdkSessions`).
+- **`--policy read-shell --tools read` with `--deny-path`:** a rule-approved `cat secret.txt` reached the OS and
+  failed with "Operation not permitted"; the built-in `view` of the same file, approved by the rules as an in-root
+  read, was refused by the runtime itself ("Is a sandbox denied path."). `cat calc.py` worked.
+- **`--isolate` + `apply_cmd` live:** a run in a dirty repository's subdirectory created `sub/hello.txt` in its
+  clone; the caller's checkout kept only its own edit; the clone had no remote; `apply_cmd` run from `/` applied
+  the patch. The bare remote's refs were unchanged after every live run.
+- **gc:** SDK-engine runs and sessions are pruned and purged by the CLI engine's rules; a pruned SDK run keeps
+  `events.jsonl.xz` and the model's files, and loses `runtime-env.json`, `control/`, `progress.json`,
+  `waiting.json` (new in 0.7.0) with the rest of `RUN_DROPPED`. A state directory mixing both engines' runs, a resumed chain, an
+  isolated chain with untracked changes (kept whole) and sessions is pruned, then purged, in one pass (AC-E8). The
+  shared models home and `sdk-calls/` are trimmed as in §1 (the carry-over item from phase 2).
+- **Watchdog and leftovers:** the watchdog is armed by `main` for both engines; an SDK supervisor held in
+  `finalize_once` past the deadline plus the margin is ended by it, with a "Timeout" stack in `supervisor.log`,
+  settles as `supervisor_lost` (a turn that had its result settles from the stream as that result, as on the CLI
+  engine), and the session's next turn resumes the conversation.
+- **Test locations:** `tests/test_sdk_lifecycle.py`: `SdkIsolate` (the isolate cases of `Runs`, `Sessions`,
+  `Resumes` and `Followups`, `--session --isolate` pinning, parallel isolated runs), `SdkSnapshots` (the
+  `test_snapshot.py` cases end to end), `SdkGc`, `SdkWatchdog`, `SdkLeftovers`. `Pruning` is engine-independent
+  (pure functions); its new `RUN_DROPPED` names are asserted through `SdkGc`.
 
 ## 6. Documented parity changes
 

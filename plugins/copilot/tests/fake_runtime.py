@@ -36,6 +36,7 @@ pid, session) and every request to scenario["record"], and answers from the scen
                                         shell request for bash); approved, it runs (`effect`: a file it creates)
       {"wait": SECONDS}                 keep serving requests (an abort ends the turn aborted)
       {"append": {"path", "text"}}      append text to a file (a run changing the repository's git config)
+    (a relative `effect` or `append` path is taken from the session's working directory: an isolated run's clone)
       {"run_file": NAME}                create NAME beside COPILOT_HOME (an unnamed run's run dir: stop-requested)
       {"exit": CODE}                    the runtime crashes
       {"no_idle": true}                 the turn never ends
@@ -293,7 +294,7 @@ class Fake:
                                                    "error": {"code": "denied", "message": "denied"}})
             return
         if t.get("effect"):
-            with open(t["effect"], "w") as f:
+            with open(os.path.join(self.cwd or "", t["effect"]), "w") as f:
                 f.write("ran\n")
         self.record({"outcome": {tcid: "ran"}})
         done = {"toolCallId": tcid, "success": True, "result": {"content": "ok"}}
@@ -333,7 +334,7 @@ class Fake:
                 elif "tool" in step:
                     self.tool(step["tool"])
                 elif "append" in step:
-                    with open(step["append"]["path"], "a") as f:
+                    with open(os.path.join(self.cwd or "", step["append"]["path"]), "a") as f:
                         f.write(step["append"]["text"])
                 elif "run_file" in step:
                     open(os.path.join(os.path.dirname(os.environ["COPILOT_HOME"]), step["run_file"]), "w").close()

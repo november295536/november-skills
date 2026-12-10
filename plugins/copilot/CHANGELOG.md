@@ -3,6 +3,22 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 0.7.0
+
+SDK engine, phase 6: `--isolate` on `--engine sdk`, and gc of what the SDK engine leaves. The CLI engine stays the
+default and is unchanged.
+
+- `run --isolate`, `run --session NAME --isolate` and `resume` of an isolated run work on the SDK engine: the session
+  works in the clone, `apply_cmd` (and `session_apply_cmd` for a session) brings the changes into your checkout. At
+  `--tools read` the read sandbox and its git grants are taken for the clone.
+- `gc` also trims the home shared by `models` and `doctor` (`models-home`: runtime logs and conversations) and the
+  call directories a killed `models` or `doctor` call left in `sdk-calls/`, once past `--older-than` and never
+  younger than an hour. This applies to both engines.
+- A pruned SDK-engine run also loses `control/`, `progress.json` and `waiting.json`.
+- With `--isolate`, a `--deny-path` inside your checkout is also denied at its copy in the clone (both engines), and
+  an empty `--cwd` directory is created in the clone.
+- Still not on the SDK engine (exit 3): `--tools auto` (0.10.0).
+
 ## 0.6.0
 
 SDK engine, phase 5: follow-ups, `--session` and `resume` on `--engine sdk`. The CLI engine stays the default and is

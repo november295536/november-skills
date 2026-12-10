@@ -42,9 +42,9 @@ class SdkConversationEnv(SdkRunEnv):
         return any(json.dumps(p).find('"skipCustomInstructions": true') >= 0
                    for p in self.params_of(run, "session.options.update"))
 
-    def session_turn(self, name="s1", *extra, brief="Do the task.", wait=180):
+    def session_turn(self, name="s1", *extra, brief="Do the task.", wait=180, cwd=None):
         args = ["--prompt-file", self.brief(brief)] if brief is not None else []
-        code, out = self.cli("run", "--model", "m1", "--cwd", self.tmp, "--session", name, "--wait", str(wait),
+        code, out = self.cli("run", "--model", "m1", "--cwd", cwd or self.tmp, "--session", name, "--wait", str(wait),
                              *args, *extra)
         return code, self.quiet(out)
 

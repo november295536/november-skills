@@ -306,7 +306,6 @@ class SdkOptions(SdkRunEnv):
     def test_levels_and_options_this_release_refuses(self):
         for argv, text in ((("--tools", "auto"), "0.10.0"), (("--tools", "edit"), "not a level"),
                            (("--tools", "all", "--allow-shell", "x"), "not valid with --tools all"),
-                           (("--isolate",), "0.7.0"), (("--session", "s", "--isolate"), "0.7.0"),
                            (("--tools", "all", "--deny-path", "/x"), "--deny-path")):
             code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp, *argv)
             self.assertEqual(code, cd.EXIT_USAGE, argv)

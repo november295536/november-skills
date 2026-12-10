@@ -295,7 +295,7 @@ def read_sandboxed(meta):
 
 
 def check_sdk_options(opts):
-    """The SDK engine's levels and the options this release supports on it (plan §1 Migration, §5 phases 6-9)."""
+    """The SDK engine's levels and the options this release supports on it (plan §1 Migration, §5 phases 9-10)."""
     tools = opts["tools"]
     if tools == "auto":
         raise UsageError("--tools auto arrives in 0.10.0; use --tools read or all")
@@ -307,8 +307,6 @@ def check_sdk_options(opts):
         raise UsageError("--allow-shell is not valid with --tools all (every command may run there)")
     if opts["deny_paths"] and not (opts["sandbox"] or tools == "read"):
         raise UsageError("--deny-path is only valid with --sandbox or --tools read")
-    if opts["isolate"]:
-        raise UsageError("--isolate on the SDK engine needs 0.7.0")
 
 
 # --- Copilot argv / env / settings ---------------------------------------------------------------------------------
@@ -1638,6 +1636,7 @@ def prepare_run(opts, brief, run_id, run_dir, created, resume=None, sdk=None):
         else:
             isolate_source, rel = make_clone(opts["cwd"], work)
         copilot_cwd, snapshot_root = os.path.normpath(os.path.join(work, rel)), work
+        os.makedirs(copilot_cwd, exist_ok=True)  # git does not clone an empty cwd directory
         if sess is not None:
             sess.update(isolate_source=isolate_source, isolate_rel=rel)
         if has_submodules(isolate_source):
@@ -1649,18 +1648,21 @@ def prepare_run(opts, brief, run_id, run_dir, created, resume=None, sdk=None):
         sess.update(pinned={k: opts[k] for k in ("cwd", "isolate", "sandbox")}, attempted=True, current_run=run_id)
         write_json_atomic(os.path.join(session_dir(opts["session"]), "session.json"), stamped(sess))
 
+    # A denied path in the caller's checkout is denied in the clone too; run.json keeps the options as given.
+    sandbox_opts = dict(opts, deny_paths=clone_deny_paths(opts["deny_paths"], isolate_source, snapshot_root)) \
+        if isolate_source else opts
     if sdk:
         conversation = {"resumed": resumed, "resumed_from": resume["run_id"] if resume else None,
                         "conversation_seq": resume["conversation_seq"] if resume else 0,
                         "premium_before": premium_before}
         return prepare_sdk_run(opts, brief, run_id, run_dir, created, sdk, home, sid, copilot_cwd, snapshot_root,
-                               isolate_source, warnings, conversation)
+                               isolate_source, warnings, conversation, sandbox_opts["deny_paths"])
     version = copilot_version()
     names = builtin_agent_names(version)
     if not names:
         warnings.append("built-in agent definitions not found: subagents may use their default models")
     agent_names = sorted(set(names + ["general-purpose"] + repo_agent_names(copilot_cwd)))
-    prepare_home(home, build_settings(opts, agent_names))
+    prepare_home(home, build_settings(sandbox_opts, agent_names))
     prompt, inputs = compose_prompt(opts, brief, run_dir)
     if inputs:
         opts = dict(opts, add_dirs=opts["add_dirs"] + [inputs])
@@ -1686,8 +1688,20 @@ def prepare_run(opts, brief, run_id, run_dir, created, resume=None, sdk=None):
 RUNTIME_ENV = "runtime-env.json"
 
 
+def clone_deny_paths(deny_paths, source, work):
+    """--deny-path entries plus, for each inside the caller's checkout `source`, its counterpart in the clone `work`."""
+    out = list(deny_paths)
+    for d in deny_paths:
+        real = os.path.realpath(d)
+        if real == source or real.startswith(source.rstrip("/") + "/"):
+            mapped = os.path.normpath(os.path.join(work, os.path.relpath(real, source)))
+            if mapped not in out:
+                out.append(mapped)
+    return out
+
+
 def prepare_sdk_run(opts, brief, run_id, run_dir, created, sdk, home, sid, cwd, snapshot_root, isolate_source,
-                    warnings, conversation):
+                    warnings, conversation, deny_paths):
     """prepare_run for the SDK engine: the run's home, git config and sandbox, run.json, and the runtime's
     environment in runtime-env.json (0600; the supervisor removes it once the runtime has started)."""
     level = opts["tools"]
@@ -1715,9 +1729,9 @@ def prepare_sdk_run(opts, brief, run_id, run_dir, created, sdk, home, sid, cwd, 
         sandbox = sandbox_config.read_config(
             cwd=cwd, add_dirs=add_dirs,
             readonly=[state_path, gitconfig, os.path.join(engine_setup.PLUGIN, "bin"), *read_paths, *grants],
-            readwrite=[tmpdir], denied=opts["deny_paths"])
+            readwrite=[tmpdir], denied=deny_paths)
     elif opts["sandbox"]:
-        sandbox = sandbox_config.opt_in_config(opts["deny_paths"])
+        sandbox = sandbox_config.opt_in_config(deny_paths)
     env = build_runtime_env(opts["env"], home, tmpdir, run_id, roots, git=gitconfig)
     env_file = os.path.join(run_dir, RUNTIME_ENV)
     fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1855,6 +1869,7 @@ def cmd_gc(args):
             except (OSError, lzma.LZMAError) as e:
                 name = "events.jsonl" if os.path.exists(os.path.join(rdir, "events.jsonl")) else "stdout.raw"
                 out["warnings"].append(f"could not compress {rdir}/{name} ({e}); the next gc tries again")
+        gc_shared(older, now, out)
         warnings, freed = empty_trash()
         out["warnings"] += warnings
         out["freed_bytes"] += freed
@@ -1867,6 +1882,31 @@ def cmd_gc(args):
         os.close(guard)
     emit(out)
     return EXIT_OK
+
+
+# `models` and doctor share <state>/models-home and make a call dir in <state>/sdk-calls each. Nothing there is older
+# than this while a call runs (a call is bounded by SDK_CALL_TIMEOUT), whatever --older-than says.
+SHARED_MIN_AGE = 3600
+
+
+def gc_shared(older, now, out):
+    """Drop what grows in the shared home (its runtime logs and conversations) and the call dirs a killed call left,
+    once past the prune age; the home's config and the runtime's lock files (dot names) stay."""
+    cutoff = min(older, now - SHARED_MIN_AGE)
+    home = os.path.join(state_dir(), "models-home")
+    parts = [e.path for d in (os.path.join(home, "logs"), os.path.join(home, "session-state"),
+                              os.path.join(state_dir(), "sdk-calls"))
+             for e in dir_entries(d) if not e.name.startswith(".") and newest_mtime(e.path) < cutoff]
+    drop(parts, out["warnings"])
+
+
+def newest_mtime(path):
+    """The newest mtime of `path` and, for a directory (not a symlink), of its entries; infinite when it vanishes
+    meanwhile (a call removing its own dir)."""
+    try:
+        return max([os.lstat(path).st_mtime] + [e.stat(follow_symlinks=False).st_mtime for e in dir_entries(path)])
+    except FileNotFoundError:
+        return float("inf")
 
 
 def gc_engines():
@@ -2083,7 +2123,7 @@ tree_bytes = engine_setup.tree_bytes  # one accounting rule for runs and engines
 # What a prune drops from a run's directory (its stdout.raw is compressed instead) and from an archived session's,
 # besides their home outside HOME_KEPT, the model's own files in the home's session-state/<uuid>/.
 RUN_DROPPED = ("tmp", "work", "work.tmp", "git-config.json", "caller-dirty.patch", "stdout.raw.xz.tmp",
-               "events.jsonl.xz.tmp", RUNTIME_ENV)
+               "events.jsonl.xz.tmp", RUNTIME_ENV, "control", "progress.json", "waiting.json")
 SESSION_DROPPED = ("work", "work.tmp", "caller-dirty.patch")
 HOME_KEPT = ("files", "checkpoints", "research", "plan.md")
 
