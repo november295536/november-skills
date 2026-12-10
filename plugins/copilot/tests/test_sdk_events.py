@@ -361,6 +361,18 @@ class SummaryRows(unittest.TestCase):
         self.assertTrue(se.analyse_sdk(ahead + [send(kind="enqueue"), msg("c"), send(kind="immediate",
                                                 request_id="D")] + evs[-1:])["has_result"])
 
+    def test_a_control_record_after_its_send_owes_nothing(self):
+        ctl = se.own_record(se.CONTROL, {"request_id": "R", "type": "send", "mode": "enqueue", "accepted": True,
+                                         "dropped": False}, now=0)
+        send = se.own_record(se.SEND, {"kind": "enqueue", "request_id": "R"}, now=0)
+        tail = [{"type": "user.message", "data": {"content": "r"}},
+                {"type": "assistant.message", "data": {"content": "Dolor sit."}}, {"type": "session.idle", "data": {}}]
+        for order in ([send, ctl], [ctl, send]):
+            a = se.analyse_sdk(events("normal") + order + tail)
+            self.assertEqual([c["request_id"] for c in a["control"]], ["R"], order)
+            self.assertTrue(a["has_result"], order)
+            self.assertEqual(se.decide_state_sdk(a, None), ("done", None))
+
     def test_a_control_record_without_an_id_is_ignored(self):
         ctl = se.own_record(se.CONTROL, {"type": "send", "mode": "enqueue", "accepted": True}, now=0)
         a = se.analyse_sdk(events("normal") + [ctl])
@@ -450,6 +462,23 @@ class SummaryRows(unittest.TestCase):
         self.assertEqual(state("content_filter_notice"), ("failed", "content_filtered"))
         self.assertEqual(state("content_quoted"), ("done", None))
         self.assertFalse(analysed("content_quoted")["content_filtered"])
+
+    def test_content_filtered_is_decided_by_the_final_usage(self):
+        # The last main assistant.usage after the last user message: an intermediate flag the model recovered from
+        # does not fail the turn.
+        def turn(first, last):
+            return [{"type": "user.message", "data": {"content": "q"}},
+                    {"type": "assistant.usage", "data": {"model": "m1", "contentFilterTriggered": first}},
+                    {"type": "tool.execution_start", "data": {"toolCallId": "t1", "toolName": "view",
+                                                              "arguments": {"path": "a"}}},
+                    {"type": "tool.execution_complete", "data": {"toolCallId": "t1", "success": True}},
+                    {"type": "assistant.message", "data": {"content": "the answer"}},
+                    {"type": "assistant.usage", "data": {"model": "m1", "contentFilterTriggered": last}},
+                    {"type": "session.idle", "data": {}}]
+        self.assertFalse(se.analyse_sdk(turn(True, False))["content_filtered"])
+        a = se.analyse_sdk(turn(False, True))
+        self.assertTrue(a["content_filtered"])
+        self.assertEqual(se.decide_state_sdk(a, None), ("failed", "content_filtered"))
 
     def test_no_answer(self):
         self.assertEqual(state("empty_answer"), ("failed", "no_answer"))

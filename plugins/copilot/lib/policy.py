@@ -1192,6 +1192,31 @@ class Approvals:
 REUSE_CLASSES = ("shell", "read-path", "write-path")
 
 
+# --- the level's tool options (plan §1 Policy mapping) ---
+
+def tools_option(level, subagents, allow_shell, ask=False):
+    """`tools` for create/resume: `read` lists what is offered; `auto`/`all` only exclude (plan §1 Policy mapping)."""
+    if level == "read":
+        tools = list(READ_TOOLS)
+        if allow_shell:
+            tools += SHELL_TOOLS
+        if subagents:
+            tools += AGENT_TOOLS
+        if ask:
+            tools.append("ask_user")
+        return {"available_tools": tools}
+    excluded = ["skill", *([] if subagents else AGENT_TOOLS), *([] if ask else ["ask_user"])]
+    return {"excluded_tools": excluded}
+
+
+def removed_tools(level, subagents, allow_shell, ask=False):
+    """What the level removes, for `disabled_tools` when the runtime does not list them."""
+    if level == "read":
+        return [*WRITE_TOOLS, *([] if allow_shell else SHELL_TOOLS),
+                *([] if subagents else AGENT_TOOLS), "skill", *([] if ask else ["ask_user"])]
+    return tools_option(level, subagents, allow_shell, ask)["excluded_tools"]
+
+
 class Policy:
     """One run's policy. `cwd` is the session's working_directory; `roots` are the other read roots (add_dirs, the
     run's inputs/ and tmp/, the session's state directory); `path` is build_env's PATH; `home` its HOME."""

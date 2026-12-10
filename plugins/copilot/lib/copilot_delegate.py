@@ -22,7 +22,13 @@ import uuid
 from datetime import datetime
 
 sys.dont_write_bytecode = True  # nothing may be written under the plugin directory (lib/__pycache__)
+# The SDK engine's supervisor runs this file under `python -I`, which leaves the script's directory off sys.path.
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import engine_setup  # noqa: E402 (stdlib only, beside this file)
+import policy  # noqa: E402
+import sandbox_config  # noqa: E402
+import sdk_events  # noqa: E402
 
 # --- environment-overridable locations (tests point these at temp dirs) -------------------------------------------
 
@@ -75,6 +81,9 @@ INVALID_REQUEST = re.compile(r'Model "[^"]*" from --model flag is not available'
 INHERIT = {"model": "inherit", "effortLevel": "inherit", "contextTier": "inherit"}
 OUTWARD_LINE = ("Constraint from the caller: do not push, publish, deploy, or use cloud or GitHub CLIs "
                 "(git push, gh, aws, terraform, kubectl, npm/yarn publish); leave those to the caller.")
+# The SDK engine's line at `read` when shell is offered (X9, R2-13); `all` has none.
+READ_SHELL_LINE = ("You may read with gh, aws and terraform. Do not push, publish, deploy, comment or change anything "
+                   "remote; leave that to the caller.")
 FOLLOWUP_PROMPT = ("Your previous turn ended without a final answer. Do not start over, make no further changes and "
                    "run no commands: only write your complete final answer now, in your final message, from the work "
                    "you have already done, in the format the original instructions asked for.")
@@ -103,7 +112,7 @@ EXIT_OK, EXIT_INTERNAL, EXIT_RUN_FAILED, EXIT_USAGE, EXIT_RUNNING = 0, 1, 2, 3, 
 
 # Version of run.json and session.json this code writes; it reads every version up to it (absent = 1).
 FORMAT_VERSION = 2
-KNOWN_ENGINES = ("cli",)  # absent = cli
+KNOWN_ENGINES = ("cli", "sdk")  # absent = cli
 # Located through this file, never a fixed path: the plugin directory changes on every update.
 POLICY_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "policies")
 ADOPTED = "state-adopted.json"
@@ -236,8 +245,8 @@ def check_env_names(names):
         raise UsageError(f"--env may not pass {shell} (they change what the runtime's shell runs)")
 
 
-def resolve_options(args):
-    """Merge --policy JSON with flags (flags win, lists merge) and validate."""
+def resolve_options(args, engine="cli"):
+    """Merge --policy JSON with flags (flags win, lists merge) and validate for `engine`."""
     opts = dict(DEFAULTS)
     if args.policy:
         try:
@@ -255,12 +264,15 @@ def resolve_options(args):
             opts[key] = value
     if not opts["model"]:
         raise UsageError("--model is required")
-    if opts["tools"] not in ("read", "edit", "all"):
-        raise UsageError("--tools must be read, edit or all")
-    if opts["allow_shell"] and opts["tools"] != "edit":
-        raise UsageError("--allow-shell is only valid with --tools edit")
-    if opts["deny_paths"] and not opts["sandbox"]:
-        raise UsageError("--deny-path is only valid with --sandbox")
+    if engine == "sdk":
+        check_sdk_options(opts)
+    else:
+        if opts["tools"] not in ("read", "edit", "all"):
+            raise UsageError("--tools must be read, edit or all on the CLI engine (auto needs --engine sdk)")
+        if opts["allow_shell"] and opts["tools"] != "edit":
+            raise UsageError("--allow-shell is only valid with --tools edit")
+        if opts["deny_paths"] and not opts["sandbox"]:
+            raise UsageError("--deny-path is only valid with --sandbox")
     check_env_names(opts["env"])
     opts["cwd"] = os.path.realpath(opts["cwd"] or os.getcwd())
     if not os.path.isdir(opts["cwd"]):
@@ -269,6 +281,27 @@ def resolve_options(args):
     if opts["timeout"] <= 0:
         raise UsageError("--timeout must be positive")
     return opts
+
+
+def check_sdk_options(opts):
+    """The SDK engine's levels and the options this release supports on it (plan §1 Migration, §5 phases 5-9)."""
+    tools = opts["tools"]
+    if tools == "auto":
+        raise UsageError("--tools auto arrives in 0.10.0; use --tools read or all")
+    if tools == "edit":
+        raise UsageError("--tools edit is not a level of the SDK engine; use --tools read or all")
+    if tools not in ("read", "all"):
+        raise UsageError("--tools must be read, auto or all")
+    if tools == "read":
+        opts["sandbox"] = False  # `read` is always sandboxed: --sandbox adds nothing (plan §3 New options)
+    if opts["allow_shell"] and tools == "all":
+        raise UsageError("--allow-shell is not valid with --tools all (every command may run there)")
+    if opts["deny_paths"] and not (opts["sandbox"] or tools == "read"):
+        raise UsageError("--deny-path is only valid with --sandbox or --tools read")
+    if opts["session"]:
+        raise UsageError("--session on the SDK engine needs 0.6.0")
+    if opts["isolate"]:
+        raise UsageError("--isolate on the SDK engine needs 0.7.0")
 
 
 # --- Copilot argv / env / settings ---------------------------------------------------------------------------------
@@ -311,12 +344,16 @@ def build_argv(opts, prompt, session_args):
     return argv + session_args + ["-p", prompt]
 
 
-def compose_prompt(opts, brief, run_dir):
+def compose_prompt(opts, brief, run_dir, engine="cli"):
     """Prefix the outward rule; redirect very large briefs to a file Copilot reads."""
-    lines = [OUTWARD_LINE]
+    if engine == "sdk":
+        lines = [READ_SHELL_LINE] if opts["tools"] == "read" and opts["allow_shell"] else []
+    else:
+        lines = [OUTWARD_LINE]
     if opts["deny_shell"]:
         lines.append("Also do not run: " + ", ".join(opts["deny_shell"]) + ".")
-    text = "\n".join(lines) + "\n\n" + brief
+    head = "\n".join(lines) + "\n\n" if lines else ""
+    text = head + brief
     if len(text.encode()) <= LARGE_BRIEF:
         return text, None
     inputs = os.path.join(run_dir, "inputs")
@@ -324,7 +361,7 @@ def compose_prompt(opts, brief, run_dir):
     path = os.path.join(inputs, "brief.md")
     with open(path, "w") as f:
         f.write(brief)
-    short = "\n".join(lines) + f"\n\nYour full task is in the file {path}. Read it completely, then do it."
+    short = head + f"Your full task is in the file {path}. Read it completely, then do it."
     return short, inputs
 
 
@@ -368,12 +405,17 @@ def runtime_path(roots):
     return os.pathsep.join([os.path.join(engine_setup.PLUGIN, "bin"), *keep])
 
 
-def build_runtime_env(passed, home, tmpdir, run_id=None, roots=()):
+def build_runtime_env(passed, home, tmpdir, run_id=None, roots=(), git=None):
     """The SDK engine's cleared environment: defaults, then the names passed with --env or policy `env` (checked by
     check_env_names), then the wrapper's own values. The SDK adds COPILOT_HOME (the same home) and
-    COPILOT_RUNTIME_PROCESS_FILE_LOGGING."""
+    COPILOT_RUNTIME_PROCESS_FILE_LOGGING. `git`: the run's git config file at `read`, which also turns on the
+    command-scope git hardening (plan §4)."""
     env = {"NODE_DISABLE_COMPILE_CACHE": "1"}
     env.update({name: os.environ[name] for name in passed if name in os.environ})
+    if git:
+        for name in [n for n in env if n.startswith("GIT_CONFIG") or n in GIT_LOCATION_VARS]:
+            del env[name]
+        env.update(sandbox_config.hardening_env(), GIT_CONFIG_GLOBAL=git)
     env.update({"HOME": os.environ["HOME"], "USER": os.environ.get("USER", ""), "PATH": runtime_path([*roots, tmpdir]),
                 "LANG": os.environ.get("LANG", "en_US.UTF-8"), "TERM": "xterm", "TMPDIR": tmpdir,
                 "COPILOT_HOME": home, **RUNTIME_FIXED})
@@ -405,6 +447,19 @@ def copilot_version():
         return None
     m = re.search(r"(\d+\.\d+\.\d+)", out)
     return m.group(1) if m else None
+
+
+def runtime_agent_names(runtime):
+    """Built-in agent names of the SDK engine's pinned runtime (definitions/ beside its binary)."""
+    d = os.path.join(os.path.dirname(runtime), "definitions")
+    names = set()
+    for fn in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if fn.endswith(".agent.yaml"):
+            with open(os.path.join(d, fn)) as f:
+                m = re.search(r"^name:\s*(\S+)", f.read(), re.M)
+            if m:
+                names.add(m.group(1))
+    return sorted(names)
 
 
 def builtin_agent_names(version):
@@ -833,6 +888,8 @@ def finalize(run_dir, stopped=False, timed_out=False, lost=False, proc_exit=None
     Copilot process, reused instead of scanning the tree again."""
     meta = read_json(os.path.join(run_dir, "run.json"))
     sup = read_json(os.path.join(run_dir, "supervisor.json"), {})
+    if meta.get("engine") == "sdk":
+        return finalize_sdk(run_dir, meta, sup, stopped, timed_out, lost, post_tree)
     a = analyse(parse_events(os.path.join(run_dir, "stdout.raw")), meta.get("session_uuid"))
     if a["followup"] is not None and (a["result"] or {}).get("sessionId") not in (None, meta.get("session_uuid")):
         a["errors"].append("follow-up did not resume the same conversation")
@@ -844,21 +901,7 @@ def finalize(run_dir, stopped=False, timed_out=False, lost=False, proc_exit=None
 
     warnings = list(meta.get("warnings", [])) + a["session_warnings"]
     top, pre = meta.get("snapshot_root"), sup.get("pre_tree")
-    warnings += restore_config_warnings(run_dir)
-    files_changed, diff_file = None, None
-    if top and pre:
-        try:
-            post_tree = post_tree or snapshot(top)
-            files_changed = tree_changes(top, pre, post_tree)
-            patch = tree_patch(top, pre, post_tree)
-            if patch:
-                diff_file = os.path.join(run_dir, "diff.patch")
-                with open(diff_file, "wb") as f:
-                    f.write(patch)
-        except RuntimeError as e:
-            warnings.append(f"snapshot failed: {e}")
-    elif not top:
-        warnings.append("cwd is not a git repository: files_changed cannot be determined")
+    files_changed, diff_file, post_tree = tree_result(run_dir, top, pre, post_tree, warnings)
 
     state, reason = decide_state(a, files_changed, proc_exit, stderr_text, stopped, timed_out, lost)
     requested = meta["options"]["model"]
@@ -914,6 +957,88 @@ def finalize(run_dir, stopped=False, timed_out=False, lost=False, proc_exit=None
         summary["undo_cmd"] = apply_cmd(top, diff_file, reverse=True)
     if session:
         summary.update(finish_session(meta, summary, a, total))
+    write_json_atomic(os.path.join(run_dir, "summary.json"), summary)
+    return summary
+
+
+def tree_result(run_dir, top, pre, post_tree, warnings):
+    """(files_changed, diff_file, post_tree) from the pre-run snapshot; problems go to `warnings`."""
+    warnings += restore_config_warnings(run_dir)
+    files_changed, diff_file = None, None
+    if top and pre:
+        try:
+            post_tree = post_tree or snapshot(top)
+            files_changed = tree_changes(top, pre, post_tree)
+            patch = tree_patch(top, pre, post_tree)
+            if patch:
+                diff_file = os.path.join(run_dir, "diff.patch")
+                with open(diff_file, "wb") as f:
+                    f.write(patch)
+        except RuntimeError as e:
+            warnings.append(f"snapshot failed: {e}")
+    elif not top:
+        warnings.append("cwd is not a git repository: files_changed cannot be determined")
+    return files_changed, diff_file, post_tree
+
+
+def finalize_sdk(run_dir, meta, sup, stopped, timed_out, lost, post_tree):
+    """finalize() for an SDK-engine run, from events.jsonl (plan §1 What replaces JSONL parsing)."""
+    o = meta["options"]
+    try:
+        os.unlink(os.path.join(run_dir, RUNTIME_ENV))  # every terminal path ends here; it holds the --env values
+    except OSError:
+        pass
+    events_file = os.path.join(run_dir, "events.jsonl")
+    if not os.path.exists(events_file) and os.path.exists(events_file + ".xz"):
+        events_file += ".xz"
+    events = sdk_events.read_events(os.path.join(run_dir, "events.jsonl"))
+    a = sdk_events.analyse_sdk(events, o["tools"], policy.removed_tools(o["tools"], o["subagents"],
+                                                                       o["allow_shell"]))
+    with open(os.path.join(run_dir, "messages.md"), "w") as f:
+        f.write("\n\n".join(c for c in a["messages"] if c.strip()))
+    with open(os.path.join(run_dir, "answer.md"), "w") as f:
+        f.write(a["answer"])
+    warnings = list(meta.get("warnings", []))
+    top, pre = meta.get("snapshot_root"), sup.get("pre_tree")
+    files_changed, diff_file, post_tree = tree_result(run_dir, top, pre, post_tree, warnings)
+    state, reason = sdk_events.decide_state_sdk(a, files_changed, stopped, timed_out, lost)
+    warnings += a["warnings"]
+    requested = o["model"]
+    fallback = any(m != requested for m in a["models"])
+    if fallback:
+        warnings.append(f"main agent used {a['models']} instead of {requested}")
+    for s in a["subagents"]:
+        if s["model"] and s["model"] != requested:
+            warnings.append(f"subagent {s['agent_type']} ran on {s['model']} ({s['source']})")
+    if a["denied"]:
+        warnings.append(f"{len(a['denied'])} tool call(s) denied")
+    stderr_text = read_text(os.path.join(run_dir, "stderr.log")).strip()
+    errors = a["errors"] + ([f"runtime stderr: {stderr_text[-800:]}"] if stderr_text and state != "done" else [])
+    summary = {
+        "run_id": meta["run_id"], "run_dir": run_dir, "state": state, "failure_reason": reason, "followup": None,
+        "error": errors[:5] or None, "model_requested": requested, "models_used": a["models"] or None,
+        "model_fallback": fallback, "effort": o["effort"], "tools": o["tools"], "disabled_tools": a["disabled_tools"],
+        "premium_requests": a["premium_total"], "duration_s": round(time.time() - meta["created"], 1),
+        "answer_file": os.path.join(run_dir, "answer.md"), "messages_file": os.path.join(run_dir, "messages.md"),
+        "diff_file": diff_file, "apply_cmd": None, "undo_cmd": None, "pre_tree": pre, "post_tree": post_tree,
+        "files_changed": files_changed, "tool_calls": a["tool_calls"], "commands": a["commands"],
+        "denied": a["denied"], "subagents": a["subagents"], "session": meta.get("session"),
+        "session_uuid": meta.get("session_uuid"), "resumed": meta.get("resumed", False),
+        "resumed_from": meta.get("resumed_from"), "concurrent_writers": meta.get("concurrent_writers", []),
+        "cwd": meta["copilot_cwd"], "warnings": warnings,
+        "engine": "sdk", "sdk_version": meta.get("sdk_version"), "cli_version": meta.get("cli_version"),
+        "account": meta.get("account"), "turns": a["turns"], "control": a["control"], "questions": a["questions"],
+        "auto_decisions": a["auto_decisions"], "interrupted": a["interrupted"], "structured": None,
+        "structured_file": None,
+        "events_file": events_file,
+    }
+    if o["tools"] == "read":
+        summary.update(sandbox_read_paths=meta.get("sandbox_read_paths"),
+                       sandbox_git_grants=meta.get("sandbox_git_grants"))
+    if diff_file and meta.get("isolate_source"):
+        summary["apply_cmd"] = apply_cmd(meta["isolate_source"], diff_file)
+    elif diff_file:
+        summary["undo_cmd"] = apply_cmd(top, diff_file, reverse=True)
     write_json_atomic(os.path.join(run_dir, "summary.json"), summary)
     return summary
 
@@ -1195,6 +1320,8 @@ def resume_source(run_id):
     meta = read_json(os.path.join(rdir, "run.json")) or {}
     if unknown_format(meta):
         raise UsageError(f"run {run_id} was {unknown_format(meta)}")
+    if meta.get("engine") == "sdk":
+        raise UsageError(f"run {run_id} ran on the SDK engine: resuming it needs 0.6.0")
     if meta.get("session"):
         raise UsageError(f"run {run_id} is a turn of session {meta['session']}: continue it with "
                          f"run --session {meta['session']}")
@@ -1245,12 +1372,33 @@ def read_brief(args):
 
 
 def cmd_run(args):
-    opts = resolve_options(args)
+    engine = engine_kind(args)
+    opts = resolve_options(args, engine)
     # Before any lock: stdin may be slow.
     brief = None if args.prompt_file is None and opts["session"] else read_brief(args)
     if opts["session"]:
         check_session_name(opts["session"])
+    if engine == "sdk":
+        eng = engine_setup.current()
+        try:
+            info = engine_setup.require_engine(eng)
+        except engine_setup.SetupNeeded as e:
+            emit(e.args[0])
+            return EXIT_INTERNAL
+        sdk = {"eng": eng, "info": info, "account": require_account()}
+        if opts["tools"] == "read":
+            sdk["read_paths"] = effective_read_paths()
+        return start_run(opts, brief, args.wait, sdk=sdk)
     return start_run(opts, brief, args.wait)
+
+
+def effective_read_paths(home=None):
+    """(realpaths, warnings) of `sandbox_read_paths`; a hard error is a UsageError (`read` exits 3)."""
+    cfg = read_config()
+    try:
+        return sandbox_config.read_paths(cfg.get("sandbox_read_paths"), home or os.environ["HOME"])
+    except sandbox_config.ConfigError as e:
+        raise UsageError(f"user config: {e}") from None
 
 
 def cmd_resume(args):
@@ -1258,6 +1406,8 @@ def cmd_resume(args):
     the brief and the follow-up may differ."""
     if args.timeout is not None and args.timeout <= 0:
         raise UsageError("--timeout must be positive")
+    if engine_kind(args) == "sdk":
+        raise UsageError("resume on the SDK engine needs 0.6.0")
     brief = None if args.prompt_file is None else read_brief(args)  # before the lock: stdin may be slow
     held = flock(gc_lock_path())
     try:
@@ -1279,9 +1429,10 @@ def cmd_resume(args):
         os.close(held)
 
 
-def start_run(opts, brief, wait, resume=None, held=None):
+def start_run(opts, brief, wait, resume=None, held=None, sdk=None):
     """`resume`: from resume_source; `held`: the gc lock it was checked under, released once this run is recorded
-    and launched, or its setup failed and its directory is gone."""
+    and launched, or its setup failed and its directory is gone. `sdk`: the SDK engine's {eng, info, account,
+    read_paths}; None runs the CLI engine."""
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     run_dir = os.path.join(runs_dir(), run_id)
     os.makedirs(os.path.join(run_dir, "tmp"), mode=0o700)
@@ -1290,21 +1441,30 @@ def start_run(opts, brief, wait, resume=None, held=None):
     # itself, also if this launcher dies first: the run is live meanwhile (see settle).
     lease = flock(os.path.join(run_dir, "lock"))
     created = time.time()
-    lock_fd = None
+    lock_fd = in_use = None
     launched = False
     try:
         write_json_atomic(os.path.join(run_dir, "run.json"), {"run_id": run_id, "created": created,
-                                                              "format_version": FORMAT_VERSION, "engine": "cli"})
+                                                              "format_version": FORMAT_VERSION,
+                                                              "engine": "sdk" if sdk else "cli"})
         if opts["session"]:
             lock_fd = flock(session_lock_path(opts["session"]), blocking=False)
             if lock_fd is None:
                 raise UsageError(f"session {opts['session']} is busy (a turn is running)")
-        meta = prepare_run(opts, brief, run_id, run_dir, created, resume)
+        meta = prepare_run(opts, brief, run_id, run_dir, created, resume, sdk)
         log = open(os.path.join(run_dir, "supervisor.log"), "w")
-        sup = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_supervise", run_dir, str(lease),
+        fds = (lease,) if lock_fd is None else (lease, lock_fd)
+        python, env = [sys.executable], None
+        if sdk:
+            # The supervisor imports the SDK: the engine's Python, isolated, holding the engine in use (an inherited
+            # shared lock, so gc keeps the engine) and with no token in its environment.
+            in_use = engine_setup.acquire_in_use(sdk["eng"]["dir"])
+            python, fds = [sdk["info"]["venv_python"], "-I"], (*fds, in_use)
+            env = supervisor_env(os.path.join(run_dir, "tmp"))
+        sup = subprocess.Popen([*python, os.path.abspath(__file__), "_supervise", run_dir, str(lease),
                                 *([] if lock_fd is None else [str(lock_fd)])],
                                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
-                               pass_fds=(lease,) if lock_fd is None else (lease, lock_fd))
+                               pass_fds=fds, env=env)
         launched = True
         log.close()
         sup.wait(timeout=LAUNCH_TIMEOUT)  # the launcher forks the real supervisor and exits at once
@@ -1321,7 +1481,7 @@ def start_run(opts, brief, wait, resume=None, held=None):
             shutil.rmtree(run_dir, ignore_errors=True)
         raise
     finally:
-        for fd in (lock_fd, lease):
+        for fd in (lock_fd, lease, in_use):
             if fd is not None:
                 os.close(fd)
         if held is not None:
@@ -1334,7 +1494,16 @@ def start_run(opts, brief, wait, resume=None, held=None):
     return EXIT_OK
 
 
-def prepare_run(opts, brief, run_id, run_dir, created, resume=None):
+def supervisor_env(tmpdir):
+    """The SDK engine supervisor's environment: none of the caller's tokens or Python settings; the runtime's own
+    environment is in runtime-env.json."""
+    env = {"HOME": os.environ["HOME"], "PATH": os.environ.get("PATH", ""), "TMPDIR": tmpdir,
+           "LANG": os.environ.get("LANG", "en_US.UTF-8")}
+    env.update({k: v for k, v in os.environ.items() if k.startswith("COPILOT_DELEGATE_")})
+    return env
+
+
+def prepare_run(opts, brief, run_id, run_dir, created, resume=None, sdk=None):
     """Everything before the supervisor starts: session state, clone, home, argv. Writes and returns run.json.
     `brief`: None without --prompt-file: the run continues its conversation with RESUME_PROMPT (a session turn is
     refused when the session has none). `resume`: the conversation a `resume` continues (resume_source)."""
@@ -1405,6 +1574,9 @@ def prepare_run(opts, brief, run_id, run_dir, created, resume=None):
         sess.update(pinned={k: opts[k] for k in ("cwd", "isolate", "sandbox")}, attempted=True, current_run=run_id)
         write_json_atomic(os.path.join(session_dir(opts["session"]), "session.json"), stamped(sess))
 
+    if sdk:
+        return prepare_sdk_run(opts, brief, run_id, run_dir, created, sdk, home, sid, copilot_cwd, snapshot_root,
+                               isolate_source, warnings)
     version = copilot_version()
     names = builtin_agent_names(version)
     if not names:
@@ -1429,6 +1601,65 @@ def prepare_run(opts, brief, run_id, run_dir, created, resume=None):
             "concurrent_writers": writers, "warnings": warnings, "session": opts["session"], "session_uuid": sid,
             "resumed": resumed, "resumed_from": resume["run_id"] if resume else None,
             "conversation_seq": resume["conversation_seq"] if resume else 0, "premium_before": premium_before}
+    write_json_atomic(os.path.join(run_dir, "run.json"), meta)
+    return meta
+
+
+RUNTIME_ENV = "runtime-env.json"
+
+
+def prepare_sdk_run(opts, brief, run_id, run_dir, created, sdk, home, sid, cwd, snapshot_root, isolate_source,
+                    warnings):
+    """prepare_run for the SDK engine: the run's home, git config and sandbox, run.json, and the runtime's
+    environment in runtime-env.json (0600; the supervisor removes it once the runtime has started)."""
+    level = opts["tools"]
+    runtime = os.environ.get("COPILOT_DELEGATE_RUNTIME") or sdk["info"]["runtime"]
+    names = runtime_agent_names(runtime)
+    if not names:
+        warnings.append("built-in agent definitions not found: subagents may use their default models")
+    agent_names = sorted(set(names + ["general-purpose"] + repo_agent_names(cwd)))
+    # The sandbox is configured on the session, never in settings.json.
+    prepare_home(home, build_settings(dict(opts, sandbox=False), agent_names))
+    prompt, inputs = compose_prompt(opts, brief, run_dir, "sdk")
+    add_dirs = opts["add_dirs"] + ([inputs] if inputs else [])
+    tmpdir = os.path.join(run_dir, "tmp")
+    state_path = os.path.join(home, "session-state", sid)
+    roots = [cwd, *add_dirs]
+    sandbox = read_paths = grants = gitconfig = None
+    if level == "read":
+        read_paths, path_warnings = sdk["read_paths"]
+        warnings += path_warnings
+        grants, grant_warnings = sandbox_config.git_grants([cwd, *opts["add_dirs"]], roots, os.environ["HOME"])
+        warnings += grant_warnings
+        gitconfig = os.path.join(home, "gitconfig")
+        with open(gitconfig, "w") as f:
+            f.write(sandbox_config.run_gitconfig(sandbox_config.user_git_values(os.environ["HOME"])))
+        sandbox = sandbox_config.read_config(
+            cwd=cwd, add_dirs=add_dirs,
+            readonly=[state_path, gitconfig, os.path.join(engine_setup.PLUGIN, "bin"), *read_paths, *grants],
+            readwrite=[tmpdir], denied=opts["deny_paths"])
+    elif opts["sandbox"]:
+        sandbox = sandbox_config.opt_in_config(opts["deny_paths"])
+    env = build_runtime_env(opts["env"], home, tmpdir, run_id, roots, git=gitconfig)
+    env_file = os.path.join(run_dir, RUNTIME_ENV)
+    fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(env, f)
+    pin = engine_setup.load_pin()
+    writers = [] if (isolate_source or level == "read" or not snapshot_root) \
+        else concurrent_writers(snapshot_root, run_id)
+    if writers:
+        warnings.append(f"other in-place runs are writing to the same repository: {writers}")
+    meta = {"run_id": run_id, "created": created, "format_version": FORMAT_VERSION, "engine": "sdk",
+            "engine_dir": sdk["eng"]["dir"], "options": opts, "prompt": prompt, "add_dirs": add_dirs,
+            "env_names": sorted(env), "home": home, "copilot_cwd": cwd, "snapshot_root": snapshot_root,
+            "isolate_source": isolate_source, "sdk_version": pin["sdk"], "cli_version": pin["cli"],
+            "account": sdk["account"], "runtime": runtime,
+            "pin": {k: pin[k] for k in ("sdk", "cli", "protocol")},
+            "policy_roots": [*add_dirs, os.path.join(run_dir, "tmp"), state_path],
+            "sandbox": sandbox, "sandbox_read_paths": read_paths, "sandbox_git_grants": grants,
+            "concurrent_writers": writers, "warnings": warnings, "session": opts["session"], "session_uuid": sid,
+            "resumed": False, "resumed_from": None, "conversation_seq": 0, "premium_before": 0}
     write_json_atomic(os.path.join(run_dir, "run.json"), meta)
     return meta
 
@@ -1544,7 +1775,8 @@ def cmd_gc(args):
             try:
                 out["freed_bytes"] += compress_stream(rdir)
             except (OSError, lzma.LZMAError) as e:
-                out["warnings"].append(f"could not compress {rdir}/stdout.raw ({e}); the next gc tries again")
+                name = "events.jsonl" if os.path.exists(os.path.join(rdir, "events.jsonl")) else "stdout.raw"
+                out["warnings"].append(f"could not compress {rdir}/{name} ({e}); the next gc tries again")
         warnings, freed = empty_trash()
         out["warnings"] += warnings
         out["freed_bytes"] += freed
@@ -1772,7 +2004,8 @@ tree_bytes = engine_setup.tree_bytes  # one accounting rule for runs and engines
 
 # What a prune drops from a run's directory (its stdout.raw is compressed instead) and from an archived session's,
 # besides their home outside HOME_KEPT, the model's own files in the home's session-state/<uuid>/.
-RUN_DROPPED = ("tmp", "work", "work.tmp", "git-config.json", "caller-dirty.patch", "stdout.raw.xz.tmp")
+RUN_DROPPED = ("tmp", "work", "work.tmp", "git-config.json", "caller-dirty.patch", "stdout.raw.xz.tmp",
+               "events.jsonl.xz.tmp", RUNTIME_ENV)
 SESSION_DROPPED = ("work", "work.tmp", "caller-dirty.patch")
 HOME_KEPT = ("files", "checkpoints", "research", "plan.md")
 
@@ -1877,10 +2110,32 @@ def drop(parts, warnings):
 
 
 def compress_stream(rdir):
-    """Replace an ended run's stdout.raw by stdout.raw.xz (written to stdout.raw.xz.tmp first, so a stdout.raw.xz is
-    always complete). A stdout.raw.xz.tmp found there is deleted first and never written through, and one this call
-    wrote is deleted when it fails. Returns the bytes saved: none without a stdout.raw or its run directory."""
-    raw, tmp = os.path.join(rdir, "stdout.raw"), os.path.join(rdir, "stdout.raw.xz.tmp")
+    """Replace an ended run's event stream (stdout.raw, or events.jsonl of an SDK-engine run) by its .xz (written to
+    <name>.xz.tmp first, so a .xz is always complete). A .xz.tmp found there is deleted first and never written
+    through, and one this call wrote is deleted when it fails. Returns the bytes saved: none without a stream or its
+    run directory."""
+    saved = sum(compress_file(rdir, name) for name in ("stdout.raw", "events.jsonl"))
+    repoint_events_file(rdir)
+    return saved
+
+
+def repoint_events_file(rdir):
+    """Keep an SDK summary's events_file naming a file that exists once its stream is compressed."""
+    path, lock = os.path.join(rdir, "summary.json"), os.path.join(rdir, "lock")
+    if not os.path.exists(os.path.join(rdir, "events.jsonl.xz")) or not os.path.exists(lock):
+        return
+    fd = flock(lock)
+    try:
+        summary = read_json(path)
+        if summary and summary.get("events_file") and not os.path.exists(summary["events_file"]):
+            summary["events_file"] = os.path.join(rdir, "events.jsonl.xz")
+            write_json_atomic(path, summary)
+    finally:
+        os.close(fd)
+
+
+def compress_file(rdir, name):
+    raw, tmp = os.path.join(rdir, name), os.path.join(rdir, name + ".xz.tmp")
     try:
         src = open(raw, "rb")
     except FileNotFoundError:
@@ -2018,7 +2273,7 @@ def kill_runtime(pid_file):
     killpg_quietly(pid)
 
 
-def sdk_call(command, eng, info, account):
+def sdk_call(command, eng, info, account, extra=None):
     """Run `sdk_engine.py command` in the engine's venv against the pinned runtime, with the dedicated models home
     (never ~/.copilot); its reply, or EngineFailed. SIGTERM ends the call through the same cleanup as an interrupt."""
     def terminated(signum, frame):
@@ -2029,13 +2284,13 @@ def sdk_call(command, eng, info, account):
     except ValueError:  # not the main thread
         previous = None
     try:
-        return run_sdk_call(command, eng, info, account)
+        return run_sdk_call(command, eng, info, account, extra)
     finally:
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
 
 
-def run_sdk_call(command, eng, info, account):
+def run_sdk_call(command, eng, info, account, extra=None):
     root = state_dir()
     home = os.path.join(root, "models-home")
     prepare_home(home, {"includeCoAuthoredBy": False})
@@ -2057,7 +2312,7 @@ def run_sdk_call(command, eng, info, account):
         req = {"runtime": os.environ.get("COPILOT_DELEGATE_RUNTIME") or info["runtime"], "env": env, "home": home,
                "cwd": tmpdir, "pid_file": pid_file, "stderr_log": stderr_log, "expected": account,
                "pin": {k: pin[k] for k in ("sdk", "cli", "protocol")},
-               "timeout": max(timeout - SDK_ENGINE_MARGIN, 1)}
+               "timeout": max(timeout - SDK_ENGINE_MARGIN, 1), **(extra or {})}
         # The engine process itself gets no token and nothing of the caller's Python or Copilot settings.
         proc_env = {"HOME": os.environ["HOME"], "PATH": os.environ.get("PATH", ""), "TMPDIR": tmpdir,
                     "LANG": os.environ.get("LANG", "en_US.UTF-8")}
@@ -2160,7 +2415,6 @@ def cmd_models_sdk(args):
 # --- user config and doctor ----------------------------------------------------------------------------------------
 
 DEFAULT_HOST = "https://github.com"
-DEFAULT_SANDBOX_READ_PATHS = ["~/.config/gh", "~/.aws"]
 LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 HOST_RE = re.compile(r"https://[A-Za-z0-9.-]+(:[0-9]+)?")
 
@@ -2331,19 +2585,21 @@ def cmd_doctor(args):
     except TokenInEnv as e:
         problems.append(str(e))
     out["runtime"] = None
+    sandboxable = sandbox_config.platform_supported()
+    host_support = None
     if engine == "sdk" and usable and account is not None:
         try:
-            reply = sdk_call("check", current_eng, usable, account)
+            reply = sdk_call("check", current_eng, usable, account, {"host_support": sandboxable})
             out["runtime"] = {"version": reply["status"]["version"], "protocol": reply["status"]["protocol"],
                               "auth": reply["auth"]}
+            host_support = reply.get("host_support")
         except EngineFailed as e:
             out["runtime"] = {"failure_reason": e.reason, "error": str(e)}
             problems.append(f"the runtime check failed ({e.reason}): {e}")
         except UsageError as e:
             problems.append(f"the runtime check could not start: {e}")
     out["platform"] = {"system": sys.platform, "machine": platform.machine(), "runtime": engine_setup.runtime_platform()}
-    paths = read_config().get("sandbox_read_paths", DEFAULT_SANDBOX_READ_PATHS)
-    out["sandbox"] = {"supported": None, "features": None, "read_paths": paths, "git_grants": None}
+    out["sandbox"] = doctor_sandbox(engine, sandboxable, host_support, problems, warnings)
     for name in ("copilot-delegate", "tf-readonly"):
         found = outside_plugin(name)
         if found:
@@ -2351,6 +2607,35 @@ def cmd_doctor(args):
     out.update(ok=not problems, problems=problems, warnings=warnings)
     emit(out)
     return EXIT_OK if not problems else EXIT_INTERNAL
+
+
+def doctor_sandbox(engine, sandboxable, host_support, problems, warnings):
+    """{supported, features, read_paths, git_grants} for the `read` sandbox; git_grants for the current directory."""
+    out = {"supported": None, "features": None, "read_paths": None, "git_grants": None}
+    if not sandboxable:
+        (problems if engine == "sdk" else warnings).append(
+            f"the read sandbox supports macOS only; on {sys.platform} `--tools read` and --sandbox runs refuse to start")
+        out["supported"] = False
+    elif host_support is not None:
+        try:
+            sandbox_config.check_host_support(host_support, False)
+            out["supported"] = True
+        except sandbox_config.Unsupported as e:
+            out["supported"] = False
+            (problems if engine == "sdk" else warnings).append(str(e))
+        out["features"] = host_support.get("capabilities")
+    try:
+        out["read_paths"], path_warnings = effective_read_paths()
+        warnings += path_warnings
+    except UsageError as e:
+        problems.append(str(e))
+    try:
+        cwd = os.getcwd()
+        out["git_grants"], grant_warnings = sandbox_config.git_grants([cwd], [cwd], os.environ["HOME"])
+        warnings += grant_warnings
+    except OSError:
+        pass
+    return out
 
 
 # --- supervisor ----------------------------------------------------------------------------------------------------
@@ -2429,12 +2714,13 @@ def supervise(run_dir, lease, session_lock=None):
 
 
 def compress_ended_stream(run_dir):
-    """Once a run has its summary nothing reads its stdout.raw again: keep the event stream as stdout.raw.xz, as gc
-    does for a pruned run. A failure leaves stdout.raw for gc to compress when it prunes the run."""
+    """Once a run has its summary nothing reads its event stream (stdout.raw or events.jsonl) again: keep it as its
+    .xz, as gc does for a pruned run. A failure leaves the stream for gc to compress when it prunes the run."""
+    name = "events.jsonl" if os.path.exists(os.path.join(run_dir, "events.jsonl")) else "stdout.raw"
     try:
         compress_stream(run_dir)
     except (OSError, lzma.LZMAError) as e:
-        print(f"copilot-delegate: could not compress {run_dir}/stdout.raw ({e}); gc compresses it when it prunes "
+        print(f"copilot-delegate: could not compress {run_dir}/{name} ({e}); gc compresses it when it prunes "
               "the run", file=sys.stderr)
 
 
@@ -2475,6 +2761,8 @@ def _supervise(run_dir, ctx):
     if stop_wanted() or os.path.exists(os.path.join(run_dir, "summary.json")):
         finalize_once(run_dir, stopped=True)
         return
+    if meta.get("engine") == "sdk":
+        return supervise_sdk(run_dir, ctx, meta, sup, sup_path, stop_wanted)
 
     env = build_env(meta["options"], meta["home"], os.path.join(run_dir, "tmp"), meta["run_id"])
     run_id = meta["run_id"]
@@ -2558,6 +2846,72 @@ def _supervise(run_dir, ctx):
                   proc_exit=None if (stopped or timed_out) else code)
 
 
+def sdk_request(run_dir, meta):
+    """What sdk_engine.supervise needs, from run.json and runtime-env.json."""
+    o = meta["options"]
+    env_file = os.path.join(run_dir, RUNTIME_ENV)
+    with open(env_file) as f:
+        env = json.load(f)
+    return {"runtime": meta["runtime"], "env": env, "env_file": env_file, "home": meta["home"],
+            "cwd": meta["copilot_cwd"], "pid_file": os.path.join(run_dir, "runtime.pid"),
+            "stderr_log": os.path.join(run_dir, "stderr.log"), "expected": meta["account"], "pin": meta["pin"],
+            "events": os.path.join(run_dir, "events.jsonl"), "progress": os.path.join(run_dir, "progress.json"),
+            "session_id": meta["session_uuid"], "level": o["tools"], "model": o["model"], "effort": o["effort"],
+            "long_context": o["long_context"], "subagents": o["subagents"], "allow_shell": o["allow_shell"],
+            "deny_shell": o["deny_shell"], "deny_paths": o["deny_paths"], "add_dirs": meta["add_dirs"],
+            "instructions": o["instructions"], "disabled_servers": BUILTIN_MCP_SERVERS, "sandbox": meta["sandbox"],
+            "roots": meta["policy_roots"], "deadline": meta["created"] + o["timeout"], "prompt": meta["prompt"],
+            "gate_timeout": sdk_call_timeout()}
+
+
+# The runtime's built-in MCP servers (phase 4b live: configSource builtin), disabled on every run (AC-A5).
+BUILTIN_MCP_SERVERS = ["github-mcp-server"]
+
+
+def supervise_sdk(run_dir, ctx, meta, sup, sup_path, stop_wanted):
+    """The SDK engine's run (plan §3): sdk_engine.supervise drives the session; this side keeps supervisor.json
+    (the runtime's pid and what it starts, for settle), stops what is left and writes the summary."""
+    import asyncio
+    import sdk_engine
+    run_id = meta["run_id"]
+    owned = set()
+    root = [None]
+
+    def collect(table):
+        return owned_processes(table, owned | ({root[0]} if root[0] else set()),
+                               {root[0][0]} if root[0] else set())
+
+    ctx["collect"] = collect
+
+    class Host:
+        @staticmethod
+        def runtime_started(pid):
+            if pid:
+                root[0] = (pid, proc_start(pid))
+                sup.update(copilot_pid=pid, copilot_start=root[0][1])
+                write_json_atomic(sup_path, sup)
+
+        @staticmethod
+        def stop_wanted():
+            return stop_wanted()
+
+        @staticmethod
+        def alive(pid):
+            return alive(pid, root[0][1] if root[0] and root[0][0] == pid else None)
+
+        @staticmethod
+        def poll():
+            now = collect(ps_table())
+            if not now <= owned:
+                owned.update(now)
+                sup["owned"] = sorted(owned)
+                write_json_atomic(sup_path, sup)
+
+    result = asyncio.run(sdk_engine.supervise(sdk_request(run_dir, meta), Host()))
+    stop_processes(lambda table: collect(table) | marked_processes(table, run_id))
+    finalize_once(run_dir, stopped=result["stopped"], timed_out=result["timed_out"])
+
+
 def without_answer(run_dir):
     """The cheap first check for a follow-up: the analysed events when they alone would leave the run
     failed/no_answer, else None."""
@@ -2611,7 +2965,8 @@ def add_run_options(p):
     p.add_argument("--model")
     p.add_argument("--effort")
     p.add_argument("--long-context", dest="long_context", action="store_const", const=True)
-    p.add_argument("--tools", choices=["read", "edit", "all"])
+    p.add_argument("--tools", choices=["read", "auto", "edit", "all"])
+    p.add_argument("--engine", choices=["cli", "sdk"])
     p.add_argument("--allow-shell", dest="allow_shell", action="append")
     p.add_argument("--deny-shell", dest="deny_shell", action="append")
     p.add_argument("--cwd")
@@ -2635,6 +2990,7 @@ def make_parser():
     sub = parser.add_subparsers(dest="command", parser_class=Parser)
     add_run_options(sub.add_parser("run"))
     p = sub.add_parser("resume"); p.add_argument("run"); p.add_argument("--prompt-file", dest="prompt_file")
+    p.add_argument("--engine", choices=["cli", "sdk"])
     p.add_argument("--timeout", type=int); p.add_argument("--wait", type=float)
     p.add_argument("--no-followup", dest="followup", action="store_const", const=False)
     p = sub.add_parser("wait"); p.add_argument("run"); p.add_argument("seconds", nargs="?", type=float, default=100)

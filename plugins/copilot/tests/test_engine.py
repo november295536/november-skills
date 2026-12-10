@@ -1016,15 +1016,33 @@ class Account(Env):
 
     def test_other_config_keys_are_kept(self):
         cd.write_json_atomic(cd.config_path(), {"sandbox_read_paths": ["~/.kube"]})
+        os.makedirs(os.path.join(os.environ["HOME"], ".kube"), exist_ok=True)
         out = self.doctor()
-        self.assertEqual(out["sandbox"]["read_paths"], ["~/.kube"])
+        self.assertEqual(out["sandbox"]["read_paths"], [os.path.join(os.path.realpath(os.environ["HOME"]), ".kube")])
         self.assertEqual(cd.read_json(cd.config_path()),
                          {"sandbox_read_paths": ["~/.kube"], "account": {"host": "https://github.com",
                                                                         "login": "someone"},
                           "account_source": "lastLoggedInUser"})
 
     def test_default_sandbox_read_paths(self):
-        self.assertEqual(self.doctor()["sandbox"]["read_paths"], ["~/.config/gh", "~/.aws"])
+        # The effective list: realpaths of what exists; a missing default is skipped silently.
+        out = self.doctor()
+        self.assertEqual(out["sandbox"]["read_paths"], [])
+        self.assertFalse([w for w in out["warnings"] if "sandbox_read_paths" in w])
+        aws = os.path.join(os.environ["HOME"], ".aws")
+        os.makedirs(aws, exist_ok=True)
+        try:
+            self.assertEqual(self.doctor()["sandbox"]["read_paths"], [os.path.realpath(aws)])
+        finally:
+            os.rmdir(aws)
+
+    def test_sandbox_read_paths_errors_and_warnings(self):
+        cd.write_json_atomic(cd.config_path(), {"sandbox_read_paths": ["relative"]})
+        out = self.doctor()
+        self.assertTrue(any("sandbox_read_paths" in p for p in out["problems"]), out)
+        cd.write_json_atomic(cd.config_path(), {"sandbox_read_paths": ["~/.missing"]})
+        out = self.doctor()
+        self.assertTrue(any("does not exist" in w for w in out["warnings"]), out)
 
     def test_invalid_config(self):
         with open(cd.config_path(), "w") as f:

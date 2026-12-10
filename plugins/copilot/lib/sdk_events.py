@@ -23,6 +23,7 @@ CONTROL = "copilot_delegate.control"        # {request_id (required), type, mode
 QUESTION = "copilot_delegate.question"      # {id, text, choices, allow_freeform, deadline, answer, answered_by}
 APPROVAL = "copilot_delegate.approval"      # {id, tool_call_id, tool, target, ..., resolution}
 ENGINE_ERROR = "copilot_delegate.engine_error"  # {reason: a failure_reason or null, message}
+WARNING = "copilot_delegate.warning"        # {message}: a summary warning from the engine
 UNREADABLE = "copilot_delegate.unreadable"  # a line of events.jsonl that is not a JSON object (a torn write)
 
 # Start-up gates the engine records as ENGINE_ERROR; each ends the run with that failure_reason.
@@ -212,7 +213,7 @@ def analyse_sdk(events, tools=None, removed_tools=()):
                 a["warnings"].append(f"subagent {d.get('agentName')} failed: {str(d.get('error'))[:300]}")
         elif t == "session.info" and str(d.get("message", "")).startswith("Disabled tools:"):
             a["disabled_tools"] = [x.strip() for x in d["message"].split(":", 1)[1].split(",") if x.strip()]
-        elif t == "session.warning":
+        elif t in ("session.warning", WARNING):
             a["warnings"].append(str(d.get("message") or d)[:300])
         elif t == "session.error" and not main:
             a["warnings"].append(f"subagent error: {str(d.get('message') or d)[:300]}")
@@ -232,7 +233,7 @@ def analyse_sdk(events, tools=None, removed_tools=()):
             samples.append(d)
         elif t == CONTROL and d.get("request_id") is not None:
             rid = d["request_id"]
-            if rid in settled and not d.get("dropped"):
+            if rid in settled and not d.get("dropped") and any(c.get("request_id") == rid for c in a["control"]):
                 continue  # a replayed acceptance of a sent or dropped request: a retry, not news
             _merge(a["control"], "request_id", d, ("request_id", "type", "mode", "at", "dropped"))
             if d.get("type") == "interrupt" and d.get("accepted", True):
@@ -241,8 +242,8 @@ def analyse_sdk(events, tools=None, removed_tools=()):
             if d.get("dropped"):
                 queued.pop(rid, None)
                 settled.add(rid)
-            elif d.get("type") == "send" and d.get("accepted", True):
-                queued[rid] = d.get("mode")
+            elif d.get("type") == "send" and d.get("accepted", True) and rid not in settled:
+                queued[rid] = d.get("mode")  # a record written after its SEND is listed but owes nothing
         elif t == QUESTION:
             _merge(a["questions"], "id", d, ("id", "text", "choices", "answer", "answered_by"))
         elif t == UNREADABLE:
@@ -257,7 +258,10 @@ def analyse_sdk(events, tools=None, removed_tools=()):
     a["aborted"] = bool(after) and after[-1]
     a["interrupted"] = bool(interrupts)
     a["interrupt_ends"] = bool(interrupts) and not interrupts[-1][1] and interrupts[-1][0] > last_msg
-    a["content_filtered"] = any(flag for i, flag in usage_flags if i > last_msg)
+    # The final answer's own model call decides (phase 4b): a flagged intermediate call the model recovered from
+    # does not fail the turn.
+    final = [flag for i, flag in usage_flags if i > last_msg]
+    a["content_filtered"] = bool(final) and final[-1]
     boundary = max(last_tool, last_msg)
     a["answer"] = "\n\n".join(c for i, c in a["messages"] if i > boundary and c.strip())
     a["messages"] = [c for _, c in a["messages"]]

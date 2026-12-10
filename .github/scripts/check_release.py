@@ -81,7 +81,10 @@ def tag():
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--tag"]:
-        sys.exit(tag())
+        try:
+            sys.exit(tag())
+        except subprocess.CalledProcessError as e:  # git's own reason, which capture_output would hide
+            sys.exit(f"::error::{' '.join(e.cmd[3:])} failed ({e.returncode}): {(e.stderr or '').strip()}")
     if len(sys.argv) != 2:
         sys.exit(__doc__)
     sys.exit(check(sys.argv[1]))

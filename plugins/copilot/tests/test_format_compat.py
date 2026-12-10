@@ -175,13 +175,13 @@ class Unknown(V1State):
         self.assertEqual((self.run_json(rid), self.summary(rid), sorted(os.listdir(rdir))), (record, stored, before))
 
     def test_finished_record_of_unknown_engine_is_read(self):
-        self.check_finished_read(engine="sdk")
+        self.check_finished_read(engine="future")
 
     def test_finished_record_of_newer_format_is_read(self):
         self.check_finished_read(format_version=3)
 
     def test_unknown_engine(self):
-        self.check_refused(engine="sdk")
+        self.check_refused(engine="future")
 
     def test_newer_format(self):
         self.check_refused(format_version=3)
@@ -201,7 +201,7 @@ class Unknown(V1State):
 
     def test_session_turn_of_unknown_engine(self):
         adopt(self.state)
-        self.mark(RUNS["session"][1], engine="sdk")
+        self.mark(RUNS["session"][1], engine="future")
         code, out = self.cli("run", "--model", "m1", "--session", "s1", "--cwd", self.repo_dir,
                              "--prompt-file", self.brief())
         self.assertEqual(code, cd.EXIT_USAGE)
@@ -211,14 +211,14 @@ class Unknown(V1State):
         adopt(self.state)
         adir = os.path.join(self.state, "pruned-sessions", "s2-1000")
         os.makedirs(adir)
-        cd.write_json_atomic(os.path.join(adir, "session.json"), {"format_version": 3, "engine": "sdk"})
+        cd.write_json_atomic(os.path.join(adir, "session.json"), {"format_version": 3, "engine": "future"})
         before = sorted(os.listdir(adir))
         code, out = self.cli("gc", "--older-than", "0", "--purge-after", "0")
         self.assertEqual(code, cd.EXIT_OK)
         self.assertNotIn("pruned-sessions/s2-1000", out["removed"])
         self.assertTrue(any("pruned-sessions/s2-1000" in w for w in out["warnings"]))
         self.assertEqual(sorted(os.listdir(adir)), before)
-        self.assertEqual(cd.read_json(os.path.join(adir, "session.json")), {"format_version": 3, "engine": "sdk"})
+        self.assertEqual(cd.read_json(os.path.join(adir, "session.json")), {"format_version": 3, "engine": "future"})
 
     def test_finish_session_leaves_a_newer_session_alone(self):
         path = os.path.join(self.state, "sessions", "s1", "session.json")
@@ -234,7 +234,7 @@ class Unknown(V1State):
     def test_unknown_format_values(self):
         for record, known in (({}, True), ({"format_version": 1, "engine": "cli"}, True), ({"format_version": 2}, True),
                               ({"format_version": 3}, False), ({"format_version": "1"}, False),
-                              ({"format_version": True}, False), ({"engine": "sdk"}, False)):
+                              ({"format_version": True}, False), ({"engine": "future"}, False)):
             self.assertEqual(cd.unknown_format(record) is None, known, record)
 
 

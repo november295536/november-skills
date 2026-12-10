@@ -1,0 +1,110 @@
+"""SDK-side checks of the phase-4b engine against the pinned SDK: the hook and handler wrappers (G3, M2), the lossless
+recorder (V7), the fixtures parsing as SDK events, and session_options at each level (R4-03)."""
+from sdk_helpers import SdkEnv, cd, sdk_python, require_sdk, LIB  # noqa: F401 (first: offline guard)
+
+import glob
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+import uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROBE = os.path.join(HERE, "sdk_probe.py")
+
+
+def probe(check, arg, cwd=None):
+    proc = subprocess.run([sdk_python(), "-I", PROBE, LIB, check], input=json.dumps(arg), capture_output=True,
+                          text=True, timeout=120, cwd=cwd or HERE)
+    if proc.returncode:
+        raise AssertionError(proc.stderr)
+    return json.loads(proc.stdout.splitlines()[-1])
+
+
+class Wrappers(unittest.TestCase):
+    def setUp(self):
+        require_sdk(self)
+
+    def test_hook_raises_or_unanswered_denies_in_bounded_time(self):
+        out = probe("hooks", {"bound": 0.5})
+        self.assertEqual(out["raises"], {"permissionDecision": "deny",
+                                         "permissionDecisionReason": "policy error: RuntimeError"})
+        self.assertEqual(out["unanswered"], {"permissionDecision": "deny",
+                                             "permissionDecisionReason": "policy error: TimeoutError"})
+        # Timed in the probe around the hook alone: the 0.5 s bound, 2x plus slack for a loaded runner; the policy
+        # itself would take 600 s.
+        self.assertLess(out["unanswered_s"], 2 * 0.5 + 10)
+        self.assertEqual(out["handler_raises"], "PermissionDecisionReject")
+        # A worker thread that cannot start still denies (the SDK would treat a raise as no decision).
+        self.assertEqual(out["start_fails"], {"permissionDecision": "deny",
+                                              "permissionDecisionReason": "policy error: RuntimeError"})
+        self.assertFalse(out["start_fails_called"])
+
+
+class Recorder(unittest.TestCase):
+    def setUp(self):
+        require_sdk(self)
+
+    def test_lossless_and_forwarded_once(self):
+        unknown_field = {"type": "assistant.message", "id": "e1", "timestamp": "2026-01-01T00:00:00.000Z",
+                         "parentId": None, "data": {"messageId": "m", "content": "x", "futureField": {"a": [1]},
+                                                    "reasoningText": None}}
+        unknown_enum = {"type": "session.idle", "id": "e2", "timestamp": "2026-01-01T00:00:00.000Z",
+                        "parentId": "e1", "ephemeral": True, "data": {"mode": "future-mode"}}
+        unknown_type = {"type": "model.future_thing", "id": "e3", "timestamp": "2026-01-01T00:00:00.000Z",
+                        "parentId": "e2", "data": {"x": None}}
+        delta = {"type": "assistant.message_delta", "id": "e4", "timestamp": "2026-01-01T00:00:00.000Z",
+                 "parentId": "e3", "data": {"messageId": "m", "deltaContent": "x"}}
+        explode = {"type": "explode", "id": "e5", "timestamp": "2026-01-01T00:00:00.000Z", "data": {}}
+        other = dict(unknown_field, id="e6")
+        notes = [{"sessionId": "S1", "event": e} for e in (unknown_field, unknown_enum, unknown_type, delta, explode)]
+        notes.append({"sessionId": "OTHER", "event": other})
+        out = probe("recorder", {"notifications": notes})
+        self.assertEqual(out["method"], "session.event")
+        self.assertEqual(out["written"], [unknown_field, unknown_enum, unknown_type, explode])
+        self.assertEqual(out["forwarded"], [["session.event", n] for n in notes])
+
+
+class Fixtures(unittest.TestCase):
+    def setUp(self):
+        require_sdk(self)
+
+    def test_every_sdk_event_of_the_fixtures_parses_as_a_known_type(self):
+        files = sorted(glob.glob(os.path.join(HERE, "fixtures", "sdk", "*.jsonl")))
+        self.assertTrue(files)
+        self.assertEqual(probe("parse", {"files": files})["bad"], [])
+
+
+class SessionOptions(SdkEnv):
+    def request(self, level):
+        tmpdir = tempfile.mkdtemp(dir=self.tmp)
+        home = os.path.join(self.tmp, f"home-{level}")
+        os.makedirs(home, exist_ok=True)
+        return {"runtime": self.runtime, "env": cd.build_runtime_env([], home, tmpdir), "home": home,
+                "cwd": tmpdir, "pid_file": os.path.join(tmpdir, "runtime.pid"),
+                "stderr_log": os.path.join(tmpdir, "stderr.log"), "session_id": str(uuid.uuid4()), "level": level,
+                "model": "m1", "effort": None, "long_context": False, "subagents": True, "allow_shell": [],
+                "add_dirs": [], "instructions": True, "disabled_servers": [], "sandbox": None}
+
+    def test_mode_and_result_at_each_level(self):
+        for level, mode in (("read", "manual"), ("auto", "assisted"), ("all", "manual")):
+            out = probe("options", {"req": self.request(level)})
+            self.assertEqual(out, {"mode": mode, "success": True}, level)
+        modes = [e["params"]["permissions"]["mode"] for e in self.runtime_calls()
+                 if e.get("method") == "session.create"]
+        self.assertEqual(modes, ["manual", "assisted", "manual"])
+
+    def test_a_mode_the_runtime_did_not_apply_fails_the_run(self):
+        self.install_engine()
+        self.save_scenario(mode_result={"success": False, "mode": "manual", "reason": "managed_policy"})
+        code, s = self.cli("run", "--engine", "sdk", "--model", "m1", "--tools", "all", "--prompt-file",
+                           self.brief(), "--cwd", self.tmp, "--wait", "180")
+        self.quiet(s)
+        self.assertEqual((code, s["failure_reason"], s["premium_requests"]), (cd.EXIT_RUN_FAILED, "engine_mismatch",
+                                                                            0), s)
+        self.assertNotIn("session.send", self.methods())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3,6 +3,41 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 0.5.0
+
+SDK engine, phase 4b: one run end to end on `--engine sdk` (or `COPILOT_DELEGATE_ENGINE=sdk`) at `--tools read` and
+`--tools all`. The CLI engine stays the default and is unchanged.
+
+- `run`, `wait`, `result`, `status` and `stop` work on SDK-engine runs. The supervisor runs in the engine's Python,
+  starts the pinned runtime, passes the start-up gates (versions, account, the model against the model list, and
+  for a sandboxed run the host's sandbox support), creates the session with a fixed id and checks the permission
+  mode the runtime applied, sends the brief, and records every session event (never a streaming delta) as it came
+  off the wire in `events.jsonl` (compressed to `events.jsonl.xz` at the end), with our own decision, usage and
+  error records. Every stage has a time limit; `stop`, the run's timeout and a crashed or hung runtime all end the
+  run and stop the runtime's process group.
+- `--tools read` runs inside the runtime's sandbox (every flag explicit: the cwd, `--add-dir`, the run's inputs,
+  session state, git config and the plugin's `bin/` read-only, the run's `tmp/` writable, `--deny-path` denied,
+  outbound network allowed). `sandbox_read_paths` in the user config (default `~/.config/gh`, `~/.aws`) widens what
+  it may read; a relative entry, `/`, your home directory or one of its ancestors is an error (exit 3). Git data
+  outside the roots (linked worktrees, submodules, alternates) is granted read-only. Git gets its own config file
+  (`user.*`, `core.quotepath`, `core.autocrlf`, `diff.renames`, `log.*` except `log.showSignature`, `color.ui`) and
+  command-scope hardening (`safe.bareRepository=explicit`, `core.fsmonitor=false`, `core.hooksPath=/dev/null`,
+  `core.pager=cat`, `log.showSignature=false`, `format.pretty=medium`). With `--allow-shell` the shell is offered
+  at `read`, and the brief starts with the read-only rule. The read sandbox supports macOS only; when the runtime
+  reports it unsupported the run fails with `sandbox_unsupported` (exit 2) and never runs unsandboxed. `--sandbox`
+  adds nothing at `read`.
+- Tool calls are decided by `lib/policy.py` through the `preToolUse` hook and the permission handler. **Temporary
+  rule: undecided calls at `read` (anything that would go to the caller) are denied with feedback to the model**,
+  until caller approvals arrive in 0.10.0.
+- New summary fields on SDK-engine runs: `engine`, `sdk_version`, `cli_version`, `account`, `turns`, `control`,
+  `questions`, `auto_decisions`, `interrupted`, `structured`, `structured_file`, `events_file`, and at `read`
+  `sandbox_read_paths` and `sandbox_git_grants`. `events_file` is the run's event stream; it is compressed right
+  after the summary is written, and once that has happened it is at `events_file` + `.xz` if the named file is
+  gone (summaries read afterwards name the `.xz` file; if compression fails the raw file stays and is named).
+  `doctor` fills its `sandbox` section.
+- Not yet on the SDK engine (exit 3): `--tools auto` (0.10.0), `--session` and `resume` (0.6.0), `--isolate`
+  (0.7.0). `--tools edit` is not an SDK-engine level. No follow-up turn is sent yet (0.6.0).
+
 ## 0.4.1
 
 Tests only: two flakes on the slow hosted runners.

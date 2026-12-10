@@ -207,15 +207,22 @@ class Env(unittest.TestCase):
             self.supervisor_gone(out["run_dir"])
         return out
 
-    def prepare_here(self, *extra, cwd=None):
+    def prepare_here(self, *extra, cwd=None, sdk=False):
         """A run prepared as `run` prepares it (with the options `extra`), but not started: supervise_here supervises
-        it in this process, so a test can patch the module."""
+        it in this process, so a test can patch the module. `sdk`: an SDK-engine run, prepared as cmd_run does."""
         args = cd.make_parser().parse_args(["run", "--model", "m1", "--cwd", cwd or self.tmp, *extra,
                                             *(x for v in self.FAKE_VARS for x in ("--env", v))])
         run_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
         run_dir = os.path.join(cd.runs_dir(), run_id)
         os.makedirs(os.path.join(run_dir, "tmp"))
-        cd.prepare_run(cd.resolve_options(args), "Do the task.", run_id, run_dir, time.time())
+        engine = None
+        opts = cd.resolve_options(args, "sdk" if sdk else "cli")
+        if sdk:
+            eng = cd.engine_setup.current()
+            engine = {"eng": eng, "info": cd.engine_setup.require_engine(eng), "account": cd.require_account()}
+            if opts["tools"] == "read":
+                engine["read_paths"] = cd.effective_read_paths()
+        cd.prepare_run(opts, "Do the task.", run_id, run_dir, time.time(), None, engine)
         return run_dir
 
     def supervise_here(self, run_dir, through_main=False, session_lock=None):

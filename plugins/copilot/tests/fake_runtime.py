@@ -9,12 +9,33 @@ pid, session) and every request to scenario["record"], and answers from the scen
   models                    the `models.list` models (wire names)
   hang                      a method that is never answered
   exit_on                   a method on which the runtime exits at once (a crash)
-  stderr                    text written to stderr at start (lands in the shim's stderr.log)"""
+  stderr                    text written to stderr at start (lands in the shim's stderr.log)
+  host_support              the `sandbox.getHostSupport` result (default: the macOS 1.0.122 answer), or "error"
+  create_error              session.create fails with this JSON-RPC error message
+  mode_result               session.create's permissionModeResult (default: the requested mode, success)
+  usage                     successive `session.usage.getMetrics` totals (the last repeats; default [0, 1]), "error"
+  turn                      what session.send does, step by step (default: one answer):
+      {"event": {"type", "data", ...}}  a session event for the session (id, timestamp, parentId added); the event
+                                        as sent is recorded as {"sent_event": ...}
+      {"child": PID_FILE}               start a process in a new session that ignores SIGTERM and inherits the
+                                        runtime's environment; it writes its pid to PID_FILE and sleeps
+      {"message": TEXT}                 an assistant.message from the main agent
+      {"tool": {"name", "args", "id", "auto": bool, "effect": PATH, "typed": {...}}}
+                                        a tool call: the preToolUse hook, then (unless the hook denied, or "auto",
+                                        a call the runtime approves itself) a permission request: kind "hook" when
+                                        the hook said ask, then the typed request ("typed": its fields, default a
+                                        shell request for bash); approved, it runs (`effect`: a file it creates)
+      {"wait": SECONDS}                 keep serving requests (an abort ends the turn aborted)
+      {"exit": CODE}                    the runtime crashes
+      {"no_idle": true}                 the turn never ends
+    and the turn then emits session.idle. Every hook and permission answer is recorded as {"answer": ...}."""
 
 import json
 import os
+import subprocess
 import sys
 import time
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "sitecustomize"))
@@ -55,12 +76,32 @@ def exec_environment():
     return env
 
 
+HOST_SUPPORT = {"supported": True, "capabilities": [{"name": n, "supported": True} for n in (
+    "network", "network_filtering", "denied_paths", "shell", "filesystem_enumeration")]}
+DEFAULT_TURN = [{"message": "the answer"}]
+
+
+def stamp():
+    t = time.time()
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{int(t % 1 * 1000):03d}Z"
+
+
+class Aborted(Exception):
+    pass
+
+
 class Fake:
     def __init__(self, scenario_path):
         with open(scenario_path) as f:
             self.sc = json.load(f)
-        self.inp = sys.stdin.buffer
+        self.inp = os.fdopen(0, "rb", buffering=0, closefd=False)  # unbuffered, so select() sees what is pending
         self.out = sys.stdout.buffer
+        self.session = None
+        self.cwd = None
+        self.usage_calls = 0
+        self.next_id = 1
+        self.last_event = None
+        self.abort = False
 
     def record(self, entry):
         with open(self.sc["record"], "a") as f:
@@ -78,7 +119,13 @@ class Fake:
             name, _, value = line.decode().partition(":")
             if name.strip().lower() == "content-length":
                 length = int(value.strip())
-        return json.loads(self.inp.read(length))
+        body = b""
+        while len(body) < length:
+            chunk = self.inp.read(length - len(body))
+            if not chunk:
+                return None
+            body += chunk
+        return json.loads(body)
 
     def send(self, msg):
         body = json.dumps(msg).encode()
@@ -104,7 +151,170 @@ class Fake:
             return {"models": sc.get("models", [])}
         if method == "runtime.shutdown":
             return {}
+        if method == "sandbox.getHostSupport":
+            answer = sc.get("host_support", HOST_SUPPORT)
+            if answer == "error":
+                raise LookupError("host support unavailable")
+            return answer
+        if method == "session.create":
+            if sc.get("create_error"):
+                raise LookupError(sc["create_error"])
+            self.session, self.cwd = params.get("sessionId") or str(uuid.uuid4()), params.get("workingDirectory")
+            mode = (params.get("permissions") or {}).get("mode")
+            self.event("session.start", {"sessionId": self.session, "version": 1, "producer": "copilot-agent",
+                                         "copilotVersion": version, "startTime": stamp(),
+                                         "selectedModel": params.get("model"), "remoteSteerable": False})
+            return {"sessionId": self.session, "workspacePath": None, "capabilities": {},
+                    "permissionModeResult": sc.get("mode_result", {"success": True, "mode": mode})}
+        if method == "session.options.update":
+            return {"success": True}
+        if method == "session.usage.getMetrics":
+            usage = sc.get("usage", [0, 1])
+            if usage == "error":
+                raise LookupError("metrics unavailable")
+            value = usage[min(self.usage_calls, len(usage) - 1)]
+            self.usage_calls += 1
+            return {"totalPremiumRequestCost": value, "totalUserRequests": 1, "totalApiDurationMs": 0,
+                    "lastCallInputTokens": 0, "lastCallOutputTokens": 0, "modelMetrics": {},
+                    "sessionStartTime": stamp(),
+                    "codeChanges": {"linesAdded": 0, "linesRemoved": 0, "filesModifiedCount": 0, "filesModified": []}}
+        if method == "session.send":
+            return {"messageId": str(uuid.uuid4())}
+        if method == "session.abort":
+            self.abort = True
+            return {"success": True}
+        if method == "session.detach":
+            return {"success": True}
+        if method == "session.permissions.handlePendingPermissionRequest":
+            return {"success": True}
         raise NotImplementedError(method)
+
+    # -- the session's side
+
+    def event(self, type_, data, _record=False, **extra):
+        e = {"type": type_, "data": data, "id": str(uuid.uuid4()), "timestamp": stamp(), "parentId": self.last_event,
+             **extra}
+        self.last_event = e["id"]
+        if _record:
+            self.record({"sent_event": e})
+        self.send({"jsonrpc": "2.0", "method": "session.event", "params": {"sessionId": self.session, "event": e}})
+
+    def request(self, method, params):
+        """A request to the client; serves the client's own requests until its answer comes."""
+        rid = self.next_id
+        self.next_id += 1
+        self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        return self.serve_until(lambda m: m.get("id") == rid and "method" not in m)
+
+    def ask_permission(self, request):
+        rid = str(uuid.uuid4())
+        self.event("permission.requested", {"requestId": rid, "permissionRequest": request})
+        msg = self.serve_until(lambda m: m.get("method") == "session.permissions.handlePendingPermissionRequest"
+                               and (m.get("params") or {}).get("requestId") == rid, answer_match=True)
+        result = msg["params"]["result"]
+        self.record({"answer": {"permission": request, "result": result}})
+        self.event("permission.completed", {"requestId": rid, "toolCallId": request.get("toolCallId"),
+                                            "result": {"kind": "approved" if result.get("kind") == "approve-once"
+                                                       else "denied-interactively-by-user"}})
+        return result.get("kind") == "approve-once"
+
+    def tool(self, t):
+        name, args, tcid = t["name"], t.get("args", {}), t.get("id") or str(uuid.uuid4())
+        self.event("tool.execution_start", {"toolCallId": tcid, "toolName": name, "arguments": args})
+        reply = self.request("hooks.invoke", {"sessionId": self.session, "hookType": "preToolUse",
+                                              "input": {"sessionId": self.session,
+                                                        "timestamp": int(time.time() * 1000), "cwd": self.cwd,
+                                                        "toolCallId": tcid, "toolName": name, "toolArgs": args}})
+        out = (reply.get("result") or {}).get("output")
+        self.record({"answer": {"hook": tcid, "result": out}})
+        decision = (out or {}).get("permissionDecision")
+        ok = decision != "deny"
+        if ok and decision == "ask":
+            ok = self.ask_permission({"kind": "hook", "toolCallId": tcid, "toolName": name, "toolArgs": args,
+                                      "hookMessage": (out or {}).get("permissionDecisionReason")})
+        if ok and not t.get("auto"):
+            typed = t.get("typed") or ({"kind": "shell", "fullCommandText": args.get("command", ""),
+                                        "intention": "", "commands": [], "possiblePaths": [], "possibleUrls": [],
+                                        "hasWriteFileRedirection": False, "canOfferSessionApproval": False}
+                                       if name == "bash" else {"kind": "read", "path": args.get("path", ""),
+                                                               "intention": ""})
+            ok = self.ask_permission(dict(typed, toolCallId=tcid))
+        if not ok:
+            self.record({"outcome": {tcid: "denied"}})
+            self.event("tool.execution_complete", {"toolCallId": tcid, "success": False,
+                                                   "error": {"code": "denied", "message": "denied"}})
+            return
+        if t.get("effect"):
+            with open(t["effect"], "w") as f:
+                f.write("ran\n")
+        self.record({"outcome": {tcid: "ran"}})
+        done = {"toolCallId": tcid, "success": True, "result": {"content": "ok"}}
+        if name == "bash":
+            done["shellExecution"] = {"exitCode": 0}
+        self.event("tool.execution_complete", done)
+
+    def turn(self, prompt):
+        self.abort = False
+        self.event("user.message", {"content": prompt, "source": "user"})
+        try:
+            for step in self.sc.get("turn", DEFAULT_TURN):
+                if self.abort:
+                    raise Aborted
+                if "event" in step:
+                    e = dict(step["event"])
+                    self.event(e.pop("type"), e.pop("data", {}), _record=True, **e)
+                elif "child" in step:
+                    # The pid file appears (atomically) only once SIGTERM is ignored; the turn goes on after that.
+                    code = ("import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                            "f = open(sys.argv[1] + '.tmp', 'w'); f.write(str(os.getpid())); f.close(); "
+                            "os.replace(sys.argv[1] + '.tmp', sys.argv[1]); time.sleep(600)")
+                    subprocess.Popen([sys.executable, "-I", "-c", code, step["child"]], start_new_session=True,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    deadline = time.time() + 10
+                    while not os.path.exists(step["child"]) and time.time() < deadline:
+                        time.sleep(0.05)
+                elif "message" in step:
+                    self.event("assistant.message", {"messageId": str(uuid.uuid4()), "content": step["message"],
+                                                     "model": self.sc.get("answer_model", "m1")})
+                    self.event("assistant.usage", {"model": self.sc.get("answer_model", "m1")})
+                elif "tool" in step:
+                    self.tool(step["tool"])
+                elif "wait" in step:
+                    end = time.time() + step["wait"]
+                    self.serve_until(lambda m: False, until=end)
+                elif "exit" in step:
+                    self.record({"exit": step["exit"]})
+                    os._exit(step["exit"])
+                elif step.get("no_idle"):
+                    return
+        except Aborted:
+            self.event("abort", {"reason": "user initiated"})
+            self.event("session.idle", {"aborted": True}, ephemeral=True)
+            return
+        self.event("session.idle", {}, ephemeral=True)
+
+    def serve_until(self, match, until=None, answer_match=False):
+        """Serve the client's messages until one matches (returned) or the time `until` passes (None returned).
+        EOF ends the runtime."""
+        import select
+        while True:
+            if self.abort and until is not None:
+                raise Aborted
+            if until is not None:
+                left = until - time.time()
+                if left <= 0:
+                    return None
+                if not select.select([self.inp], [], [], min(left, 0.1))[0]:
+                    continue
+            msg = self.read()
+            if msg is None:
+                self.record({"eof": True})
+                os._exit(0)
+            if match(msg):
+                if answer_match:
+                    self.handle(msg, turn=False)
+                return msg
+            self.handle(msg, turn=False)
 
     def serve(self):
         self.record({"start": {"argv": sys.argv, "env": exec_environment(), "cwd": os.getcwd(), "pid": os.getpid(),
@@ -117,21 +327,28 @@ class Fake:
             if msg is None:
                 self.record({"eof": True})
                 return
-            method = msg.get("method")
-            if method is None:
-                continue  # a response to a request of ours (none are sent)
-            self.record({"method": method, "params": msg.get("params")})
-            if method == self.sc.get("exit_on"):
-                os._exit(3)
-            if "id" not in msg or method == self.sc.get("hang"):
-                continue
-            try:
-                self.send({"jsonrpc": "2.0", "id": msg["id"], "result": self.answer(method, msg.get("params"))})
-            except NotImplementedError:
-                self.send({"jsonrpc": "2.0", "id": msg["id"],
-                           "error": {"code": -32601, "message": f"Unhandled method {method}"}})
-            except LookupError as e:
-                self.send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32603, "message": str(e)}})
+            self.handle(msg)
+
+    def handle(self, msg, turn=True):
+        method = msg.get("method")
+        if method is None:
+            return  # a late answer to a request of ours
+        self.record({"method": method, "params": msg.get("params")})
+        if method == self.sc.get("exit_on"):
+            os._exit(3)
+        if "id" not in msg or method == self.sc.get("hang"):
+            return
+        try:
+            self.send({"jsonrpc": "2.0", "id": msg["id"], "result": self.answer(method, msg.get("params"))})
+        except NotImplementedError:
+            self.send({"jsonrpc": "2.0", "id": msg["id"],
+                       "error": {"code": -32601, "message": f"Unhandled method {method}"}})
+            return
+        except LookupError as e:
+            self.send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32603, "message": str(e)}})
+            return
+        if method == "session.send" and turn:
+            self.turn((msg.get("params") or {}).get("prompt", ""))
 
 
 def main(scenario_path):

@@ -9,6 +9,7 @@ import subprocess
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+LIB = os.path.realpath(os.path.join(HERE, "..", "lib"))
 
 CHECK = r'''
 import dataclasses, inspect, json, os, re, sys
@@ -44,18 +45,42 @@ start = client_src.index("async def _start_cli_server")
 body = client_src[start:client_src.index("\n    async def ", start + 1)]
 out["env_set"] = sorted(set(re.findall(r'env\["([A-Z_]+)"\]\s*=', body)))
 out["appended_flags"] = sorted(set(re.findall(r'"(--[a-z-]+)"', body)))
+# The recorder's raw tap (phase-4a V7): a private hook, pinned here.
+import copilot.client as client_mod
+out["raw_tap"] = {"handle_notification": callable(getattr(CopilotClient, "_handle_notification", None)),
+                  "set_handler": callable(getattr(client_mod.JsonRpcClient, "set_notification_method_handler",
+                                                  None)),
+                  "client_is_jsonrpc": "self._client = JsonRpcClient(" in client_src}
+# session_options against both signatures (plan §3).
+sys.path.insert(0, sys.argv[2])
+import sdk_engine
+req = {"level": "read", "model": "m", "cwd": "/", "effort": "high", "long_context": True, "subagents": True,
+       "allow_shell": [], "add_dirs": [], "disabled_servers": [], "instructions": False,
+       "sandbox": {"enabled": True}}
+nothing = lambda *_: None
+create = sdk_engine.session_options(req, nothing, nothing)
+resume = sdk_engine.session_options(req, nothing, nothing, resume=True)
+out["options"] = {"create": sorted(create), "resume": sorted(resume),
+                  "create_params": sorted(inspect.signature(CopilotClient.create_session).parameters),
+                  "resume_params": sorted(inspect.signature(CopilotClient.resume_session).parameters),
+                  "resume_permissions": sorted(resume["permissions"])}
 print(json.dumps(out))
 '''
 
 # Every method tests/fake_runtime.py answers: each must be one the SDK can send.
-FAKE_METHODS = ["connect", "ping", "status.get", "auth.getStatus", "models.list", "runtime.shutdown"]
+FAKE_METHODS = ["connect", "ping", "status.get", "auth.getStatus", "models.list", "runtime.shutdown",
+                "sandbox.getHostSupport", "session.create", "session.options.update", "session.usage.getMetrics",
+                "session.send", "session.abort", "session.detach",
+                "session.permissions.handlePendingPermissionRequest",
+                # what the fake sends: a server request and the event notification
+                "hooks.invoke", "session.event"]
 
 
 class Contract(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         require_sdk(cls)
-        proc = subprocess.run([sdk_python(), "-I", "-c", CHECK, json.dumps(FAKE_METHODS)], capture_output=True,
+        proc = subprocess.run([sdk_python(), "-I", "-c", CHECK, json.dumps(FAKE_METHODS), LIB], capture_output=True,
                               text=True, cwd=HERE)
         if proc.returncode:
             raise AssertionError(proc.stderr)
@@ -94,6 +119,18 @@ class Contract(unittest.TestCase):
         use_logged_in_user)."""
         self.assertLessEqual({"--headless", "--no-auto-update", "--stdio", "--auth-token-env", "--no-auto-login"},
                              set(self.got["appended_flags"]))
+
+    def test_the_recorders_raw_tap_exists(self):
+        self.assertEqual(self.got["raw_tap"], {"handle_notification": True, "set_handler": True,
+                                               "client_is_jsonrpc": True})
+
+    def test_session_options_match_both_signatures(self):
+        o = self.got["options"]
+        self.assertLessEqual(set(o["create"]), set(o["create_params"]))
+        self.assertLessEqual(set(o["resume"]), set(o["resume_params"]))
+        self.assertNotIn("mode", o["resume_permissions"])
+        self.assertIn("instructions", o["create"])
+        self.assertIn("inference", o["create"])
 
 
 if __name__ == "__main__":

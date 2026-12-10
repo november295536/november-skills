@@ -1,8 +1,11 @@
-"""The SDK engine: the only module that imports the Copilot SDK. It runs in the engine venv's Python, started by
-copilot_delegate.py as `<venv python> -I sdk_engine.py check|models` with one JSON request on stdin, and prints one
-JSON reply. `check` starts the pinned runtime, passes the start-up gates (SDK, runtime and protocol versions against
-the pin, then the account) and stops it; `models` also lists the models. A failed gate ends the call before any
-session exists.
+"""The SDK engine: the only module that imports the Copilot SDK. It runs in the engine venv's Python.
+
+`<venv python> -I sdk_engine.py check|models` takes one JSON request on stdin and prints one JSON reply. `check`
+starts the pinned runtime, passes the start-up gates (SDK, runtime and protocol versions against the pin, then the
+account) and stops it; `models` also lists the models. A failed gate ends the call before any session exists.
+
+`supervise(req, host)` runs one run's session (plan §3 Run lifecycle); the supervisor in copilot_delegate.py calls it
+and writes the summary afterwards.
 
 Request: {runtime, env, home, cwd, pid_file, stderr_log, expected: {host, login}, pin: {sdk, cli, protocol}, timeout}.
 `timeout` bounds the whole call, stopping the runtime included.
@@ -11,12 +14,20 @@ Reply: {ok: true, status, auth[, models]} or {ok: false, failure_reason, error, 
 import asyncio
 import json
 import os
+import re
 import signal
 import sys
+import threading
 import time
 
-import copilot
-from copilot import CopilotClient, RuntimeConnection
+sys.dont_write_bytecode = True  # nothing may be written under the plugin directory
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import copilot  # noqa: E402
+from copilot import CopilotClient, RuntimeConnection  # noqa: E402
+
+import policy as policy_mod  # noqa: E402
+import sandbox_config  # noqa: E402
+import sdk_events  # noqa: E402
 
 SHIM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runtime_shim.py")
 TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN", "COPILOT_SDK_AUTH_TOKEN")
@@ -43,14 +54,14 @@ def check_env(env):
                                              "the runtime (a token would replace the Copilot login)")
 
 
-def make_client(req):
+def make_client(req, env_file=None):
     runtime = req["runtime"]
     if not (os.path.isfile(runtime) and os.access(runtime, os.X_OK)):
         raise GateFailed("engine_mismatch", f"the pinned Copilot runtime {runtime} is missing or not executable; "
                                             "run copilot-delegate-setup --wait")
     env = dict(req["env"])
     check_env(env)
-    env_file = write_env_file(req, env)
+    env_file = env_file or write_env_file(req, env)
     conn = RuntimeConnection.for_spawned_stdio(
         path=sys.executable, args=["-I", SHIM, req["pid_file"], req["stderr_log"], env_file, runtime], env=env,
         working_directory=req["cwd"], base_directory=req["home"])
@@ -107,7 +118,8 @@ def model_entry(m):
     return entry
 
 
-async def gates(client, req, stage):
+async def gates(client, req, stage, on_started=None):
+    """`on_started`: called once the runtime has started, before the status and account gates."""
     pin = req["pin"]
     stage[0] = "start"
     try:
@@ -116,6 +128,8 @@ async def gates(client, req, stage):
         if "protocol version mismatch" in str(e).lower():
             raise GateFailed("engine_mismatch", f"the runtime's protocol does not match the pin ({e})") from None
         raise
+    if on_started is not None:
+        on_started()
     stage[0] = "status"
     status = await client.get_status()
     if status.version != pin["cli"] or status.protocol_version != pin["protocol"]:
@@ -187,6 +201,9 @@ async def operate(command, req):
         async def work():
             status, auth = await gates(client, req, stage)
             reply = {"ok": True, "status": status, "auth": auth}
+            if req.get("host_support"):
+                stage[0] = "sandbox"
+                reply["host_support"] = (await client.rpc.sandbox.get_host_support()).to_dict()
             if command == "models":
                 stage[0] = "models"
                 reply["models"] = [model_entry(m) for m in await client.list_models()]
@@ -208,6 +225,394 @@ async def operate(command, req):
             os.unlink(env_file_path(req))
         except OSError:
             pass
+
+
+# --- runs (plan §3 Run lifecycle) -------------------------------------------------------------------------------
+
+MODES = {"read": "manual", "auto": "assisted", "all": "manual"}
+GATE_TIMEOUT = 60
+SAMPLE_TIMEOUT = 10
+ABORT_TIMEOUT = 5
+STOP_TIMEOUT = 10
+# Our preToolUse answer is bounded whatever the policy does: the SDK turns a raising hook into "no decision".
+HOOK_BOUND = 30
+MONITOR_INTERVAL = 0.5
+# Both wordings seen from 1.0.122: an effort the model lacks, and a model without effort levels.
+UNSUPPORTED_EFFORT = re.compile(r"Reasoning effort \S+ is not supported|does not support reasoning effort", re.I)
+# Until 0.10.0 there is no caller to ask: an undecided call is denied (temporary, in the changelog).
+CALLER_FEEDBACK = ("This call needs the caller's approval, which this version of copilot-delegate cannot ask for "
+                   "yet, so it was denied. Do not retry it; continue without it or explain in your final answer.")
+
+
+class InterimPolicy(policy_mod.Policy):
+    async def _ask_caller(self, request, d, tool, target, tcid, agent):
+        return policy_mod.Decision("deny", CALLER_FEEDBACK, "rule", d.judge)
+
+
+def session_options(req, on_request, on_pre_tool_use, resume=False):
+    """The options of create_session and resume_session (plan §3 `session_options`), from one function."""
+    from copilot.rpc import SandboxConfig
+    level = req["level"]
+    permissions = {"on_request": on_request}
+    if not resume:
+        permissions["mode"] = MODES[level]
+    if req.get("sandbox"):
+        permissions["sandbox"] = SandboxConfig.from_dict(req["sandbox"])
+    inference = {}
+    if req.get("effort"):
+        inference["reasoning_effort"] = req["effort"]
+    if req.get("long_context"):
+        inference["context_tier"] = "long_context"
+    opts = {"model": req["model"], "working_directory": req["cwd"], "permissions": permissions,
+            "hooks": {"handlers": {"on_pre_tool_use": on_pre_tool_use}, "enable_repository_hooks": False,
+                      "enable_host_hooks": False},
+            "tools": policy_mod.tools_option(level, req["subagents"], req["allow_shell"]),
+            "filesystem": {"additional_directories": list(req["add_dirs"])},
+            "git": {"coauthor_enabled": False}, "mcp": {"disabled_servers": list(req["disabled_servers"])},
+            "skills": {"enabled": False}, "extensions": {"enabled": False}, "enable_config_discovery": False,
+            "events": {"streaming": True}}
+    if inference:
+        opts["inference"] = inference
+    if not req.get("instructions", True):
+        opts["instructions"] = {"skip_custom_instructions": True}
+    return opts
+
+
+def wire(obj):
+    """An SDK object as its wire dict (camelCase), for the stdlib policy."""
+    to_dict = getattr(obj, "to_dict", None)
+    if callable(to_dict):
+        try:
+            return to_dict()
+        except Exception:  # noqa: BLE001 - fall back to attribute access in the policy
+            return obj
+    return obj
+
+
+# Set in a hook's worker thread; once set, that call was answered with deny and its late decision is not recorded.
+HOOK_CALL = threading.local()
+
+
+def make_hook(pol, bound=None):
+    """The preToolUse adapter: the policy's answer, or deny when it raises or does not answer within `bound`; never
+    raises (the SDK would turn that into "no decision"). The policy runs on a daemon thread, not the loop's executor,
+    so an abandoned call holds neither asyncio.run's shutdown nor the process's exit."""
+    async def on_pre_tool_use(hook_input, invocation=None):
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        abandoned = threading.Event()
+
+        def deliver(result, error):
+            if not fut.done():
+                if error is not None:
+                    fut.set_exception(error)
+                else:
+                    fut.set_result(result)
+
+        def work():
+            HOOK_CALL.abandoned = abandoned
+            try:
+                result, error = pol.pre_tool_use(hook_input), None
+            except BaseException as e:  # noqa: BLE001
+                result, error = None, e
+            try:
+                loop.call_soon_threadsafe(deliver, result, error)
+            except RuntimeError:  # the loop is closed: nobody waits any more
+                pass
+
+        try:
+            # Inside the guard: the SDK would turn a raise here into "no decision".
+            threading.Thread(target=work, daemon=True, name="pre-tool-use").start()
+            return await asyncio.wait_for(fut, HOOK_BOUND if bound is None else bound)
+        except BaseException as e:  # noqa: BLE001
+            abandoned.set()
+            if isinstance(e, asyncio.CancelledError) and not isinstance(e, asyncio.TimeoutError):
+                raise
+            return {"permissionDecision": "deny",
+                    "permissionDecisionReason": f"policy error: {type(e).__name__}"}
+    return on_pre_tool_use
+
+
+def record_decision(rec):
+    """The policy's on_decision: records unless it comes from a hook call that was already answered with deny."""
+    def on_decision(record):
+        ev = getattr(HOOK_CALL, "abandoned", None)
+        if ev is not None and ev.is_set():
+            return
+        rec.own(sdk_events.DECISION, record)
+    return on_decision
+
+
+def make_handler(pol):
+    """The permission handler: the policy's verdict as an SDK decision; any failure rejects."""
+    from copilot.rpc import PermissionDecisionApproveOnce, PermissionDecisionReject
+
+    async def on_request(request, invocation):
+        try:
+            inv = {k: wire(v) for k, v in (invocation or {}).items()}
+            out = await pol.on_permission(wire(request), inv)
+        except Exception as e:  # noqa: BLE001
+            out = {"kind": "reject", "feedback": f"policy error: {type(e).__name__}"}
+        if out.get("kind") == "approve-once":
+            return PermissionDecisionApproveOnce()
+        return PermissionDecisionReject(feedback=out.get("feedback") or "denied")
+    return on_request
+
+
+class Recorder:
+    """The raw `session.event` tap (plan §1 What replaces JSONL parsing, phase-4a V7): every non-delta event of this
+    run's session is written to events.jsonl exactly as it came off the wire, before the SDK parses it, then the
+    notification goes on to the SDK's own handler once. Our own records share the file."""
+
+    def __init__(self, path, session_id, progress_path=None):
+        self.path, self.session_id = path, session_id
+        self.lock = threading.Lock()
+        self.f = open(path, "a", encoding="utf-8")
+        self.idle = asyncio.Event()
+        self.idles = 0
+        self.progress = sdk_events.Progress()
+        self.progress_path = progress_path
+
+    def write(self, obj):
+        line = json.dumps(obj, ensure_ascii=False) + "\n"
+        with self.lock:
+            if self.f.closed:  # a late write from an abandoned hook thread
+                return
+            self.f.write(line)
+            self.f.flush()
+
+    def own(self, kind, data):
+        self.write(sdk_events.own_record(kind, data))
+
+    def install(self, client):
+        conn = client._client
+        forward = client._handle_notification
+
+        def on_event(params):
+            try:
+                self.raw(params)
+            except Exception as e:  # noqa: BLE001 - the recorder never stops the SDK's own handling
+                self.own(sdk_events.ENGINE_ERROR, {"reason": None, "message": f"recorder: {type(e).__name__}: {e}"})
+            try:
+                forward("session.event", params)
+            except Exception:  # noqa: BLE001 - e.g. an event the pinned SDK cannot parse; it is recorded already
+                pass
+
+        conn.set_notification_method_handler("session.event", on_event)
+
+    def raw(self, params):
+        if not isinstance(params, dict) or params.get("sessionId") != self.session_id:
+            return
+        event = params.get("event")
+        if not isinstance(event, dict):
+            return
+        t = event.get("type")
+        if sdk_events.recorded(t):
+            self.write(event)
+        self.progress.update(event)
+        if self.progress_path:
+            try:
+                sdk_events.write_progress(self.progress_path, self.progress)
+            except OSError:
+                pass
+        if t == "session.idle" and not event.get("agentId"):
+            self.idles += 1
+            self.idle.set()
+
+    def close(self):
+        if self.progress_path:
+            try:
+                sdk_events.write_progress(self.progress_path, self.progress, force=True)
+            except OSError:
+                pass
+        with self.lock:
+            self.f.close()
+
+
+class Halt(Exception):
+    def __init__(self, why):
+        super().__init__(why)
+        self.why = why
+
+
+async def sample(session, rec, stage, timeout=SAMPLE_TIMEOUT):
+    try:
+        m = await asyncio.wait_for(session.rpc.usage.get_metrics(), timeout)
+        value = m.total_premium_request_cost
+        rec.own(sdk_events.USAGE, {"stage": stage, "value": value})
+    except BaseException as e:  # noqa: BLE001 - a missing sample is reported as unknown cost
+        if isinstance(e, asyncio.CancelledError) and not isinstance(e, asyncio.TimeoutError):
+            raise
+        rec.own(sdk_events.USAGE, {"stage": stage, "value": None, "error": f"{type(e).__name__}: {e}"[:300]})
+
+
+def gate_error(rec, reason, message):
+    rec.own(sdk_events.ENGINE_ERROR, {"reason": reason, "message": message})
+
+
+async def run_session(client, req, started, rec, state):
+    """Gates, the session and its turn; raises GateFailed for a start-up gate."""
+    stage = state["stage"]
+    gt = req.get("gate_timeout") or GATE_TIMEOUT
+    def on_started():
+        started(runtime_pid(req))
+        try:
+            os.unlink(req["env_file"])  # the shim has read it before exec
+        except OSError:
+            pass
+
+    await asyncio.wait_for(gates(client, req, stage, on_started), gt)
+    stage[0] = "models"
+    try:
+        models = await asyncio.wait_for(client.list_models(), gt)
+    except asyncio.TimeoutError:
+        raise
+    except Exception as e:
+        state["warnings"].append(f"the model list could not be read ({type(e).__name__}); the model was not checked")
+        models = None
+    if models is not None and req["model"] not in {m.id for m in models}:
+        raise GateFailed("invalid_request", f'Model "{req["model"]}" is not available (not in the model list)')
+    if req.get("sandbox"):
+        stage[0] = "sandbox"
+        answer = await asyncio.wait_for(client.rpc.sandbox.get_host_support(), gt)
+        state["host_support"] = answer.to_dict()
+        try:
+            sandbox_config.check_host_support(state["host_support"], req.get("deny_paths"))
+        except sandbox_config.Unsupported as e:
+            raise GateFailed("sandbox_unsupported", str(e)) from None
+    pol = InterimPolicy(req["level"], cwd=req["cwd"], home=req["env"]["HOME"], path=req["env"]["PATH"],
+                        roots=req["roots"], allow_shell=req["allow_shell"], deny_shell=req["deny_shell"],
+                        subagents=req["subagents"], ask=False, sandbox=bool(req.get("sandbox")),
+                        run_deadline=req["deadline"], on_decision=record_decision(rec))
+    state["policy"] = pol
+    rec.install(client)
+    stage[0] = "create"
+    try:
+        session = await asyncio.wait_for(client.create_session(
+            session_id=req["session_id"], **session_options(req, make_handler(pol), make_hook(pol))), gt)
+    except asyncio.TimeoutError:
+        raise
+    except Exception as e:
+        if UNSUPPORTED_EFFORT.search(str(e)):
+            raise GateFailed("invalid_request", str(e)) from None
+        raise
+    state["session"] = session
+    if session.session_id != req["session_id"]:
+        raise GateFailed("engine_mismatch", f"the runtime created session {session.session_id}, not "
+                                            f"{req['session_id']}")
+    result = session.permission_mode_result
+    want = MODES[req["level"]]
+    got = getattr(getattr(result, "mode", None), "value", getattr(result, "mode", None))
+    if result is None or not result.success or got != want:
+        raise GateFailed("engine_mismatch", f"the runtime did not apply permission mode {want} (it reports "
+                                            f"{got}, success {getattr(result, 'success', None)})")
+    await sample(session, rec, "baseline", gt)
+    stage[0] = "send"
+    rec.own(sdk_events.SEND, {"kind": "initial", "request_id": None})
+    state["sent"] = True
+    await asyncio.wait_for(session.send(req["prompt"]), gt)
+    stage[0] = "turn"
+    await rec.idle.wait()
+    await sample(session, rec, "idle")
+    stage[0] = "done"
+
+
+async def monitor(req, host, state):
+    """Wall clock (sleep counts), stop requests and the runtime process, every MONITOR_INTERVAL (M9)."""
+    while True:
+        if host.stop_wanted():
+            raise Halt("stop")
+        if time.time() > req["deadline"]:
+            raise Halt("timeout")
+        pid = state.get("runtime_pid")
+        if pid and not host.alive(pid):
+            raise Halt("runtime_exited")
+        try:
+            await asyncio.to_thread(host.poll)
+        except Exception:  # noqa: BLE001 - the process table is best effort; the run marker covers the rest
+            pass
+        await asyncio.sleep(MONITOR_INTERVAL)
+
+
+async def end(client, session, req, rec, state, halted):
+    """Every stage bounded: last sample, abort on stop/timeout, client.stop() then force_stop(), the runtime's group."""
+    if session is not None and state.get("sent"):
+        await sample(session, rec, "abort" if halted else "end")
+        if halted in ("stop", "timeout"):
+            try:
+                await asyncio.wait_for(session.abort(), ABORT_TIMEOUT)
+            except BaseException as e:  # noqa: BLE001
+                if isinstance(e, asyncio.CancelledError) and not isinstance(e, asyncio.TimeoutError):
+                    raise
+    if client is not None:
+        try:
+            await asyncio.wait_for(client.stop(), STOP_TIMEOUT)
+        except BaseException:  # noqa: BLE001
+            try:
+                await asyncio.wait_for(client.force_stop(), STOP_TIMEOUT)
+            except BaseException:  # noqa: BLE001
+                pass
+    kill_group(runtime_pid(req))
+
+
+async def supervise(req, host):
+    """One run's session. `req`: everything the run needs (built by copilot_delegate.supervise_sdk). `host`: the
+    supervisor's callbacks (runtime_started(pid), stop_wanted(), alive(pid), poll()). Returns {stopped, timed_out}
+    and records everything else in events.jsonl."""
+    rec = Recorder(req["events"], req["session_id"], req.get("progress"))
+    state = {"stage": ["init"], "warnings": [], "sent": False}
+    client = None
+    halted = None
+
+    def started(pid):
+        state["runtime_pid"] = pid
+        host.runtime_started(pid)
+
+    try:
+        if copilot.__version__ != req["pin"]["sdk"]:
+            raise GateFailed("engine_mismatch", f"the engine's SDK is {copilot.__version__}; the pin is "
+                                                f"{req['pin']['sdk']}")
+        client = make_client(req, env_file=req["env_file"])
+        body = asyncio.ensure_future(run_session(client, req, started, rec, state))
+        watch = asyncio.ensure_future(monitor(req, host, state))
+        await asyncio.wait({body, watch}, return_when=asyncio.FIRST_COMPLETED)
+        if not body.done():
+            try:
+                watch.result()
+            except Halt as h:
+                halted = h.why
+            except Exception as e:  # noqa: BLE001
+                halted = "monitor"
+                gate_error(rec, None, f"the run monitor failed: {type(e).__name__}: {e}")
+            body.cancel()
+            try:
+                await asyncio.wait_for(body, STOP_TIMEOUT)
+            except BaseException:  # noqa: BLE001
+                pass
+            if halted == "runtime_exited":
+                gate_error(rec, None, f"the Copilot runtime exited (at {state['stage'][0]})")
+        else:
+            watch.cancel()
+            body.result()
+    except GateFailed as e:
+        gate_error(rec, e.reason, str(e))
+    except asyncio.TimeoutError:
+        gate_error(rec, None, f"the Copilot runtime did not answer (at {state['stage'][0]})")
+    except Exception as e:  # noqa: BLE001
+        gate_error(rec, None, f"{type(e).__name__}: {e}"[:500])
+    finally:
+        try:
+            await end(client, state.get("session"), req, rec, state, halted)
+        finally:
+            pol = state.get("policy")
+            for w in state["warnings"] + (pol.warnings if pol is not None else []):
+                rec.own(sdk_events.WARNING, {"message": w})
+            rec.close()
+            try:
+                os.unlink(req["env_file"])
+            except OSError:
+                pass
+    return {"stopped": halted == "stop", "timed_out": halted == "timeout", "host_support": state.get("host_support")}
 
 
 def main(argv):
