@@ -58,6 +58,20 @@ class FollowupHalt(unittest.TestCase):
                                                                      {"reason": "no_answer"}], ["turn", "followup"]])
 
 
+    def test_control_state_is_checked_again_after_each_sample(self):
+        out = probe("converse_races", {})
+        # A stop seen after the idle sample: the queued message is not sent (the queue is dropped at close).
+        self.assertEqual(out["stop_before_queued"], {"halt": "stop", "calls": [["sample", "idle"]], "fifo": 1})
+        # A message enqueued during the follow-up's sample runs next; the follow-up is not sent.
+        e = out["enqueue_during_followup"]
+        self.assertIsNone(e["halt"])
+        self.assertIn(["sample", "followup"], e["calls"])
+        self.assertEqual([c for c in e["calls"] if c[0] in ("send", "own")], [["send", "enqueue"]])
+        # An interrupt during the follow-up's sample ends the run: nothing is sent or recorded.
+        i = out["interrupt_during_followup"]
+        self.assertEqual((i["halt"], i["calls"]), (None, [["sample", "idle"], ["sample", "followup"]]))
+
+
 class Recorder(unittest.TestCase):
     def setUp(self):
         require_sdk(self)

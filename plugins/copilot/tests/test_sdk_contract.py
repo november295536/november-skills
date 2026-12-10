@@ -70,6 +70,16 @@ out["mode_api"] = {"methods": {m: inspect.iscoroutinefunction(getattr(Permission
                    "set_request": PermissionsSetModeRequest(mode=PermissionMode("manual")).to_dict(),
                    "continue_pending_work": "continue_pending_work" in inspect.signature(
                        CopilotClient.resume_session).parameters}
+# The control channel (phase 8, V5): send's delivery mode, abort, and the user.message fields that confirm a message.
+from copilot.session import CopilotSession
+from copilot._generated.session_events import UserMessageData, UserMessageDelivery
+send = inspect.signature(CopilotSession.send).parameters
+out["control_api"] = {"mode": str(send["mode"].annotation) if "mode" in send else None,
+                      "coroutines": {m: inspect.iscoroutinefunction(getattr(CopilotSession, m, None))
+                                     for m in ("send", "abort")},
+                      "message_id_returned": 'response["messageId"]' in src,
+                      "user_message": [f for f in ("message_id", "delivery") if f in fields(UserMessageData)],
+                      "delivery": sorted(d.value for d in UserMessageDelivery)}
 out["options"] = {"create": sorted(create), "resume": sorted(resume),
                   "create_params": sorted(inspect.signature(CopilotClient.create_session).parameters),
                   "resume_params": sorted(inspect.signature(CopilotClient.resume_session).parameters),
@@ -135,6 +145,14 @@ class Contract(unittest.TestCase):
     def test_the_recorders_raw_tap_exists(self):
         self.assertEqual(self.got["raw_tap"], {"handle_notification": True, "set_handler": True,
                                                "client_is_jsonrpc": True})
+
+    def test_the_control_channel_calls(self):
+        c = self.got["control_api"]
+        self.assertIn("'enqueue', 'immediate'", c["mode"])
+        self.assertEqual(c["coroutines"], {"send": True, "abort": True})
+        self.assertTrue(c["message_id_returned"])
+        self.assertEqual(c["user_message"], ["message_id", "delivery"])
+        self.assertEqual(c["delivery"], ["idle", "queued", "steering"])
 
     def test_the_resume_mode_calls(self):
         m = self.got["mode_api"]

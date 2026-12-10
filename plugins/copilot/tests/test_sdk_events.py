@@ -381,6 +381,54 @@ class SummaryRows(unittest.TestCase):
         self.assertTrue(se.analyse_sdk(ahead + [send(kind="enqueue"), msg("c"), send(kind="immediate",
                                                 request_id="D")] + evs[-1:])["has_result"])
 
+    def test_an_immediate_message_is_owed_until_its_user_message(self):
+        ctl = lambda **d: se.own_record(se.CONTROL, d, now=0)  # noqa: E731
+        send = se.own_record(se.SEND, {"kind": "immediate", "request_id": "S"}, now=0)
+        accepted = ctl(request_id="S", type="send", mode="immediate", accepted=True, dropped=False, message_id="m9")
+        steer = {"type": "user.message", "data": {"content": "s", "delivery": "steering", "messageId": "m9"}}
+        own_turn = {"type": "user.message", "data": {"content": "s", "delivery": "idle", "messageId": "m9"}}
+        idle = {"type": "session.idle", "data": {}}
+        evs = events("normal")
+        last_idle = max(i for i, e in enumerate(evs) if e["type"] == "session.idle")
+        # Sent during the turn, never confirmed: the turn's idle is not its result (V5: it may land after the idle).
+        unconfirmed = evs[:last_idle] + [send, accepted] + evs[last_idle:]
+        self.assertFalse(se.analyse_sdk(unconfirmed)["has_result"])
+        self.assertEqual(se.decide_state_sdk(se.analyse_sdk(unconfirmed), None, lost=True),
+                         ("failed", "supervisor_lost"))
+        steered = evs[:last_idle] + [send, steer, accepted] + evs[last_idle:]
+        self.assertEqual(se.decide_state_sdk(se.analyse_sdk(steered), None), ("done", None))
+        late = unconfirmed + [own_turn, {"type": "assistant.message", "data": {"content": "Late."}}, idle]
+        a = se.analyse_sdk(late)
+        self.assertEqual((se.decide_state_sdk(a, None), a["turns"], a["answer"]), (("done", None), 2, "Late."))
+        dropped = unconfirmed + [ctl(request_id="S", type="send", mode="immediate", dropped=True)]
+        self.assertTrue(se.analyse_sdk(dropped)["has_result"])
+        self.assertEqual(se.analyse_sdk(dropped)["control"][0]["dropped"], True)
+
+    def test_a_send_that_failed_owes_nothing_and_is_not_listed(self):
+        send = se.own_record(se.SEND, {"kind": "immediate", "request_id": "F"}, now=0)
+        failed = se.own_record(se.CONTROL, {"request_id": "F", "type": "send", "mode": "immediate",
+                                            "accepted": False, "dropped": False}, now=0)
+        a = se.analyse_sdk(events("normal") + [send, failed])
+        self.assertTrue(a["has_result"])
+        self.assertEqual(a["control"], [])
+        self.assertEqual(se.decide_state_sdk(a, None), ("done", None))
+
+    def test_a_continuation_that_fails_before_its_idle(self):
+        # V5 order: abort, the aborted idle, our records, then the continuation's message.
+        ctl = se.own_record(se.CONTROL, {"request_id": "I", "type": "interrupt", "mode": None, "accepted": True,
+                                         "dropped": False, "continues": True}, now=0)
+        evs = [e for e in events("normal") if e["type"] != "session.idle"] + [
+            {"type": "abort", "data": {"reason": "user_initiated"}},
+            {"type": "session.idle", "data": {"aborted": True}},
+            ctl, se.own_record(se.SEND, {"kind": "interrupt", "request_id": "I"}, now=0),
+            {"type": "user.message", "data": {"content": "go on", "delivery": "idle"}},
+            {"type": "session.error", "data": {"errorType": "model", "message": "model failed"}}]
+        a = se.analyse_sdk(evs)
+        self.assertEqual((a["interrupted"], a["aborted"]), (True, False))
+        self.assertEqual(se.decide_state_sdk(a, None), ("failed", "copilot_error"))
+        self.assertEqual(se.decide_state_sdk(se.analyse_sdk(evs + [{"type": "session.idle", "data": {}}]), None),
+                         ("failed", "copilot_error"))
+
     def test_a_control_record_after_its_send_owes_nothing(self):
         ctl = se.own_record(se.CONTROL, {"request_id": "R", "type": "send", "mode": "enqueue", "accepted": True,
                                          "dropped": False}, now=0)

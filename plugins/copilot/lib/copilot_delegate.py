@@ -26,6 +26,7 @@ sys.dont_write_bytecode = True  # nothing may be written under the plugin direct
 # The SDK engine's supervisor runs this file under `python -I`, which leaves the script's directory off sys.path.
 if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import control  # noqa: E402
 import engine_setup  # noqa: E402 (stdlib only, beside this file)
 import policy  # noqa: E402
 import sandbox_config  # noqa: E402
@@ -52,6 +53,11 @@ def config_path():
 def followup_min_seconds():
     """FOLLOWUP_MIN_SECONDS; tests lower it through the supervisor's environment."""
     return float(os.environ.get("COPILOT_DELEGATE_FOLLOWUP_MIN_SECONDS", FOLLOWUP_MIN_SECONDS))
+
+
+def control_timeout():
+    """control.REPLY_TIMEOUT, how long `send` and `interrupt` wait for the supervisor; tests lower it."""
+    return float(os.environ.get("COPILOT_DELEGATE_CONTROL_TIMEOUT", control.REPLY_TIMEOUT))
 
 
 def watchdog_seconds():
@@ -1070,6 +1076,8 @@ def finalize_sdk(run_dir, meta, sup, stopped, timed_out, lost, post_tree):
         summary["undo_cmd"] = apply_cmd(top, diff_file, reverse=True)
     if meta.get("session"):
         summary.update(finish_session(meta, summary, a, a["premium_total"]))
+    # The supervisor closed the channel at run end; a lost supervisor's requests are answered here.
+    control.close(run_dir)
     write_json_atomic(os.path.join(run_dir, "summary.json"), summary)
     return summary
 
@@ -1861,6 +1869,105 @@ def cmd_stop(args):
     st = current_state(run_dir)
     emit({"run_id": args.run, "state": st["state"]})
     return EXIT_RUNNING if st["state"] in ACTIVE else EXIT_OK
+
+
+# --- control: send, interrupt (plan §1 Control channel) ------------------------------------------------------------
+
+def read_message(path):
+    """The message of --prompt-file; a given but empty or unreadable path is a usage error, never "no message"."""
+    if path == "-":
+        text = sys.stdin.read()
+    else:
+        try:
+            with open(path) as f:
+                text = f.read()
+        except (OSError, ValueError) as e:
+            raise UsageError(f"--prompt-file {path!r}: {e.strerror if isinstance(e, OSError) else e}") from None
+    if not text.strip():
+        raise UsageError("the message is empty")
+    return text
+
+
+def control_command(args, payload):
+    """Deliver one request to the run's supervisor; (reply, state). The receipt comes first, so a retry after the run
+    ended still gets its stored reply (R3-15). Exit 3 for a run that is not active; EXIT_INTERNAL after no reply."""
+    rid = args.request_id if args.request_id is not None else uuid.uuid4().hex
+    if not control.REQUEST_ID.fullmatch(rid):
+        raise UsageError("--request-id takes 1 to 64 of A-Z a-z 0-9 . _ -")
+    rdir = run_path(args.run)
+    meta = read_json(os.path.join(rdir, "run.json")) or {}
+    if unknown_format(meta):
+        raise UsageError(f"run {args.run} was {unknown_format(meta)}")
+    if meta and meta.get("engine", "cli") != "sdk":
+        raise UsageError(f"run {args.run} ran on the CLI engine: {args.command} needs an SDK-engine run")
+    request = dict(payload, request_id=rid, at=control.stamp())
+    digest = control.request_hash(request)
+    summary = os.path.join(rdir, "summary.json")
+    try:
+        got = control.outcome(rdir, rid, digest)
+        if got is None:
+            if current_state(rdir)["state"] in ACTIVE:
+                control.submit(rdir, request)
+                got = control.await_reply(rdir, rid, digest, control_timeout(), lambda: os.path.exists(summary))
+            else:
+                got = control.outcome(rdir, rid, digest) or ("ended", None)
+    except control.Mismatch:
+        raise UsageError(f"request id {rid} was used for another request") from None
+    state = current_state(rdir)["state"]
+    if got is None and state in ACTIVE:
+        raise NoReply(rid, state)
+    if got is None or got[0] != "reply":
+        raise UsageError(f"run {args.run} is not active (state {state})")
+    return rid, got[1], state
+
+
+class NoReply(Exception):
+    def __init__(self, rid, state):
+        super().__init__(rid)
+        self.rid, self.state = rid, state
+
+
+def control_exit(out, reply):
+    if reply.get("accepted", True):
+        emit(out)
+        return EXIT_OK
+    reason = reply.get("reason")
+    error = f"not accepted: {reason}" + (f" ({reply['error']})" if reply.get("error") else "")
+    emit(dict(out, reason=reason, error=error, kind="usage" if reason != "error" else "internal"))
+    return EXIT_INTERNAL if reason == "error" else EXIT_USAGE
+
+
+def control_no_reply(args, e):
+    emit({"run_id": args.run, "request_id": e.rid, "state": e.state, "kind": "internal",
+          "error": f"the run's supervisor did not reply within {control_timeout():g} s; retry with "
+                   f"--request-id {e.rid}"})
+    return EXIT_INTERNAL
+
+
+def cmd_send(args):
+    if args.prompt_file is None:
+        raise UsageError("--prompt-file F or --prompt-file - is required")
+    payload = {"type": "send", "mode": args.mode, "prompt": read_message(args.prompt_file)}
+    try:
+        rid, reply, state = control_command(args, payload)
+    except NoReply as e:
+        return control_no_reply(args, e)
+    out = {"run_id": args.run, "request_id": rid, "accepted": bool(reply.get("accepted", True)),
+           "mode": reply.get("mode", args.mode), "message_id": reply.get("message_id"),
+           "queued": reply.get("queued"), "state": state}
+    return control_exit(out, reply)
+
+
+def cmd_interrupt(args):
+    payload = {"type": "interrupt", "mode": None,
+               "prompt": read_message(args.prompt_file) if args.prompt_file is not None else None}
+    try:
+        _, reply, state = control_command(args, payload)
+    except NoReply as e:
+        return control_no_reply(args, e)
+    out = {"run_id": args.run, "interrupted": bool(reply.get("interrupted")),
+           "continues": bool(reply.get("continues")), "state": state}
+    return control_exit(out, reply)
 
 
 def cmd_gc(args):
@@ -3005,6 +3112,7 @@ def sdk_request(run_dir, meta):
             "cwd": meta["copilot_cwd"], "pid_file": os.path.join(run_dir, "runtime.pid"),
             "stderr_log": os.path.join(run_dir, "stderr.log"), "expected": meta["account"], "pin": meta["pin"],
             "events": os.path.join(run_dir, "events.jsonl"), "progress": os.path.join(run_dir, "progress.json"),
+            "run_dir": run_dir,
             "session_id": meta["session_uuid"], "level": o["tools"], "model": o["model"], "effort": o["effort"],
             "long_context": o["long_context"], "subagents": o["subagents"], "allow_shell": o["allow_shell"],
             "deny_shell": o["deny_shell"], "deny_paths": o["deny_paths"], "add_dirs": meta["add_dirs"],
@@ -3183,6 +3291,11 @@ def make_parser():
     p = sub.add_parser("stop"); p.add_argument("run")
     p = sub.add_parser("tail"); p.add_argument("run"); p.add_argument("--since", type=int, default=0)
     p.add_argument("--wait", type=float, default=0)
+    p = sub.add_parser("send"); p.add_argument("run"); p.add_argument("--prompt-file", dest="prompt_file")
+    p.add_argument("--mode", choices=["immediate", "enqueue"], default="immediate")
+    p.add_argument("--request-id", dest="request_id")
+    p = sub.add_parser("interrupt"); p.add_argument("run"); p.add_argument("--prompt-file", dest="prompt_file")
+    p.add_argument("--request-id", dest="request_id")
     p = sub.add_parser("models"); p.add_argument("--refresh", action="store_true")
     p.add_argument("--engine", choices=["cli", "sdk"])
     p = sub.add_parser("gc"); p.add_argument("--older-than", dest="older_than", type=float, default=7)
@@ -3194,7 +3307,8 @@ def make_parser():
 
 
 COMMANDS = {"run": cmd_run, "resume": cmd_resume, "wait": cmd_wait, "result": cmd_result, "status": cmd_status,
-            "stop": cmd_stop, "tail": cmd_tail, "gc": cmd_gc, "models": cmd_models, "doctor": cmd_doctor}
+            "stop": cmd_stop, "tail": cmd_tail, "send": cmd_send, "interrupt": cmd_interrupt, "gc": cmd_gc,
+            "models": cmd_models, "doctor": cmd_doctor}
 
 
 def main(argv=None):
@@ -3208,7 +3322,8 @@ def main(argv=None):
     try:
         args = make_parser().parse_args(argv)
         if not args.command:
-            raise UsageError("a command is required: run, resume, wait, result, status, tail, stop, models, gc, doctor")
+            raise UsageError("a command is required: run, resume, wait, result, status, tail, send, interrupt, "
+                             "stop, models, gc, doctor")
         if args.command == "run" and args.subagents is not None:
             args.subagents = args.subagents == "on"
         if args.command == "doctor" and args.adopt_state:

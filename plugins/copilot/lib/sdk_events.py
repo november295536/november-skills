@@ -19,7 +19,8 @@ DECISION = "copilot_delegate.decision"      # {tool, target, stage, verdict, rea
 USAGE = "copilot_delegate.usage"            # {stage: baseline|idle|followup|abort|end, value: number|null, error}
 SEND = "copilot_delegate.send"              # written before every session.send: {kind, request_id}
 FOLLOWUP = "copilot_delegate.followup"      # {reason[, skipped]}: before the follow-up is sent, or why it was not
-CONTROL = "copilot_delegate.control"        # {request_id (required), type, mode, at, dropped, accepted, continues}
+CONTROL = "copilot_delegate.control"        # {request_id (required), type, mode, at, dropped, accepted, continues,
+#                                              message_id (an accepted immediate send)}
 QUESTION = "copilot_delegate.question"      # {id, text, choices, allow_freeform, deadline, answer, answered_by}
 APPROVAL = "copilot_delegate.approval"      # {id, tool_call_id, tool, target, ..., resolution}
 ENGINE_ERROR = "copilot_delegate.engine_error"  # {reason: a failure_reason or null, message}
@@ -162,9 +163,14 @@ def analyse_sdk(events, tools=None, removed_tools=()):
          "turns": 0, "sent": False, "warnings": []}
     starts, denied_ids = {}, {}  # denied_ids: tool_call_id -> entry
     queued, settled = {}, set()  # queued: request_id -> mode, owed a result; settled: ids sent or dropped
+    steered, confirmed = {}, set()  # request_id -> message id of an immediate send; ids seen as user.message
     samples, interrupts = [], []
     last_msg = last_accepted = last_tool = -1
     usage_flags, ends, unreadable = [], [], 0  # ends: (index, aborted) for session.idle and abort
+    # A message whose session.send failed (its control record says not accepted) was never delivered.
+    refused = {(e.get("data") or {}).get("request_id") for e in events
+               if e.get("type") == CONTROL and isinstance(e.get("data"), dict) and e["data"].get("accepted") is False}
+    refused.discard(None)
 
     for i, e in enumerate(events):
         t, d, main = e.get("type"), e.get("data"), not e.get("agentId")
@@ -173,10 +179,13 @@ def analyse_sdk(events, tools=None, removed_tools=()):
         if t == "user.message" and main:
             a["sent"] = True
             last_accepted = i
+            confirmed.add(d.get("messageId"))
             # A steering message lands in the running turn: not a new turn and not an answer boundary.
             if d.get("delivery") != "steering":
                 last_msg = i
                 a["turns"] += 1
+        elif t == SEND and d.get("request_id") in refused:
+            pass
         elif t == SEND:
             a["sent"] = True
             last_accepted = i
@@ -256,7 +265,7 @@ def analyse_sdk(events, tools=None, removed_tools=()):
             ends.append((i, True))
         elif t == USAGE:
             samples.append(d)
-        elif t == CONTROL and d.get("request_id") is not None:
+        elif t == CONTROL and d.get("request_id") is not None and d["request_id"] not in refused:
             rid = d["request_id"]
             if rid in settled and not d.get("dropped") and any(c.get("request_id") == rid for c in a["control"]):
                 continue  # a replayed acceptance of a sent or dropped request: a retry, not news
@@ -266,7 +275,10 @@ def analyse_sdk(events, tools=None, removed_tools=()):
             # An accepted message is owed a result until it is sent (a later SEND) or dropped.
             if d.get("dropped"):
                 queued.pop(rid, None)
+                steered.pop(rid, None)
                 settled.add(rid)
+            elif d.get("mode") == "immediate" and d.get("message_id"):
+                steered[rid] = d["message_id"]  # owed until its user.message (V5)
             elif d.get("type") == "send" and d.get("accepted", True) and rid not in settled:
                 queued[rid] = d.get("mode")  # a record written after its SEND is listed but owes nothing
         elif t == QUESTION:
@@ -277,7 +289,8 @@ def analyse_sdk(events, tools=None, removed_tools=()):
     for s in starts.values():
         if s.get("toolName") == "bash":
             a["commands"].append({"command": tool_target(s.get("arguments")), "exit": None, "ran": None})
-    a["has_result"] = not queued and last_accepted >= 0 and any(i > last_accepted and not ab for i, ab in ends)
+    owed = queued or set(steered.values()) - confirmed
+    a["has_result"] = not owed and last_accepted >= 0 and any(i > last_accepted and not ab for i, ab in ends)
     # The aborted turn's idle can arrive after the interrupt's continuation message: the last end decides.
     after = [ab for i, ab in ends if i > last_msg]
     a["aborted"] = bool(after) and after[-1]

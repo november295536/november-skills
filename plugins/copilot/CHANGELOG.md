@@ -3,6 +3,25 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 0.9.0
+
+SDK engine, phase 8: the control channel, `send` and `interrupt` on `--engine sdk`. The CLI engine stays the default
+and is unchanged.
+
+- New `send RUN_ID --prompt-file F [--mode immediate|enqueue] [--request-id ID]`: `immediate` (the default) steers
+  the message into the running turn (or runs it as a turn of its own when the session is idle); `enqueue` runs it as
+  the next turn once the current one is idle. Prints `{run_id, request_id, accepted, mode, message_id, queued,
+  state}`.
+- New `interrupt RUN_ID [--prompt-file F] [--request-id ID]`: aborts the running turn. With a message the run
+  continues with it; without one it ends `aborted` / `interrupted` with the conversation saved, and `resume` or the
+  session's next turn continues it. Queued messages are dropped and listed in `summary.control` with
+  `dropped: true`, also on `stop`.
+- A request id (1–64 of `A-Z a-z 0-9 . _ -`) makes a retry safe: the same request gets the stored reply, also after
+  the run ended; another request under a used id exits 3. Exit 3 for a run that is not active, a CLI-engine run or
+  an empty message; exit 1 when the run's supervisor does not reply within 15 s.
+- A run ends only once every message sent to it has been confirmed by the runtime and answered.
+- Still not on the SDK engine (exit 3): `--tools auto` (0.10.0).
+
 ## 0.8.0
 
 SDK engine, phase 7: live progress on `--engine sdk`. The CLI engine stays the default and is unchanged.

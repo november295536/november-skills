@@ -408,10 +408,12 @@ not kept beside the new text.
 - **Queue:** `send --mode enqueue` goes into a FIFO owned by the supervisor (needed for schema re-apply and
   `status`), sent with a plain `session.send` when the session goes idle. `send --mode immediate` calls
   `session.send(prompt, mode="immediate")`. A run ends when the session is idle, the FIFO is empty, and every
-  accepted message has been confirmed. **Verify in phase 8** (V5) which event confirms an `immediate` message
-  (`user.message` or `pending_messages.modified`) and what happens when one lands at turn end; the run-end rule
-  uses that event. On `stop` or `interrupt`, queued FIFO items are dropped and listed in `summary.control` with
-  `dropped: true`.
+  accepted message has been confirmed. Phase 8 (V5, live): the main agent's `user.message` carrying the
+  `messageId` that `session.send` returned confirms a message (`delivery: "steering"` when it lands in the running
+  turn); `pending_messages.modified` has an empty payload and names no message. An `immediate` message that lands
+  after the turn's idle runs as a turn of its own (`delivery: "idle"`) with its own idle, so the run-end rule waits
+  for every message sent (ours included) to be confirmed and for an idle after that. On `stop` or `interrupt`,
+  queued FIFO items are dropped and listed in `summary.control` with `dropped: true`.
 - **`stop` vs `interrupt`:** `stop` is unchanged. `interrupt` calls `session.abort()`; with `--prompt-file` the
   run continues with that message, without it the run ends `aborted` / `interrupted` with the conversation saved
   (X4). Both first resolve any pending question (timeout answer) and pending approval (deny). On `stop` and
@@ -1250,7 +1252,7 @@ has only a local bare remote, whose refs are checked after the run (R3-17).
 | 5 | 0.6.0 | Follow-up, sessions, resume | resume (with `clear_resume_escalation`), follow-up, usage samples | `Sessions`, `Followups`, `Resumes` on the SDK engine; options re-supplied (the resume payload has `context_tier` only with `--long-context`, R5-14); resume of a CLI-engine conversation; no history replay into the answer | Both engines pass the three classes. Verify: the mode results on resume (§1 Migration), usage samples on resume and with subagents, the follow-up's baseline and delta, session adoption (R4-09) | **1.3**: two `--session` turns; `resume` of a CLI-engine run; usage samples; one subagent run |
 | 6 | 0.7.0 | Isolate, sandbox, gc, watchdog, leftovers | `SandboxConfig`, `build_settings`, gc constants | `Pruning`, `Gc`, `Watchdog`, `Leftovers`, `test_snapshot.py` on the SDK engine; mixed-state gc | Whole suite green on both engines | **1.0**: `--isolate` + `apply_cmd`; `--sandbox --deny-path`; `--policy read-shell --tools read` with `--deny-path` |
 | 7 | 0.8.0 | Live progress | `lib/sdk_events.py`, `cmd_status`, `cmd_tail` | progress phases; `tail --since`/`--wait`; no deltas in `events.jsonl` | `status RUN_ID` shows the current tool within 1 s in the fake | 0.3 |
-| 8 | 0.9.0 | Control channel, `send`, `interrupt` | `lib/control.py`, inbox poll, FIFO, abort, `cmd_send`, `cmd_interrupt` | immediate and enqueue; request-id retry; `closed` → 3; a request accepted while the run closes (receipt written, then `closed`) returns its reply, not 3 (interleaving test, R5-13); dead supervisor → 1; interrupt with and without a prompt; send racing the end of a turn; stop during a queued turn (dropped items); an `interrupt --prompt-file` continuation that errors before its idle (today `analyse_sdk` gives `aborted`; decide once V5 gives the event order) | Run-end rule holds in every race test. Verify: V5 | **1.7**: steering (V5, records `pending_messages.modified`); enqueue; interrupt and continue; interrupt, then `resume` |
+| 8 | 0.9.0 | Control channel, `send`, `interrupt` | `lib/control.py`, inbox poll, FIFO, abort, `cmd_send`, `cmd_interrupt` | immediate and enqueue; request-id retry; `closed` → 3; a request accepted while the run closes (receipt written, then `closed`) returns its reply, not 3 (interleaving test, R5-13); dead supervisor → 1; interrupt with and without a prompt; send racing the end of a turn; stop during a queued turn (dropped items); an `interrupt --prompt-file` continuation that errors before its idle (decided in phase 8: `failed` / `copilot_error`; §5 Phase 8 outcomes) | Run-end rule holds in every race test. Verify: V5 | **1.7**: steering (V5, records `pending_messages.modified`); enqueue; interrupt and continue; interrupt, then `resume` |
 | 9 | 0.10.0 | Caller decisions and `auto` | user-input handler, approvals in `Policy`, `cmd_answer`, `cmd_approve`, `cmd_deny`, `ACTIVE`/`WAITABLE`, `--ask`, `--ask-timeout`, `--approval-timeout`, `--tools auto` (assisted mode); the legacy `edit` → `auto` resume mapping and `resume --tools` narrowing (R3-09) | answer by text and choice; invalid choice → 3; ask timeout; approval approve / deny / timeout / late answer / several pending / bare `approve` → 3 after a sole pending approval was replaced / stop while waiting / deadline first / `status` responsive while pending; `wait` returns both waiting states; judge statuses mapped; hook-kind request with assessment; an invocation without the assessment key → `waiting_approval` (R4-04); a reused verdict only for the same id, operation class and normalised target (R4-05, R5-11); what the caller sees for `excluded` and `failed` (R5-09); `write_bash` input with a deny rule, at each level (R5-08); a late `approve` after the deadline with a fake clock → timeout, exit 3 (R5-12); a question and an approval pending together, in both arrival and both resolution orders (`pending_kinds`, state precedence; R7-12); the caller round-trip for `cat` of a file in a git grant (R7-13); a v1 `tools: edit` record resumes at `auto` with a warning and with `--tools read` at `read`, `resume --tools all` on an `auto` record → 3 | `waiting_input` and `waiting_approval` visible in `wait`, `status`, `result`. Verify: V12, the typed-request list, `write_bash` arguments, both requests and ids per call, judge billing, whether a read in an `--add-dir` directory at `auto` produces a request (R4-10) | **2.7**: ask round trip (V12); `read` undecided call approved and denied by the caller; approval timeout; `auto` judge approve, `requireApproval` → caller; auto-approved shell call reviewed via hook `ask`; a handler record for every tool whose policy depends on one, and the expected hook and child-request coverage for the documented exceptions (`task`, reads in `--add-dir` directories) (R5-15); judge billing; caller approvals per `read` run logged (UD-4) |
 | 10 | 0.11.0 | Structured output and context control | `--schema`, `--system-file`, `--instructions-dir`; `session_options`; `finalize` | schema subset → 3; non-JSON and wrong-shape answers → `schema_mismatch`; schema on every non-immediate turn; options re-supplied on resume | Summary fields present | **1.0** |
 | 11 | 1.0.0 | Switch the default engine (parity changes X1–X5, X8–X11) | default `sdk`; `--tools edit` → 3; `hooks/hooks.json` shipped; `policies/read-shell.json` → `tools: read`; `SKILL.md`; `docs/upgrade-checklist.md` (G5); design doc; changelog lists every parity change | read-shell policy end to end on the fake; AC-C1 vectors | **Pre-default gate:** suite green; `smoke.py --all` green; every MUST except AC-I10 checked off; rule 6 rehearsal passes; cutover and rollback rehearsed in a scratch config directory | **≈ 10**: `smoke --all` (≈ 6) + one `auto` run per vendor family (Claude, GPT, Gemini, Grok), each with one native write (R2-24), and one `read` run per vendor family (GPT, Gemini, Claude, Grok; R7-17) that searches and reads files (R6-01) + rehearsal resume; caller approvals per `read` run logged (UD-4) |
@@ -1539,6 +1541,57 @@ phase 4b.
   `tail --since`/`--wait`, deltas only in progress, refusals); the throttle's held-back write is checked on the
   recorder itself in `tests/test_sdk_engine_runs.py` (`ProgressThrottle`). The fake runtime gained an `until`
   step (a test's gate file).
+
+**Phase 8 outcomes (0.9.0; live on runtime 1.0.122, macOS, SDK 2.0.9, `claude-haiku-4.5`, `--subagents off`):**
+
+- **V5 (which event confirms a message):** every `session.send` returns a `messageId`, and the main agent's
+  `user.message` with that `messageId` confirms it: `delivery: "steering"` for an `immediate` message that lands in
+  the running turn (live: sent while `bash` ran, it appeared at the next model call and the turn ended with one
+  `session.idle`; the answer carried the requested word), `"idle"` for a message that starts a turn, `"queued"` for
+  the runtime's own enqueue. An `immediate` message sent once the session is idle runs as a turn of its own with its
+  own idle. `pending_messages.modified` fires on every change of the runtime's queue with an empty payload, so it
+  cannot confirm a given message. On `session.abort()` the runtime emits `abort` (`reason: "user_initiated"`),
+  `agent.interrupted` and `session.idle` with `aborted: true` within milliseconds, before or as `abort()` returns.
+- **Run-end rule:** the supervisor ends the run only when no main-agent turn is in flight (the last main
+  `user.message` has been followed by a main `session.idle`), no `session.send` is in flight, no request is being
+  handled, every message it sent has been confirmed, and the FIFO is empty. It then stops admitting requests in the
+  same step (no await between the check and the close), answers what is left (`run ended`), writes the receipts and
+  then `control/closed`. `analyse_sdk` applies the same rule to a lost supervisor's run: an accepted `immediate`
+  request's control record carries its `message_id`, and the run has no result until that message's
+  `user.message` appears; a request whose `session.send` failed (`accepted: false`) owes nothing and is not listed in
+  `summary.control`.
+- **Interrupt:** the supervisor drops the FIFO (each item recorded `dropped: true`), samples usage (`abort`), calls
+  `session.abort()` (5 s), and when a turn was in flight waits up to 5 s for its aborted idle, so the continuation's
+  `user.message` follows that idle unless the idle is more than 5 s late; only then it records the interrupt and, with a message, sends it as a
+  plain `session.send`. An `immediate` message still unconfirmed at the interrupt is recorded `dropped: true`.
+  Without a message the run ends `aborted` / `interrupted` at once, also when `abort()` times out or the turn
+  never goes idle; an `abort()` that fails leaves the run going and taking requests (the interrupt exits 1). A stop
+  is checked again before a queued message is sent, and the control state after the follow-up's usage sample: a
+  message or an interrupt that arrived meanwhile goes first, and the follow-up is not sent. A continuation that
+  fails before its idle (a `session.error`, or the runtime exiting) ends `failed` / `copilot_error`: under this
+  order the aborted idle precedes the continuation's message and no longer marks the run aborted. Live: the interrupt replied in 0.6 s and
+  the continuation's answer ended the run 6 s later, well before the `sleep 40` it cut; an interrupt without a
+  message ended `aborted` / `interrupted`, a retry of it after the end returned the stored reply with exit 0, and
+  `resume` continued the conversation and named the interrupted command.
+- **Replies:** `send` prints `{run_id, request_id, accepted, mode, message_id, queued, state}`; `message_id` is the
+  runtime's id for an `immediate` message and `null` for an `enqueue` one (it has not been sent yet), and `queued` is
+  the number of messages in the FIFO after the request. A refused request (`run ended`, `protocol`) adds `reason`
+  and `error` and exits 3; a `session.send` that failed adds `reason: "error"` and exits 1. Without `--request-id`
+  the command makes one; when the supervisor does not reply within 15 s (exit 1) the error names it for the retry.
+  A request is written only to an active SDK-engine run; for a run that has ended (a supervisor that died is
+  settled as lost first) the command exits 3 unless a receipt for the same request exists. "Dead supervisor → 1" in
+  the phase row is read as a supervisor that is alive but does not answer (tested by stopping it with `SIGSTOP`); a
+  killed one gives exit 3 with the run `failed` / `supervisor_lost`.
+- **Not in this phase:** resolving a pending question or approval before `stop` or `interrupt` (phase 9; until then
+  an undecided call is denied at once, so none is ever pending), and `response_schema` on enqueue and continuation
+  turns (phase 10).
+- **Test locations:** `tests/test_sdk_control.py` (`SdkControl`: steering, enqueue, an `immediate` message landing
+  after the idle, stop during a queued turn, interrupt with and without a message and `resume`, a continuation that
+  fails, a supervisor that does not reply, a killed one, a `protocol` refusal), `tests/test_control.py` (the protocol
+  and the commands' checks, the receipt re-check after `closed`, R5-13), `tests/test_sdk_events.py` (owed
+  `immediate` messages, failed sends, the failed continuation). The fake runtime steers an `immediate` message sent
+  during a turn in at its next step, runs any other one afterwards, and with `steer_after_idle` lets one land after
+  the idle.
 
 ## 6. Documented parity changes
 

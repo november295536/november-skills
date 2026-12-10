@@ -42,6 +42,15 @@ pid, session) and every request to scenario["record"], and answers from the scen
       {"exit": CODE}                    the runtime crashes
       {"no_idle": true}                 the turn never ends
     and the turn then emits session.idle. Every hook and permission answer is recorded as {"answer": ...}.
+  abort                     "ignored": session.abort is answered but the turn goes on; "error": it fails
+  steer_after_idle          seconds: an immediate message still pending when the turn's steps are done is not
+                            steered into it but runs as a turn of its own after its idle, this much later (a
+                            message landing at turn end); without it, it is steered in before the idle
+
+Like the pinned runtime (phase 8, V5), a message sent while a turn runs is answered at once: an immediate one is
+steered into the turn at its next step (a user.message with delivery "steering"), any other runs as its own turn
+afterwards (delivery "queued"); one sent while idle starts a turn (delivery "idle"). Each user.message carries the
+messageId session.send returned. An abort drops the steering messages still pending.
 
 Like the pinned runtime, the session's state directory COPILOT_HOME/session-state/<id>/ appears on create, and its
 events.jsonl (here one {"prompt"} line per message) on the first send."""
@@ -120,6 +129,9 @@ class Fake:
         self.abort = False
         self.mode = None
         self.sends = 0
+        self.sent = None  # (messageId, prompt, mode) of the last session.send
+        self.steers = []  # immediate messages sent during a turn, not yet steered in
+        self.queued = []  # other messages sent during a turn
 
     def record(self, entry):
         with open(self.sc["record"], "a") as f:
@@ -225,9 +237,12 @@ class Fake:
                     "sessionStartTime": stamp(),
                     "codeChanges": {"linesAdded": 0, "linesRemoved": 0, "filesModifiedCount": 0, "filesModified": []}}
         if method == "session.send":
-            return {"messageId": str(uuid.uuid4())}
+            self.sent = (str(uuid.uuid4()), params.get("prompt", ""), params.get("mode"))
+            return {"messageId": self.sent[0]}
         if method == "session.abort":
-            self.abort = True
+            if sc.get("abort") == "error":
+                raise LookupError("abort failed")
+            self.abort = sc.get("abort") != "ignored"
             return {"success": True}
         if method == "session.detach":
             return {"success": True}
@@ -303,18 +318,39 @@ class Fake:
             done["shellExecution"] = {"exitCode": 0}
         self.event("tool.execution_complete", done)
 
-    def turn(self, prompt):
+    def steer(self):
+        """Steer the pending immediate messages into the running turn."""
+        while self.steers:
+            mid, prompt = self.steers.pop(0)
+            self.event("pending_messages.modified", {})
+            self.event("user.message", {"content": prompt, "source": "user", "delivery": "steering",
+                                        "messageId": mid})
+
+    def turn(self, prompt, mid, delivery="idle"):
+        self.run_turn(prompt, mid, delivery)
+        while self.steers or self.queued:
+            if self.steers:
+                if "steer_after_idle" in self.sc:
+                    self.serve_until(lambda m: False, until=time.time() + self.sc["steer_after_idle"])
+                mid, prompt = self.steers.pop(0)
+                self.run_turn(prompt, mid, "idle")
+            else:
+                mid, prompt = self.queued.pop(0)
+                self.run_turn(prompt, mid, "queued")
+
+    def run_turn(self, prompt, mid, delivery):
         self.abort = False
         with open(os.path.join(self.state_dir(self.session), "events.jsonl"), "a") as f:
             f.write(json.dumps({"prompt": prompt}) + "\n")
         turns = self.sc.get("turns") or [self.sc.get("turn", DEFAULT_TURN)]
         steps = turns[min(self.sends, len(turns) - 1)]
         self.sends += 1
-        self.event("user.message", {"content": prompt, "source": "user"})
+        self.event("user.message", {"content": prompt, "source": "user", "delivery": delivery, "messageId": mid})
         try:
             for step in steps:
                 if self.abort:
                     raise Aborted
+                self.steer()
                 if "event" in step:
                     e = dict(step["event"])
                     self.event(e.pop("type"), e.pop("data", {}), _record=True, **e)
@@ -351,8 +387,12 @@ class Fake:
                     os._exit(step["exit"])
                 elif step.get("no_idle"):
                     return
+            if "steer_after_idle" not in self.sc:
+                self.steer()
         except Aborted:
+            self.steers.clear()
             self.event("abort", {"reason": "user initiated"})
+            self.event("pending_messages.modified", {})
             self.event("session.idle", {"aborted": True}, ephemeral=True)
             return
         self.event("session.idle", {}, ephemeral=True)
@@ -411,8 +451,15 @@ class Fake:
         except LookupError as e:
             self.send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32603, "message": str(e)}})
             return
-        if method == "session.send" and turn:
-            self.turn((msg.get("params") or {}).get("prompt", ""))
+        if method == "session.send":
+            mid, prompt, mode = self.sent
+            if turn:
+                self.turn(prompt, mid)
+            elif mode == "immediate":
+                self.steers.append((mid, prompt))
+                self.event("pending_messages.modified", {})
+            else:
+                self.queued.append((mid, prompt))
 
 
 def main(scenario_path):

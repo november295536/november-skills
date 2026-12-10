@@ -156,10 +156,15 @@ def followup_halt(arg):
     async def sample(session, rec, stage, gt=None):
         calls.append(["sample", stage])
 
-    async def turn(session, rec, state, stage, prompt, kind, gt):
-        calls.append(["turn", kind])
+    class Ctl:
+        ending, fifo = False, ()
+        quiet = staticmethod(lambda: True)
 
-    sdk_engine.sample, sdk_engine.turn = sample, turn
+        @staticmethod
+        async def send(prompt, kind, rid=None, mode=None):
+            calls.append(["turn", kind])
+
+    sdk_engine.sample = sample
     out = []
     for case in arg["cases"]:
         calls.clear()
@@ -179,11 +184,74 @@ def followup_halt(arg):
             stop_wanted = staticmethod(lambda: case["stop"])
 
         try:
-            asyncio.run(sdk_engine.followup(None, Rec(), {}, ["x"], req, Host(), 1))
+            asyncio.run(sdk_engine.followup(Ctl(), None, Rec(), ["x"], req, Host()))
             halt = None
         except sdk_engine.Halt as e:
             halt = str(e)
         out.append({"halt": halt, "calls": list(calls)})
+    return out
+
+
+def converse_races(arg):
+    """sdk_engine.converse with control state changing during a usage sample: a stop before a queued turn starts,
+    and an enqueue or an interrupt while the follow-up's sample runs. Which sends and records follow."""
+    import collections
+    out = {}
+    for case in ("stop_before_queued", "enqueue_during_followup", "interrupt_during_followup"):
+        calls, flags = [], {"stop": False, "checks": 0}
+
+        class Ctl:
+            fifo = collections.deque([("q1", "queued")] if case == "stop_before_queued" else [])
+            ending = False
+
+            async def settled(self):
+                return
+
+            def quiet(self):
+                return True
+
+            def pop(self):
+                return self.fifo.popleft()
+
+            async def send(self, prompt, kind, rid=None, mode=None):
+                calls.append(["send", kind])
+
+            def finish(self):  # as Control.finish
+                return not (self.fifo or self.ending)
+
+        ctl = Ctl()
+
+        async def sample(session, rec, stage, gt=None):
+            calls.append(["sample", stage])
+            if case == "stop_before_queued" and stage == "idle":
+                flags["stop"] = True
+            elif case == "enqueue_during_followup" and stage == "followup":
+                ctl.fifo.append(("q1", "queued"))
+            elif case == "interrupt_during_followup" and stage == "followup":
+                ctl.ending = True
+
+        class Rec:
+            @staticmethod
+            def own(kind, data):
+                calls.append(["own", kind])
+
+        class Host:
+            stop_wanted = staticmethod(lambda: flags["stop"])
+
+            @staticmethod
+            def followup_check():
+                flags["checks"] += 1
+                return "send" if flags["checks"] == 1 else None
+
+        sdk_engine.sample = sample
+        req = {"deadline": time.time() + 3600, "followup_min": 0, "followup_prompt": "p",
+               "followup": case != "stop_before_queued"}
+        try:
+            asyncio.run(sdk_engine.converse(ctl, None, Rec(), ["x"], req, Host()))
+            halt = None
+        except sdk_engine.Halt as e:
+            halt = str(e)
+        out[case] = {"halt": halt, "calls": calls, "fifo": len(ctl.fifo)}
     return out
 
 
@@ -228,7 +296,7 @@ def progress(arg):
 
 CHECKS = {"hooks": lambda a: asyncio.run(hooks(a)), "recorder": recorder, "parse": parse,
           "options": lambda a: asyncio.run(options(a)), "supervise_hook": supervise_hook,
-          "followup_halt": followup_halt, "progress": progress}
+          "followup_halt": followup_halt, "converse_races": converse_races, "progress": progress}
 
 if __name__ == "__main__":
     print(json.dumps(CHECKS[sys.argv[2]](json.load(sys.stdin)), default=str))
