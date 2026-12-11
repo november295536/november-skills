@@ -7,6 +7,12 @@ One heading per release. Every pull request that changes `plugins/copilot/` bump
 
 Fixes from a real multi-run review batch, where several runs were hard to supervise.
 
+- `read` with a shell (`--policy read-shell`) runs local commands and shell grammar without asking: loops,
+  subshells, `VAR=val` prefixes, `awk`, `sed`, `python3 -c` without network code, reads outside the cwd. The sandbox
+  already blocks local writes, so only commands that can reach a remote service are gated: known remote mutations
+  (now also `curl`/`wget` with a body or a write method, `git send-email`, `helm upgrade`, …) are denied wherever they
+  appear (inside `sh -c`, `$(…)`, `xargs`, loops), and other remote-capable commands, scripts and task runners come
+  to you.
 - The default level is now `auto` (it was `all`): a run without `--tools` or a policy level gets the judge and your
   approvals instead of every permission. A `--session` turn without `--tools` keeps its last turn's level, `resume`
   keeps the recorded level, and the CLI engine (no `auto`) keeps `all` as its default. Pass `--tools all` for the

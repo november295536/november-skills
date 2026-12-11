@@ -240,7 +240,7 @@ class Approvals(DecisionEnv):
                           "command": "curl https://example.com", "stage": "rule", "judge": None, "agent_id": None})
         self.assertEqual(set(a), {"id", "tool_call_id", "tool", "target", "command", "detail", "agent_id", "stage",
                                   "rule_reason", "judge", "deadline"})
-        self.assertIn("not a known read", a["rule_reason"])
+        self.assertIn("can reach a remote service", a["rule_reason"])
         code, r = self.cli("approve", rid)
         self.assertEqual((code, r["kind"]), (3, "usage"), r)  # --id is required
         code, r = self.cli("approve", rid, "--id", "a1")
@@ -492,7 +492,7 @@ class Supervising(DecisionEnv):
         self.assertEqual({k: approval[k] for k in ("run_id", "model", "id", "tool", "command")},
                          {"run_id": aid, "model": "m1", "id": "a1", "tool": "bash",
                           "command": "curl https://a.example"})
-        self.assertIn("not a known read", approval["rule_reason"])
+        self.assertIn("can reach a remote service", approval["rule_reason"])
         self.assertTrue(question["deadline"].endswith("Z") and approval["deadline"].endswith("Z"))
         # The first run that waits for the caller comes back, with every run's state.
         t0 = time.monotonic()
@@ -877,8 +877,8 @@ def stamp_s(stamp):
 
 class ReadShellPolicy(DecisionEnv):
     """X5, AC-C1 on the fake: `--policy read-shell` is `read` with a shell, offers no write tool, runs in the read
-    sandbox, and sends every write vector the rules do not approve to the caller, a subagent's included. That the OS
-    sandbox then refuses the writes is checked live (smoke.py read_barrier)."""
+    sandbox, and approves every local write vector by rule, a subagent's included: the OS sandbox refuses the writes,
+    which is checked live (smoke.py read_barrier)."""
 
     VECTORS = ["echo hi > out.txt", "echo hi>out2.txt", "echo hi >> a.txt", "sh -c 'touch x'", "bash -c 'rm a.txt'",
                "rm a.txt", "touch x", "python3 -c \"open('x','w')\""]
@@ -908,12 +908,10 @@ class ReadShellPolicy(DecisionEnv):
         self.assertEqual((sb["enabled"], sb["allowBypass"], fs["readwritePaths"]),
                          (True, False, [os.path.join(s["run_dir"], "tmp")]))
         self.assertIn(repo, fs["readonlyPaths"])
-        # Only the plain redirections into the repository are rule-approved (the sandbox refuses them live).
+        # Local commands: rule-approved, the sandbox refuses the writes live.
         rule = [d["tool_call_id"] for d in s["auto_decisions"] if d["stage"] == "rule" and d["verdict"] == "approve"]
-        self.assertEqual(rule, ["t0", "t1", "t2"])
-        self.assertEqual([a["tool_call_id"] for a in seen], [f"t{i}" for i in range(3, len(vectors))] + ["s1"])
-        self.assertEqual(seen[-1]["agent_id"], "sub-1")
-        self.assertEqual(sorted(d["target"] for d in s["denied"]), sorted([*vectors[3:], "rm a.txt"]))
+        self.assertEqual(rule, [f"t{i}" for i in range(len(vectors))] + ["s1"])
+        self.assertEqual((seen, s["denied"]), ([], []))
 
 
 if __name__ == "__main__":

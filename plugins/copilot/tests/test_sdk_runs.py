@@ -501,10 +501,10 @@ class Decisions(SdkRunEnv):
             t3 = [a["result"]["feedback"] for a in answers
                   if "permission" in a and a["permission"].get("toolCallId") == "t3"]
             self.assertTrue(t3 and all("No approval from the caller" in f for f in t3), (auto, t3))
-        # The routes really differ: (b) sends the typed request, (a) approves without one.
-        self.assertEqual((typed[False], typed[True]), (["t1"], []))
+        # The routes really differ: (b) sends the typed requests, (a) approves without them.
+        self.assertEqual((typed[False], typed[True]), (["t1", "t4"], []))
         self.assertEqual(seen[0], seen[1])
-        self.assertEqual(seen[0], ({"t1": "ran", "t2": "denied", "t3": "denied", "t4": "denied"}, ["t1"]))
+        self.assertEqual(seen[0], ({"t1": "ran", "t2": "denied", "t3": "denied", "t4": "ran"}, ["t1", "t4"]))
 
     def test_a_sandbox_bypass_request_is_rejected(self):
         # V13 through the pinned SDK: the flag survives to_dict into the policy, which rejects it.

@@ -1780,12 +1780,19 @@ phase 4b.
 - 1.2.0 renames the skill to `delegate` (`/delegate`, or `/copilot:delegate` when another skill holds the name);
   the plugin is still `copilot`.
 
-**1.3.0: field-feedback fixes (2026-12-11).** A six-run read-shell review batch left its caller scripting the
-supervision of several runs. Changes:
+**1.3.0: field-feedback fixes (2026-12-11).** A six-run read-shell review batch stalled on approvals for local
+commands and left its caller scripting the supervision of several runs. Changes:
 
 - CLI: `wait --any RUN_ID… [SECONDS]` returns the first run that ends or waits, with `runs`; `pending` lists every
   open question and approval; an active run's `status`/`result` carry `model` and `effort`.
 - `tf-readonly validate` names a missing `terraform init`, and the read-shell brief line says so.
+- `read` gates only commands that can reach a remote service: a permissive extractor finds every simple command
+  (compounds, substitutions, heredocs, wrappers) and each is classified; local commands run, known remote mutations
+  are denied, other remote-capable commands go to the caller (AC-C17; AC-C2, C3 and C5 amended). An extraction
+  differential checks the extractor against `/bin/bash`.
+- The built-in `--tools` default is `auto`; a `--session` turn keeps its last level, the CLI engine keeps `all`.
+- At `auto`, file reads inside the run's roots (the `--isolate` clone included) are approved by rule: the judge took
+  the clone under the state directory for a path outside the repository.
 
 ## 6. Documented parity changes
 

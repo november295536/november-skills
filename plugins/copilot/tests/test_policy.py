@@ -92,6 +92,18 @@ def V(cmd, level="read", **kw):
     return pol(level, **kw).decide_shell(T.sub(cmd)).verdict
 
 
+def F(cmd, **kw):
+    """The local flag tables now decide only `--allow-shell` at auto: a flag off the allowlist goes to the judge."""
+    return V(cmd, "auto", allow=[cmd.split()[0]], **kw)
+
+
+def check_flags(test, cases):
+    """(command, verdict the tables gave at read): caller there is judge under F."""
+    for cmd, want in cases:
+        with test.subTest(cmd=cmd):
+            test.assertEqual(F(cmd), "judge" if want == "caller" else want)
+
+
 def parse(cmd):
     return pol().parse(T.sub(cmd))
 
@@ -344,12 +356,15 @@ class RemoteWrite(unittest.TestCase):
                 self.assertEqual(V(cmd), "deny")
 
     def test_neither_read_nor_mutation_goes_to_caller(self):  # R4-06, R5-10, UD-5
-        for cmd in ("gh api graphql -f query=x", "kubectl api-resources", "aws dynamodb query --table-name t",
-                    "aws logs start-query --log-group-name g", "kubectl rollout status d", "kubectl get pods",
+        for cmd in ("gh api graphql -f query=x", "aws dynamodb query --table-name t",
+                    "aws logs start-query --log-group-name g", "kubectl rollout status d",
                     "aws s3api head-object --bucket b --key k", "gh release download v1", "curl https://example.com",
-                    "aws dynamodb execute-statement --statement x", "python3 --version"):
+                    "aws dynamodb execute-statement --statement x"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(V(cmd), "caller")
+        for cmd in ("kubectl api-resources", "kubectl get pods", "python3 --version"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd), "approve")
 
     def test_mentions_are_not_mutations(self):  # R6-08
         for cmd in ('rg "git push"', 'rg "aws s3 cp"', "aws s3 cp s3://b/k -", "rg '/api/v1'"):
@@ -359,6 +374,80 @@ class RemoteWrite(unittest.TestCase):
     def test_per_segment(self):
         self.assertEqual(V("ls; aws s3 ls"), "approve")
         self.assertEqual(V("ls && aws s3 rm s3://b/k"), "deny")
+
+
+FIELD_SHAPES = ["GH_PAGER=cat gh pr view 147 --json files", "python3 -c 'print(open(\"a.txt\").read())'",
+                "awk -F '\"' '/x/ {print NR}' a.txt", 'for f in a.txt b.txt; do nl -ba "$f" | sed -n \'1,5p\'; done',
+                "(cd sub && tf-readonly fmt -check)", "nl -ba a.txt | sed -n '235,375p'",
+                "gh api -X GET repos/o/r/contents/x --jq .content | base64 -d"]
+DENIED = ["git push", "gh pr comment 1 -b x", "gh api -X POST repos/o/r/issues", "gh api repos/o/r/issues -f title=x",
+          "aws s3 rm s3://b/k", "curl -X POST https://x", "curl -d a=b https://x"]
+
+
+class LocalAndRemote(unittest.TestCase):
+    """At read, local commands and shell grammar run; only a command that can reach a remote service is gated."""
+
+    def test_field_shapes_and_compounds(self):
+        for cmd in FIELD_SHAPES + [" && ".join(FIELD_SHAPES), "; ".join(FIELD_SHAPES), " | ".join(FIELD_SHAPES[2:5]),
+                                   f"for d in sub a; do ({FIELD_SHAPES[4]}); done", f"X=1 {FIELD_SHAPES[0]}",
+                                   f"if true; then {FIELD_SHAPES[1]}; fi", f"echo $({FIELD_SHAPES[5]})"]:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd), "approve")
+
+    def test_local_commands(self):
+        for cmd in ("rm -rf x", "sed -i s/a/b/ a.txt", "echo hi > out.txt", "cat ~/.aws/credentials",
+                    "find . -name '*.py' -exec grep -l x {} +", "ls | xargs cat", "while read l; do echo $l; done < a.txt",
+                    "case $x in a) ls;; *) pwd;; esac", "f() { ls; }; f", "[[ -n $x && -f a.txt ]] && cat a.txt",
+                    "python3 <<'EOF'\nimport json\nprint(1)\nEOF", "bash -c 'ls | wc -l'", "timeout 5 cat a.txt",
+                    "git -c color.ui=never log", "git -C sub diff HEAD~1", "git remote -v", "npm ls", "pip list",
+                    "kubectl get pods -n x", "perl -ne 'print' a.txt", "node -e 'require(\"fs\")'", "cat 2>&1 a.txt",
+                    "diff <(git show a:x) <(git show b:x)", "for ((i=0;i<3;i++)); do echo $i; done", "(( x = 1 + 2 ))",
+                    "python3 -m json.tool a.json", "ls # curl -d x https://x", "a=$(git rev-parse HEAD); echo $a",
+                    "trap 'rm -f $tmp' EXIT", "trap - EXIT"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd), "approve")
+
+    def test_known_remote_writes_however_wrapped(self):
+        wraps = ["{}", "for f in a; do {}; done", "({})", "X=1 {}", "echo a | xargs {}", "sh -c '{}'", "echo $({})",
+                 "bash -lc '{}'", "timeout 9 {}", "env A=1 {}", "nice -n 5 {}", "if true; then {}; fi", "{{ ls; {}; }}",
+                 "echo `{}`", "cat <({})", "eval {}", "nohup {} &", "bash <<EOF\n{}\nEOF", "! {}", "time -p {}",
+                 "echo ${{X:-$({})}}", "command {}", "find . -exec {} \\;", "trap '{}' EXIT", "setsid {}"]
+        for cmd in DENIED + ["git -C x push", "git send-email a.patch", "curl -sSd x https://x", "curl -T f https://x",
+                             "wget --post-data=x https://x", "http POST https://x a=b", "helm upgrade r c",
+                             "GIT push", "kubectl delete pod x", "npm publish", "terraform apply", "tofu destroy"]:
+            for w in wraps:
+                text = w.format(cmd) if "'" not in cmd else w.replace("'{}'", '"{}"').format(cmd)
+                with self.subTest(cmd=text):
+                    self.assertEqual(V(text), "deny")
+
+    def test_remote_capable_goes_to_the_caller(self):
+        for cmd in ("python3 -c 'import urllib.request; urllib.request.urlopen(\"https://x\")'", "python3 script.py",
+                    "make", "make test", "just", "npm run build", "pytest", "./x", "bash file.sh", "node file.js",
+                    "curl https://x", "wget https://x", "ssh host", "scp a h:b", "psql -c 'select 1'", "docker ps",
+                    "aws secretsmanager get-secret-value --secret-id x", "gh auth status -t", "$CMD x",
+                    "c=curl; $c https://x", '"$(echo curl)" https://x', "cur''l https://x", "git fetch", "git pull",
+                    "git clone u", "git ls-remote", "git remote update", "git submodule update",
+                    "git -c alias.x='!sh' x", "cat < /dev/tcp/h/80", "cat a.txt | python3", 'bash -c "$X"', 'eval "$X"',
+                    "env -S 'curl https://x'", "python3 -m pytest", "npx tool", "pip install x", "go test ./...",
+                    "curl -G -d q=1 https://x", "terraform plan", "echo 'unbalanced", "node -e 'fetch(\"u\")'",
+                    "perl -e 'system(\"x\")'", "for f in a; do curl https://x; done", "x=$(ssh h ls)",
+                    "flock /tmp/l git status", "parallel echo ::: a", "trap \"$X\" EXIT"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd), "caller")
+
+    def test_extract(self):
+        self.assertEqual([c.argv for c in P.extract("A=1 a x | b 'y z' && (c; { d; }) # e")],
+                         [["a", "x"], ["b", "y z"], ["c"], ["d"]])
+        self.assertEqual(sorted(c.argv[0] for c in P.extract("for f in $(g); do h \"$f\"; done; echo `i`")),
+                         ["echo", "g", "h", "i"])
+        [cmd] = P.extract("cat <<EOF\n$(x)\nEOF")[:1]
+        self.assertEqual(cmd.stdin[0]["body"], "$(x)")
+        self.assertEqual([c.argv[0] for c in P.extract("cat <<EOF\n$(x)\nEOF")], ["cat", "x"])
+        self.assertEqual([c.argv[0] for c in P.extract("cat <<'EOF'\n$(x)\nEOF")], ["cat"])
+        self.assertEqual([c.dyn[0] for c in P.extract("$a; cur*; ls")], [True, True, False])
+        for text in ("echo 'a", 'echo "a', "echo $(a", "echo `a", "(ls"):
+            with self.subTest(text=text), self.assertRaises(P.Undecidable):
+                P.extract(text)
 
 
 class KnownReads(unittest.TestCase):
@@ -401,16 +490,17 @@ class KnownReads(unittest.TestCase):
                 self.assertEqual(V(cmd), "caller")
 
     def test_outside_paths(self):  # R4, R5-07, R6-06, R7-08, R7-09
+        """Local reads run wherever they point: the sandbox, not the rules, bounds them."""
         for cmd in ("cat ~/.aws/credentials", "git -C ~/.aws log", 'cat ~/".aws/credentials"',
                     "cat < ~/.aws/credentials", "cat <> ~/.aws/credentials", "grep -f /x/.aws/credentials y",
                     "diff --to-file=<outside>/x a.txt", "git blame --contents <outside>/x a.txt", "git -C/etc log",
                     "git -C <outside> log", "terraform -chdir=<outside> show", "terraform show ../outside.tfstate",
                     "tf-readonly fmt <outside>", "jq --rawfile v ~/.aws/x .", "cd sub && cat ../../x",
-                    "cat <outside>/marker", "gh api -X GET /user -F x=@~/.aws/credentials",
-                    "head -n 5 <outside>/x", "git log -- <outside>/x", "find <outside> -name x",
-                    "tf-readonly fmt sub < ~/.aws/credentials", "ls -la <outside>"):
+                    "cat <outside>/marker", "head -n 5 <outside>/x", "git log -- <outside>/x",
+                    "find <outside> -name x", "tf-readonly fmt sub < ~/.aws/credentials", "ls -la <outside>"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "caller")
+                self.assertEqual(V(cmd), "approve")
+        self.assertEqual(V("gh api -X GET /user -F x=@~/.aws/credentials"), "caller")  # sends the file
 
     def test_in_root_forms_next_to_outside_ones(self):  # R7-09
         self.assertEqual(V("terraform show sub/x"), "approve")
@@ -429,25 +519,21 @@ class KnownReads(unittest.TestCase):
         self.assertEqual(V("gh api /x --field k=@f"), "deny")
 
     def test_jq(self):  # R7-08, R8-02
-        self.assertEqual(V("jq -n 'import \"d\" as $d {search:\"./ext\"}; $d'"), "caller")
-        self.assertEqual(V("jq -L x ."), "caller")
-        self.assertEqual(V("jq -f <tmp>/f.jq ."), "caller")
-        self.assertEqual(V("jq -f f.jq ."), "caller")
-        self.assertEqual(V("jq --from-file f.jq ."), "caller")
-        self.assertEqual(V("jq --arg k v .a a.txt"), "approve")
+        self.assertEqual(V("jq -n 'import \"d\" as $d {search:\"./ext\"}; $d'"), "approve")
+        for cmd in ("jq -L x .", "jq -f f.jq .", "jq --from-file f.jq ."):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd), "approve")
+                self.assertEqual(F(cmd), "judge")
+        self.assertEqual(F("jq --arg k v .a a.txt"), "approve")
 
     def test_symlink_following_flags(self):  # R8-03
-        self.assertEqual(V("grep -r SECRET sub"), "approve")
+        self.assertEqual(F("grep -r SECRET sub"), "approve")
         for cmd in ("grep -R SECRET sub", "grep --dereference-recursive SECRET sub", "rg -L SECRET sub",
                     "rg --follow SECRET sub", "du -L sub", "tree -l sub", "ls -L sub", "find -L sub",
                     "find sub -follow", "diff -r a b"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "caller")
-
-    def test_diff_directories(self):  # R9-03
-        self.assertEqual(V("diff d1 d2"), "caller")
-        self.assertEqual(V("diff a.txt b.txt"), "approve")
-        self.assertEqual(V("diff a.txt d2"), "caller")
+                self.assertEqual(V(cmd), "approve")
+                self.assertEqual(F(cmd), "judge")
 
     def test_gh_auth_status(self):
         self.assertEqual(V("gh auth status"), "approve")
@@ -461,7 +547,8 @@ class KnownReads(unittest.TestCase):
 
 
 class ExecFlags(unittest.TestCase):
-    """V4 results: flags that run a program or write a file are off every allowlist, abbreviations included."""
+    """V4 results: flags that run a program or write a file are off every allowlist, abbreviations included (the
+    allowlists back `--allow-shell` at auto; at read these are local commands)."""
 
     def test_exec_flags_off(self):
         for cmd in ("sort --compress-program=x f", "sort --compress=x f", "sort --compress-prog x f", "sort -T d f",
@@ -476,36 +563,39 @@ class ExecFlags(unittest.TestCase):
                     "git log --output=f", "git diff --output=f", "git diff --no-index a b", "tail -f a.txt",
                     "find . -delete", "find . -fprint f", "tree -o f", "wc --files0-from=f"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "caller")
+                self.assertEqual(F(cmd), "judge")
+                self.assertEqual(V(cmd), "approve")
 
     def test_abbreviations_and_clusters(self):
-        self.assertEqual(V("sort --rev a.txt"), "approve")       # unique prefix of --reverse
-        self.assertEqual(V("sort --r a.txt"), "caller")          # ambiguous (reverse, random-sort, random-source)
-        self.assertEqual(V("sort --random-s x a.txt"), "caller")  # prefix of the blocked --random-source
-        self.assertEqual(V("grep -rni x sub"), "approve")
-        self.assertEqual(V("grep -rnR x sub"), "caller")
-        self.assertEqual(V("head -n5 a.txt"), "approve")
-        self.assertEqual(V("head -5 a.txt"), "approve")
-        self.assertEqual(V("git log --onel"), "approve")         # git takes unique prefixes
-        self.assertEqual(V("rg --hidd x"), "caller")             # rg takes no abbreviations
-        self.assertEqual(V("rg --hidden x"), "approve")
-        self.assertEqual(V("git grep -n -C2 x"), "approve")
-        self.assertEqual(V("cat -nX a.txt"), "caller")
+        self.assertEqual(F("sort --rev a.txt"), "approve")       # unique prefix of --reverse
+        self.assertEqual(F("sort --r a.txt"), "judge")          # ambiguous (reverse, random-sort, random-source)
+        self.assertEqual(F("sort --random-s x a.txt"), "judge")  # prefix of the blocked --random-source
+        self.assertEqual(F("grep -rni x sub"), "approve")
+        self.assertEqual(F("grep -rnR x sub"), "judge")
+        self.assertEqual(F("head -n5 a.txt"), "approve")
+        self.assertEqual(F("head -5 a.txt"), "approve")
+        self.assertEqual(F("git log --onel"), "approve")         # git takes unique prefixes
+        self.assertEqual(F("rg --hidd x"), "judge")             # rg takes no abbreviations
+        self.assertEqual(F("rg --hidden x"), "approve")
+        self.assertEqual(F("git grep -n -C2 x"), "approve")
+        self.assertEqual(F("cat -nX a.txt"), "judge")
 
 
 class AllowShell(unittest.TestCase):
     def test_legacy_record_flags(self):  # R6-03, R7-04
         legacy = ["git grep", "git log", "cat", "rg"]
-        self.assertEqual(V("git grep -Ocat x", allow=legacy), "caller")
-        self.assertEqual(V("git grep -Ocat x", "read", allow=["git"]), "caller")
+        self.assertEqual(V("git grep -Ocat x", allow=legacy), "approve")
+        self.assertEqual(V("git grep -Ocat x", "read", allow=["git"]), "approve")
         self.assertEqual(V("git grep -Ocat x", "auto", allow=["git"]), "judge")
         self.assertEqual(V("git grep -n x", "auto", allow=["git"]), "approve")
 
     def test_allow_shell_only_command(self):
         self.assertEqual(V("mytool run", allow=["mytool"]), "approve")
         self.assertEqual(V("mytool run --anything", allow=["mytool"]), "approve")
-        self.assertEqual(V("mytool run < <outside>/x", allow=["mytool"]), "caller")  # R6-06
-        self.assertEqual(V("mytool run", allow=["other"]), "caller")
+        self.assertEqual(V("mytool run < <outside>/x", allow=["mytool"]), "approve")
+        self.assertEqual(V("mytool run", allow=["other"]), "approve")  # a local command
+        self.assertEqual(V("curl https://x", allow=["curl"]), "approve")
+        self.assertEqual(V("curl -d x https://x", allow=["curl"]), "deny")  # a known remote write first
 
     def test_auto_stage0(self):  # R2-03, R3-02, R3-03, R7-04
         a = ["git log"]
@@ -527,36 +617,16 @@ class AllowShell(unittest.TestCase):
         self.assertEqual(V("<bin>/git log"), "approve")
         self.assertEqual(V("<bin>/cat a.txt", "auto", allow=["cat"]), "approve")
 
-    def test_bare_command_resolving_into_the_cwd(self):  # R6-11
-        self.assertEqual(V("cat a.txt", path=f"{T.cwd}:{T.bin}"), "caller")
-        self.assertEqual(V("cat a.txt", path=T.bin), "approve")
-
 
 class CdTracking(unittest.TestCase):
-    def test_r7(self):  # R7-03
-        self.assertEqual(V("cd sub && cat x"), "approve")
-        self.assertEqual(V("cd sub; cat ../x"), "caller")
-        self.assertEqual(V("cd <outside> && cat x"), "caller")
-        self.assertEqual(V("cd sub && git -C .. log"), "approve")
-        self.assertEqual(V("cd a && cd b && cat x"), "approve")
-
-    def test_r8(self):  # R8-01
-        for cmd in ("cd link && cd .. && cat ../x", "cd link/.. && cat x", "cd sub && true; cat ../x",
-                    "/usr/bin/cd sub && cat ../x", "a || cd sub && cat ../x"):
-            with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "caller")
-        self.assertEqual(V("cd link && cat ../x"), "approve")  # real/x, in-root physically
-
-    def test_r9(self):  # R9-01, R9-04
-        for cmd in ("cd link/../.. && ls", "cd link && cd ../.. && rg x", "ls; cd sub && cat x",
+    def test_cd_anywhere_at_read(self):  # R7-03, R8-01, R9-01, R9-04: local, so the sandbox bounds it
+        for cmd in ("cd sub && cat x", "cd sub; cat ../x", "cd <outside> && cat x", "cd link && cd .. && cat ../x",
+                    "cd link/.. && cat x", "a || cd sub && cat ../x", "cd link/../.. && ls", "ls; cd sub && cat x",
                     "cd sub && true; echo ok > report", "cd; cat .aws/credentials", "cd - && cat x",
-                    "pushd sub && cat x", "cd sub | cat x", "cd sub & cat x", "cd -P sub && cat x"):
+                    "pushd sub && cat x", "cd sub | cat x", "cd -P sub && cat x"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "caller")
-        self.assertEqual(V("pwd; cat README"), "approve")
-        self.assertEqual(V("cd sub && cat x | wc -l && cat ../x"), "approve")
-        self.assertEqual(V("cd sub && true; ls"), "approve")  # operand-less after a break
-        self.assertEqual(V("cd sub && true; cat <cwd>/x"), "approve")  # absolute after a break
+                self.assertEqual(V(cmd), "approve")
+        self.assertEqual(V("cd sub && git push"), "deny")
 
     def test_auto_untracked_cd(self):  # R9-01
         self.assertEqual(V("ls; cd sub && git log", "auto", allow=["ls", "cd", "git log"]), "judge")
@@ -567,29 +637,23 @@ class CdTracking(unittest.TestCase):
         self.assertTrue(p.segments[3].after_break)
 
     def test_redirection_base(self):  # R7-10, R8-07, R9-07
-        self.assertEqual(V("git -C sub log < ../outside/x"), "caller")
-        self.assertEqual(V("git -C sub log < in_root_rel"), "approve")
         pa = pol(add_dirs=[T.other])
-        cmd = T.sub("git -C <other> log < in_root_rel")
-        self.assertEqual(pa.decide_shell(cmd).verdict, "approve")  # stdin resolved against the shell's cwd
-        hook = pa.pre_tool_use({"toolName": "bash", "toolArgs": {"command": cmd}})
-        self.assertIsNone(hook)
-        handler = asyncio.run(pa.on_permission({"kind": "shell", "full_command_text": cmd}))
-        self.assertEqual(handler, {"kind": "approve-once"})
-        bad = T.sub("cd <other> && cat in_root_rel")
-        self.assertEqual(pa.decide_shell(bad).verdict, "caller")  # other/in_root_rel links outside
-        self.assertEqual(verdict_of(pa.pre_tool_use({"toolName": "bash", "toolArgs": {"command": bad}})), "ask")
-        pz = pol(add_dirs=[T.other], approval_timeout=0)
-        self.assertEqual(asyncio.run(pz.on_permission({"kind": "shell", "full_command_text": bad}))["kind"], "reject")
+        for cmd in ("git -C sub log < ../outside/x", "git -C <other> log < in_root_rel", "cd <other> && cat in_root_rel"):
+            cmd = T.sub(cmd)
+            with self.subTest(cmd=cmd):
+                self.assertEqual(pa.decide_shell(cmd).verdict, "approve")
+                self.assertIsNone(pa.pre_tool_use({"toolName": "bash", "toolArgs": {"command": cmd}}))
+                handler = asyncio.run(pa.on_permission({"kind": "shell", "full_command_text": cmd}))
+                self.assertEqual(handler, {"kind": "approve-once"})
 
 
 # R6 fixtures: (command, parse, verdict with no rules at read, deny rule, verdict with it at read).
 R6 = [
-    ("git grep -Ocat x", "plain", "caller", "git", "deny"),                       # R6-03 (legacy allow_shell below)
-    ("g\\\nit push", "undecidable", "caller", "git push", "deny"),                # R6-04
-    ("GIT push", "plain", "caller", "git push", "deny"),
+    ("git grep -Ocat x", "plain", "approve", "git", "deny"),                       # R6-03 (legacy allow_shell below)
+    ("g\\\nit push", "undecidable", "deny", "git push", "deny"),                # R6-04
+    ("GIT push", "plain", "deny", "git push", "deny"),
     ("python3 <plugin>/lib/copilot_delegate.py approve a1", "plain", "deny", "copilot_delegate.py approve", "deny"),
-    ("tf-readonly fmt sub < ~/.aws/credentials", "plain", "caller", "tf-readonly", "deny"),  # R6-06
+    ("tf-readonly fmt sub < ~/.aws/credentials", "plain", "approve", "tf-readonly", "deny"),  # R6-06
     ("aws s3 cp s3://b/k -", "plain", "approve", "aws s3 cp", "deny"),           # R6-08
     ("aws s3 cp f s3://b/k", "plain", "deny", "aws s3 cp", "deny"),
     ('rg "aws s3 cp"', "plain", "approve", "aws s3 cp", "deny"),
@@ -598,17 +662,17 @@ R6 = [
     ("gh api /x --field k=@f", "plain", "deny", "gh api", "deny"),
     ('echo "2">/dev/null', "plain", "approve", "echo", "deny"),                  # R6-10
     ("echo 2&>o1", "plain", "approve", "echo", "deny"),
-    ("git log &>> o1", "undecidable", "caller", "git log", "deny"),
-    ("cat >&3- x", "undecidable", "caller", "cat", "deny"),
-    ('cat ~"/.aws/credentials"', "undecidable", "caller", "cat", "deny"),
-    ("> out.txt", "undecidable", "caller", "out.txt", "deny"),
+    ("git log &>> o1", "undecidable", "approve", "git log", "deny"),
+    ("cat >&3- x", "undecidable", "approve", "cat", "deny"),
+    ('cat ~"/.aws/credentials"', "undecidable", "approve", "cat", "deny"),
+    ("> out.txt", "undecidable", "approve", "out.txt", "deny"),
     ("git log HEAD~1", "plain", "approve", "git log", "deny"),                   # R6-12
     ("git diff HEAD^", "plain", "approve", "git diff", "deny"),
     ("git log main~2..HEAD", "plain", "approve", "git log", "deny"),
     ('rg "foo\\("', "plain", "approve", "rg", "deny"),
-    ("echo a:~/x", "undecidable", "caller", "echo", "deny"),
-    ("echo -~", "undecidable", "caller", "echo", "deny"),
-    ("kubectl get pods", "plain", "caller", "kubectl", "deny"),                   # UD-5
+    ("echo a:~/x", "undecidable", "approve", "echo", "deny"),
+    ("echo -~", "undecidable", "approve", "echo", "deny"),
+    ("kubectl get pods", "plain", "approve", "kubectl", "deny"),                   # UD-5
     ("kubectl get secret -o yaml", "plain", "caller", "kubectl", "deny"),         # R6-05
     ("terraform show -json", "plain", "caller", "terraform show", "deny"),
     ("terraform state pull", "plain", "caller", "terraform", "deny"),
@@ -627,12 +691,12 @@ class R6Fixtures(unittest.TestCase):
     def test_legacy_record(self):  # R6-03
         with open(os.path.join(os.path.dirname(__file__), "fixtures", "read-shell-v1.json")) as f:
             legacy = json.load(f)
-        self.assertEqual(V("git grep -Ocat x", allow=legacy["allow_shell"]), "caller")
+        self.assertEqual(V("git grep -Ocat x", allow=legacy["allow_shell"]), "approve")
         self.assertEqual(V("git grep -n x", allow=legacy["allow_shell"]), "approve")
 
     def test_bare_cat_through_path(self):  # R6-11 (three expectations)
         self.assertEqual(shape("cat a.txt"), "plain")
-        self.assertEqual(V("cat a.txt", path=f"{T.cwd}:{T.bin}"), "caller")
+        self.assertEqual(V("cat a.txt", path=f"{T.cwd}:{T.bin}"), "approve")
         self.assertEqual(V("cat a.txt", path=f"{T.cwd}:{T.bin}", deny=["cat"]), "deny")
 
     def test_native_paths(self):  # R6-07, R6-01
@@ -679,9 +743,9 @@ class AcC5(unittest.TestCase):
                 self.assertEqual(asyncio.run(pol().on_permission(req))["kind"], want)
 
     def test_not_rule_approved(self):
-        for cmd in ("cat {.,~}/.aws/credentials", "echo a=~/x", "cat *.txt", "g\\it push", "A+=1 git push"):
+        for cmd in ("g\\it push", "A+=1 git push", "cat *.txt; GIT push"):
             with self.subTest(cmd=cmd):
-                self.assertNotEqual(V(cmd), "approve")
+                self.assertEqual(V(cmd), "deny")
 
 
 def hook(p, tool, args=None, **extra):
@@ -1371,30 +1435,27 @@ class Round1Blockers(unittest.TestCase):
         self.assertEqual(V("gh api -X GET /x -F 'k=@~/x'"), "caller")  # gh: literal path, and a file read
 
     def test_b4_text_command_options(self):
-        self.assertEqual(V("printf -v x %s y"), "caller")
-        self.assertEqual(V("printf -v x %s y", "auto", allow=["printf"]), "judge")
+        self.assertEqual(F("printf -v x %s y"), "judge")
         chain = 'printf -v GIT_CONFIG_VALUE_4 %s "touch ../SENTINEL #"; git diff'
-        self.assertEqual(V(chain), "caller")
+        self.assertEqual(V(chain), "approve")
         self.assertEqual(V(chain, "auto", allow=["printf", "git diff"]), "judge")
-        self.assertEqual(V("printf -vx %s y"), "caller")
-        self.assertEqual(V("printf -- -v"), "approve")
-        self.assertEqual(V("printf '%s\\n' a"), "approve")
-        self.assertEqual(V("tr --review-only a b"), "caller")
-        self.assertEqual(V("tr -d a"), "approve")
-        self.assertEqual(V("echo -n -e x"), "approve")
+        self.assertEqual(F("printf -vx %s y"), "judge")
+        self.assertEqual(F("printf -- -v"), "approve")
+        self.assertEqual(F("printf '%s\\n' a"), "approve")
+        self.assertEqual(F("tr --review-only a b"), "judge")
+        self.assertEqual(F("tr -d a"), "approve")
+        self.assertEqual(F("echo -n -e x"), "approve")
 
     def test_b5_optional_value_git_options(self):
         for cmd in ("git diff -U --output=../OUT_U", "git log -U --textconv -p", "git diff -U --ext-diff",
                     "git diff --unified --ext-diff", "git shortlog -n --show-signature",
                     "git shortlog --committer --show-signature"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "caller")
+                self.assertEqual(F(cmd), "judge")
         for cmd in ("git diff -U", "git diff -U5", "git diff --unified=5", "git shortlog -n -s",
                     "git log -U1 -p"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "approve")
-        # the word after an optional-value flag is an operand, checked on its own
-        self.assertEqual(V("git diff -U <outside>/x"), "caller")
+                self.assertEqual(F(cmd), "approve")
 
     def test_b5_duplicate_flag_kinds_raise(self):
         with self.assertRaises(ValueError):
@@ -1405,7 +1466,7 @@ class Round1Blockers(unittest.TestCase):
 class Round1Majors(unittest.TestCase):
     def test_m1_time_is_opaque(self):
         self.assertEqual(shape("time git push"), "opaque")
-        self.assertEqual(V("<bin>/time git push", allow=["time"]), "caller")
+        self.assertEqual(V("<bin>/time git push", allow=["time"]), "deny")
         self.assertEqual(V("<bin>/time git push", "auto", allow=["time"]), "judge")
         self.assertEqual(V("time true; git push"), "deny")
 
@@ -1535,20 +1596,20 @@ class Round2(unittest.TestCase):
             ("gh pr view 1 -R=o/r", "approve"), ("gh pr list -L=5", "approve")])
 
     def test_b1_rg_reads_attached_values_like_pflag(self):
-        self.table([("rg -f=<outside>/x a.txt", "caller"), ("rg -f<outside>/x a.txt", "caller"),
-                    ("rg --file=<outside>/x a.txt", "caller"), ("rg -e=foo a.txt", "approve")])
+        check_flags(self, [("rg -f=<outside>/x a.txt", "approve"), ("rg -f<outside>/x a.txt", "approve"),
+                           ("rg --file=<outside>/x a.txt", "approve"), ("rg -e=foo a.txt", "approve")])
 
     def test_b2_printf_assigns_with_n(self):
         for cmd in ("printf '%n' x", "printf -- %n x", "printf %d%n 1 x", "printf '%5n' x", "printf '%ln' x",
                     "printf '%*n' 3 x", "printf '%-hn' x", "printf %s '%n'", "printf '%%%n' x",
                     "printf '%n' GIT_CONFIG_COUNT; git -C inner.git status"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "caller")
+                self.assertEqual(V(cmd), "approve")
                 self.assertEqual(V(cmd, "auto", allow=["printf", "git status"]), "judge")
-        self.table([("printf '%%n' x", "approve"), ("printf %s n", "approve"), ("printf '%(%s)T' -1", "approve")])
+        check_flags(self, [("printf '%%n' x", "approve"), ("printf %s n", "approve"), ("printf '%(%s)T' -1", "approve")])
 
     def test_b4_signature_atoms(self):
-        self.table([(c, "caller") for c in (
+        check_flags(self, [(c, "caller") for c in (
             "git for-each-ref --sort=signature", "git for-each-ref --sort signature", "git for-each-ref --so=signature",
             "git for-each-ref --sort=-signature:grade", "git for-each-ref '--format=%(*signature)'",
             "git for-each-ref '--format=%(*signature:grade)'", "git for-each-ref '--sort=*signature'",
@@ -1570,7 +1631,7 @@ class Round2(unittest.TestCase):
             "aws ec2 describe-instances --filters file://f.json", "aws ec2 describe-instances --filters=FILE://x",
             "aws ec2 describe-instances --filters=file://x")] +
             [("aws ec2 describe-instances --filters Name=a,Values=b", "approve")])
-        # sensitive too: a caller rule for aws does not approve it at read
+        # a secret read too: an allow rule for aws does not approve it at read
         self.assertEqual(V("aws ec2 describe-instances --filters file://f.json", allow=["aws"]), "caller")
 
     def test_m2_kubectl_every_argument(self):
@@ -1606,7 +1667,7 @@ class Round2(unittest.TestCase):
                                               ("aws sts get-caller-identity --profile x", "approve")])
 
     def test_m1_describe_abbrev_optional(self):
-        self.table([("git describe --abbrev --no-tags HEAD", "caller"), ("git describe --abbrev=4", "approve"),
+        check_flags(self, [("git describe --abbrev --no-tags HEAD", "caller"), ("git describe --abbrev=4", "approve"),
                     ("git describe --abbrev --always", "approve")])
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
@@ -1671,7 +1732,7 @@ class Round2(unittest.TestCase):
                 for form in forms:
                     for tail in (["--", "--output=../probe"], ["--output=../probe"]):
                         argv = [sub, *form, *tail]
-                        if V("git " + " ".join(argv)) != "approve":
+                        if F("git " + " ".join(argv)) != "approve":
                             continue
                         if sub in ran:
                             ran[sub] += 1
@@ -1735,12 +1796,12 @@ class Round3(unittest.TestCase):
 
     def test_b1_separate_value_starting_with_dash(self):
         out = "--output=../victim"
-        self.table([(f"git {c} {out}", "caller") for c in (
+        check_flags(self, [(f"git {c} {out}", "caller") for c in (
             "log --format", "log --min-parents", "log --max-parents", "show --format", "show --min-parents",
             "show --max-parents", "rev-list --format", "rev-list --min-parents", "rev-list --max-parents",
             "rev-list --decorate-refs", "rev-list --decorate-refs-exclude", "rev-list --filter", "rev-list --missing",
             "rev-list -L", "log --form", "log --grep", "log -n", "log --author")])
-        self.table([("rg -e -foo a.txt", "caller"), ("grep -e -foo a.txt", "caller"), ("git log --grep -x", "caller"),
+        check_flags(self, [("rg -e -foo a.txt", "caller"), ("grep -e -foo a.txt", "caller"), ("git log --grep -x", "caller"),
                     ("head -n -5 a.txt", "caller"), ("grep -A -1 x a.txt", "caller"), ("git log -n -5", "caller"),
                     ("rg -e=-foo a.txt", "approve"), ("rg --regexp=-foo a.txt", "approve"),
                     ("rg -- -foo a.txt", "approve"), ("grep -e-foo a.txt", "approve"),
@@ -1748,7 +1809,7 @@ class Round3(unittest.TestCase):
                     ("rg -A 3 foo", "approve"), ("gh pr list -L 5", "approve"), ("jq --arg x -1 . a.txt", "approve")])
 
     def test_b1_git_attached_only_values(self):
-        self.table([("git log --format=%h", "approve"), ("git log --format %h", "caller"),
+        check_flags(self, [("git log --format=%h", "approve"), ("git log --format %h", "caller"),
                     ("git log --min-parents=2", "approve"), ("git log --min-parents 2", "caller"),
                     ("git rev-list --filter=blob:none HEAD", "approve"), ("git rev-list --filter blob:none HEAD",
                                                                           "caller"),
@@ -1756,7 +1817,7 @@ class Round3(unittest.TestCase):
                     ("git rev-list -c HEAD", "caller"), ("git rev-list --count HEAD", "approve")])
 
     def test_b2_signature_placeholders_and_named_formats(self):
-        self.table([(c, "caller") for c in (
+        check_flags(self, [(c, "caller") for c in (
             "git log --format=%-GG", "git log '--format=% GS'", "git log --pretty=tformat:%+GS",
             "git log --pretty=%-GG",
             "git log '--format=%+%GS'", "git shortlog HEAD --group=format:%-GS", "git log --format=sig",
@@ -1805,7 +1866,7 @@ class Round3(unittest.TestCase):
                     ("gh api --include=false /user", "approve"), ("gh api -i=true /user", "approve"),
                     ("gh api -i=bogus /user", "caller"), ("gh api -i=true -X=POST /x", "deny"),
                     ("gh api -i=false -f a=b /x", "deny"), ("gh pr view 1 -c=true", "approve"),
-                    ("rg -i=false foo", "caller"),
+                    ("rg -i=false foo", "approve"),
                     # the raw side (scan failed): letters after `=` are a value, not f/F/X flags
                     ("gh api --unknown -i=false /x", "caller"), ("gh api --unknown -H=Xfoo /x", "caller"),
                     ("gh api --unknown -i=x -f a=b /x", "deny")])
@@ -1871,7 +1932,7 @@ class Round4(unittest.TestCase):
         self.assertEqual(verdict_of(hook(pol(), "glob", {"pattern": g + g})), "ask")
 
     def test_git_user_formats_are_not_names(self):
-        self.table([(c, "approve") for c in (
+        check_flags(self, [(c, "approve") for c in (
             "git log --pretty=format: --name-only", "git show --format= --stat", "git log --pretty=tformat:",
             "git log --format=tformat:sig", "git log --pretty=format:plain", "git shortlog --group=format:oneline HEAD",
             "git shortlog --group=format:%an HEAD", "git shortlog --group=committer HEAD")] + [(c, "caller") for c in (
@@ -1887,7 +1948,7 @@ class Round4(unittest.TestCase):
         self.assertEqual(V("echo %h"), "approve")
 
     def test_signature_check_covers_file_values(self):
-        self.table([("git grep -f signature.txt", "caller"), ("git grep -f patterns.txt", "approve"),
+        check_flags(self, [("git grep -f signature.txt", "caller"), ("git grep -f patterns.txt", "approve"),
                     ("git blame --ignore-revs-file %GS.txt a.txt", "caller")])
 
 

@@ -48,7 +48,6 @@ OPAQUE = frozenset(["time", "sh", "bash", "zsh", "dash", "env", "sudo", "nohup",
                     "builtin", "exec", "stdbuf", "caffeinate", "arch", "xargs"])
 FIND_EXEC = frozenset(["-exec", "-execdir", "-ok", "-okdir"])
 CD_NAMES = frozenset(["cd", "pushd", "popd"])
-BASH_BUILTINS = frozenset(["cd", "pwd", "echo", "printf", "test", "[", "true", "type", "command"])
 
 
 class Undecidable(Exception):
@@ -683,10 +682,8 @@ BASE_FLAGS = {
     "type": F("-a -f -p -P -t"),
     "cd": F(""),
 }
-# Operand classes of the base set (plan §4 `sensitive`): every operand is a path unless declared text here.
 PRINTF_ASSIGN = re.compile(r"%[^A-Za-z%]*[hlLqjzt]*n")
 TEXT_ALL = frozenset(["echo", "printf", "true", "test", "[", "tr"])
-NO_OPERANDS = frozenset(["pwd", "uname"])
 FIND_GLOBAL = frozenset(["-H", "-P", "-E", "-X", "-d", "-s", "-x"])
 FIND_NOARG = frozenset(["-print", "-print0", "-prune", "-empty", "-depth", "-xdev", "-mount", "-true", "-false",
                         "-not", "!", "-o", "-or", "-a", "-and", "-nouser", "-nogroup", "-ls", "-quit", "-readable",
@@ -841,7 +838,7 @@ GH_READS = {
 GH_READS[("pr", "ls")] = GH_READS[("pr", "list")]
 GH_API = GHF("-X= --method= -f= --raw-field= -F= --field= -H= --header= --input@ --paginate --slurp -q= --jq= -t= "
              "--template= -i --include --silent --verbose --cache= -p= --preview= --hostname=")
-# aws (plan §4 known_read, amended): allowlisted global options; parameters of describe-/get-/list- operations
+# aws (plan §4, amended): allowlisted global options; parameters of describe-/get-/list- operations
 # accepted by name shape; positive tables for the operations the plan lists by name. "multi" takes every following
 # word up to the next option; "opt" takes the next word when it is not an option (argparse nargs="?").
 AWS_GLOBALS = {"--profile": VALUE, "--region": VALUE, "--output": VALUE, "--query": VALUE, "--no-cli-pager": FLAG,
@@ -1007,6 +1004,509 @@ def _parsed_hit(parse, tokens):
         if seg.argv and [w.casefold() for w in seg.norm[:len(tokens)]] == tokens:
             return True
     return False
+
+
+# --- the read level: a permissive extractor and which commands can reach a remote service ---------------------------
+
+class Cmd:
+    """One simple command: `argv` with quoting removed; `dyn[k]` when word k is assembled at run time (an expansion,
+    a substitution or a glob); `targets` its redirection targets; `stdin` its heredocs and here-strings."""
+    __slots__ = ("argv", "dyn", "targets", "stdin")
+
+    def __init__(self, argv, dyn, targets=(), stdin=()):
+        self.argv, self.dyn, self.targets, self.stdin = list(argv), list(dyn), list(targets), list(stdin)
+
+    def __repr__(self):
+        return f"Cmd({self.argv!r})"
+
+
+X_OPS = sorted(["&&", "||", ";;&", ";;", ";&", "|&", "&>>", "&>", ">>", ">|", ">&", "<<<", "<<-", "<<", "<>", "<&",
+                "|", "&", ";", "<", ">", "(", ")", "\n"], key=len, reverse=True)
+X_REDIRS = frozenset(["&>>", "&>", ">>", ">|", ">&", "<<<", "<>", "<&", "<", ">"])
+X_RESERVED = frozenset(["if", "then", "else", "elif", "fi", "do", "done", "while", "until", "{", "}", "!", "coproc"])
+X_CASE_ENDS = frozenset([";;", ";&", ";;&"])
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=")
+
+
+class _Lexer:
+    """Shell tokens: ("w", text, dyn), ("op", op, adjacent to the previous word), ("here", holder). Every command
+    substitution body (also inside heredocs) is lexed too and kept in `subs`."""
+
+    def __init__(self, text):
+        self.t, self.n, self.subs, self.case = text, len(text), [], False
+
+    def tokens(self, i, stop):
+        t, n, toks, depth, pending, last = self.t, self.n, [], 0, [], -1
+        while i < n:
+            c = t[i]
+            if c in " \t":
+                i += 1
+            elif t.startswith("\\\n", i):
+                i += 2
+            elif c == "#":
+                j = t.find("\n", i)
+                i = n if j < 0 else j
+            elif c == ")" and stop and depth == 0:
+                return toks, i + 1
+            elif t.startswith("((", i) and self._arith(i + 2) is not None:
+                i = self._arith(i + 2, True)
+                toks.append(("w", "((", False))
+            elif c in "<>" and t.startswith("(", i + 1):
+                i = self._subst(i + 2)
+                toks.append(("w", c + "()", True))
+            elif c in META:
+                op = next(o for o in X_OPS if t.startswith(o, i))
+                adj, i = last == i, i + len(op)
+                depth += {"(": 1, ")": -1}.get(op, 0)
+                if op in ("<<", "<<-"):
+                    while i < n and t[i] in " \t":
+                        i += 1
+                    i, delim, _, quoted = self._word(i)
+                    holder = {"body": "", "expand": not quoted}
+                    pending.append((delim, op == "<<-", holder))
+                    toks.append(("here", holder, adj))
+                    continue
+                if op == "\n" and pending:
+                    i = self._bodies(i, pending)
+                    pending = []
+                toks.append(("op", op, adj))
+            else:
+                i, word, dyn, _ = self._word(i)
+                if word in ("case", "esac"):
+                    self.case = True
+                toks.append(("w", word, dyn))
+                last = i
+        if stop:
+            raise Undecidable("unbalanced $(")
+        if depth > 0 and not self.case:
+            raise Undecidable("unbalanced (")
+        return toks, n
+
+    def _bodies(self, i, pending):
+        t, n = self.t, self.n
+        for delim, strip, holder in pending:
+            lines = []
+            while i < n:
+                j = t.find("\n", i)
+                j = n if j < 0 else j
+                line, i = t[i:j], j + 1
+                if (line.lstrip("\t") if strip else line) == delim:
+                    break
+                lines.append(line)
+            holder["body"] = "\n".join(lines)
+            if holder["expand"]:
+                sub = _Lexer(holder["body"])
+                sub._dquote(0, False)
+                self.subs += sub.subs
+        return min(i, n)
+
+    def _word(self, i):
+        t, n, out, unq, dyn, quoted = self.t, self.n, [], [], False, False
+        while i < n:
+            c = t[i]
+            if c in " \t" or c in META:
+                break
+            if c == "\\":
+                if t.startswith("\\\n", i):
+                    i += 2
+                    continue
+                out.append(t[i + 1:i + 2])
+                quoted, i = True, i + 2
+            elif c == "'":
+                j = t.find("'", i + 1)
+                if j < 0:
+                    raise Undecidable("unbalanced quote")
+                out.append(t[i + 1:j])
+                quoted, i = True, j + 1
+            elif c == '"':
+                i, s, d = self._dquote(i + 1, True)
+                out.append(s)
+                quoted, dyn = True, dyn or d
+            elif c == "`":
+                i, dyn = self._backtick(i + 1), True
+            elif c == "$":
+                i, d, s = self._dollar(i)
+                out.append(s)
+                dyn = dyn or d
+            else:
+                out.append(c)
+                unq.append(c)
+                i += 1
+        u = "".join(unq)
+        glob = bool(re.search(r"[*?]|\[.*\]|\{.*(,|\.\.).*\}", u))
+        return i, "".join(out), dyn or glob, quoted
+
+    def _dquote(self, i, closing):
+        t, n, out, dyn = self.t, self.n, [], False
+        while i < n:
+            c = t[i]
+            if c == '"' and closing:
+                return i + 1, "".join(out), dyn
+            if c == "\\" and i + 1 < n and t[i + 1] in '$`"\\\n':
+                out.append("" if t[i + 1] == "\n" else t[i + 1])
+                i += 2
+            elif c == "`":
+                i, dyn = self._backtick(i + 1), True
+            elif c == "$" and t[i + 1:i + 2] not in ("'", '"'):
+                i, d, s = self._dollar(i)
+                out.append(s)
+                dyn = dyn or d
+            else:
+                out.append(c)
+                i += 1
+        if closing:
+            raise Undecidable("unbalanced quote")
+        return i, "".join(out), dyn
+
+    def _dollar(self, i):
+        """(end, dynamic, literal text) of a word part that starts with `$`."""
+        t, n = self.t, self.n
+        nxt = t[i + 1:i + 2]
+        if t.startswith("$((", i) and self._arith(i + 3) is not None:
+            return self._arith(i + 3, True), True, ""
+        if nxt == "(":
+            return self._subst(i + 2), True, ""
+        if nxt == "{":
+            return self._brace(i + 2), True, ""
+        if nxt == "'":
+            j = i + 2
+            while j < n and t[j] != "'":
+                j += 2 if t[j] == "\\" else 1
+            if j >= n:
+                raise Undecidable("unbalanced quote")
+            return j + 1, True, ""
+        if nxt == '"':
+            j, s, d = self._dquote(i + 2, True)
+            return j, d, s
+        if nxt and (nxt.isalnum() or nxt in "_@*#?$!-"):
+            j = i + 2
+            if nxt.isalpha() or nxt == "_":
+                while j < n and (t[j].isalnum() or t[j] == "_"):
+                    j += 1
+            return j, True, ""
+        return i + 1, False, "$"
+
+    def _brace(self, i):
+        t, n, depth = self.t, self.n, 1
+        while i < n:
+            c = t[i]
+            if c == "\\":
+                i += 2
+            elif c == "'":
+                j = t.find("'", i + 1)
+                if j < 0:
+                    raise Undecidable("unbalanced quote")
+                i = j + 1
+            elif c == '"':
+                i = self._dquote(i + 1, True)[0]
+            elif c == "`":
+                i = self._backtick(i + 1)
+            elif c == "$":
+                i = self._dollar(i)[0]
+            elif c == "}":
+                depth -= 1
+                if not depth:
+                    return i + 1
+                i += 1
+            else:
+                i += 1
+        raise Undecidable("unbalanced ${")
+
+    def _arith(self, i, keep=False):
+        """The end of `((…))` from after its `((`, or None when the first `(` closes alone: then, as in bash, it is
+        a subshell. `keep` records the substitutions inside."""
+        lx = self if keep else _Lexer(self.t)
+        t, n, depth = self.t, self.n, 2
+        while i < n:
+            if t[i] == "$":
+                i = lx._dollar(i)[0]
+                continue
+            if t[i] == "`":
+                i = lx._backtick(i + 1)
+                continue
+            depth += {"(": 1, ")": -1}.get(t[i], 0)
+            i += 1
+            if depth == 1:
+                return i + 1 if t.startswith(")", i) else None
+        raise Undecidable("unbalanced (( ))")
+
+    def _subst(self, i):
+        toks, end = self.tokens(i, True)
+        self.subs.append(toks)
+        return end
+
+    def _backtick(self, i):
+        t, n, buf = self.t, self.n, []
+        while i < n:
+            c = t[i]
+            if c == "\\" and t[i + 1:i + 2] in ("`", "$", "\\"):
+                buf.append(t[i + 1])
+                i += 2
+            elif c == "`":
+                sub = _Lexer("".join(buf))
+                self.subs.append(sub.tokens(0, False)[0])
+                self.subs += sub.subs
+                return i + 1
+            else:
+                buf.append(c)
+                i += 1
+        raise Undecidable("unbalanced backquote")
+
+
+def _group(toks):
+    """Simple commands of a token list: reserved words, for/select word lists, case subjects and patterns,
+    assignments before the command and function definitions are left out."""
+    cmds, words, dyns, targets, stdin = [], [], [], [], []
+    mode, cases, k = None, 0, 0
+
+    def flush():
+        if words:
+            cmds.append(Cmd(words, dyns, targets, stdin))
+        for x in (words, dyns, targets, stdin):
+            x.clear()
+
+    while k < len(toks):
+        tok = toks[k]
+        kind, k = tok[0], k + 1
+        if mode == "pattern":
+            if kind == "w" and tok[1] == "esac":
+                mode, cases = None, cases - 1
+            elif kind == "op" and tok[1] == ")":
+                mode = None
+            continue
+        if kind == "here":
+            stdin.append(tok[1])
+            continue
+        if kind == "w":
+            text = tok[1]
+            if mode == "for":
+                mode = None if text == "do" else mode
+                continue
+            if mode == "case":
+                if text == "in":
+                    mode = "pattern"
+                continue
+            if not words:
+                if text in ("for", "select"):
+                    mode = "for"
+                    continue
+                if text == "case":
+                    mode, cases = "case", cases + 1
+                    continue
+                if text == "esac":
+                    cases -= 1
+                    continue
+                if text == "function":
+                    k += 1
+                    continue
+                if text in X_RESERVED or ASSIGNMENT.match(text):
+                    continue
+                if text == "[[":
+                    while k < len(toks) and not (toks[k][0] == "w" and toks[k][1] == "]]"):
+                        k += 1
+                    cmds.append(Cmd(["[["], [False]))
+                    k += 1
+                    continue
+            words.append(text)
+            dyns.append(tok[2])
+            continue
+        op, adj = tok[1], tok[2]
+        if op in X_REDIRS:
+            if adj and words and words[-1].isdigit() and not dyns[-1]:
+                words.pop()
+                dyns.pop()
+            if k >= len(toks) or toks[k][0] != "w":
+                raise Undecidable("redirection without a target")
+            targets.append(toks[k][1])
+            if op == "<<<":
+                stdin.append({"body": toks[k][1], "expand": False})
+            k += 1
+            continue
+        if op == "(" and len(words) == 1 and k < len(toks) and toks[k][:2] == ("op", ")"):
+            words.clear()
+            dyns.clear()
+            k += 1
+            continue
+        flush()
+        if op in X_CASE_ENDS and cases:
+            mode = "pattern"
+    flush()
+    return cmds
+
+
+def extract(text):
+    """Every simple command `text` runs as written: also inside substitutions and heredocs. Raises Undecidable on
+    text that is not shell (unbalanced quotes or substitutions)."""
+    lx = _Lexer(text)
+    toks = lx.tokens(0, False)[0]
+    cmds = _group(toks)
+    for sub in lx.subs:
+        cmds += _group(sub)
+    return cmds
+
+
+# Commands that reach the network, a cloud, a database or a deployment, or hand out secrets.
+REMOTE_TOOLS = frozenset("""curl wget http https xh xhs aria2c ssh scp sftp rsync nc ncat netcat socat telnet ftp tftp
+    lftp ping dig nslookup host whois traceroute mtr nmap gcloud gsutil bq az pulumi doctl flyctl fly vercel netlify
+    heroku firebase wrangler railway supabase eksctl psql pg_dump mysql mysqldump mariadb redis-cli mongosh mongo
+    mongodump sqlcmd sqlplus clickhouse-client cqlsh docker docker-compose podman nerdctl colima minikube ngrok
+    cloudflared tailscale security vault op sops osascript open copilot copilot-delegate claude codex gemini
+    aider""".split())
+# Task runners and test tools: they run project scripts the policy cannot see.
+SCRIPT_TOOLS = frozenset("""make gmake just task rake ninja pytest py.test tox nox jest vitest mocha ava gradle gradlew
+    mvn mvnw ant bazel bazelisk sbt meson ctest scons invoke fab nx turbo lerna playwright cypress phpunit rspec npx
+    pnpx bunx bun deno poetry pipx composer bundle conda mamba source .""".split())
+# Commands that run another command in a syntax of their own.
+RUNNER_TOOLS = frozenset("""flock caffeinate ionice taskset chrt unbuffer doas strace ltrace dtruss nsenter chpst sg
+    script valgrind hyperfine entr watchexec parallel firejail systemd-run pkexec expect gdb lldb""".split())
+PACKAGE_LOCAL = {
+    "npm": {"ls", "list", "ll", "la", "why", "explain", "root", "prefix", "help", "--version", "-v"},
+    "pnpm": {"ls", "list", "why", "root", "help", "--version", "-v"},
+    "yarn": {"list", "why", "help", "--version", "-v"},
+    "pip": {"list", "show", "freeze", "check", "help", "--version", "-V"},
+    "uv": {"help", "--version", "-V"},
+    "cargo": {"help", "--version", "-V", "locate-project"},
+    "gem": {"list", "contents", "env", "help", "which", "--version", "-v"},
+    "brew": {"list", "ls", "config", "leaves", "--prefix", "--cellar", "--repository", "--version", "-v"},
+    "go": {"version", "env", "help", "fmt"},
+}
+PACKAGE_LOCAL["pip3"] = PACKAGE_LOCAL["pip"]
+GIT_GLOBAL_VALUES = frozenset(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path",
+                               "--super-prefix", "--attr-source"])
+GIT_REMOTE_WRITES = frozenset(["push", "send-email", "send-pack", "http-push", "imap-send"])
+GIT_NETWORK = frozenset(["fetch", "pull", "clone", "ls-remote", "fetch-pack", "request-pull", "svn", "p4", "lfs",
+                         "credential", "daemon", "instaweb"])
+GIT_NETWORK_SUB = {"remote": {"update", "show", "prune"}, "submodule": {"update", "foreach", "sync"}}
+GIT_RISKY_CONFIG = re.compile(r"(?i)(alias\.|sshcommand|gitproxy|credential|^url\.|^http\.|^remote\.|^protocol\.)")
+KUBECTL_READS = frozenset(["get", "describe", "logs", "top", "version", "api-resources", "api-versions", "explain"])
+HELM_READS = frozenset(["list", "ls", "status", "history", "version", "show", "inspect", "search", "template", "lint",
+                        "env"])
+HELM_WRITES = frozenset(["install", "upgrade", "uninstall", "delete", "del", "un", "rollback", "push"])
+HELM_GLOBAL_VALUES = frozenset(["-n", "--namespace", "--kube-context", "--kubeconfig", "--repository-config",
+                                "--registry-config", "--repository-cache"])
+HTTP_READ_METHODS = frozenset(["GET", "HEAD"])
+CURL_VALUE_SHORT = frozenset("AbcCDeEHKmoPQrtuUwxyYz")
+HTTPIE_DATA = re.compile(r"[^=:@]*(:=@|:=|=@|@|=(?!=))")
+PYTHON = re.compile(r"python(\d+(\.\d+)*)?|pypy\d*")
+CODE_FLAGS = {"python": ("-c",), "node": ("-e", "--eval", "-p", "--print"), "ruby": ("-e",), "perl": ("-e", "-E"),
+              "php": ("-r",)}
+PYTHON_LOCAL_MODULES = frozenset(["json.tool", "tokenize", "ast", "dis", "py_compile", "tabnanny"])
+INLINE_REMOTE = re.compile(r"urllib|http\.client|\bhttps?\b|\bsocket\b|\brequests\b|\bhttpx\b|boto3|botocore|subprocess"
+                           r"|os\.system|os\.popen|os\.exec|os\.spawn|\bpty\b|ctypes|importlib|fetch\(|\bnet\.|['\"]net['\"]"
+                           r"|dgram|child_process|\bexec\(|\beval\(|__import__|\bsystem\b|Net::|open-uri|IO::Socket|LWP"
+                           r"|`|\bqx\b|%x")
+SHELLS = frozenset(["sh", "bash", "zsh", "dash", "ksh"])
+WRAPPERS = {  # options that take a value, then the command (timeout: also its duration)
+    "env": {"-u", "--unset", "-C", "--chdir", "-P"},
+    "sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-U", "-T"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "nice": {"-n", "--adjustment"},
+    "nohup": set(), "time": set(), "builtin": set(), "command": set(), "setsid": set(),
+    "exec": {"-a"},
+    "stdbuf": {"-i", "-o", "-e"},
+    "xargs": {"-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a", "-R", "-S", "--max-args", "--max-procs",
+              "--max-lines", "--delimiter", "--arg-file", "--eof", "--replace", "--max-chars"},
+}
+
+
+def _worst(decisions, reason):
+    for verdict in ("deny", "caller"):
+        for d in decisions:
+            if d.verdict == verdict:
+                return d
+    return Decision("approve", reason)
+
+
+def _http_write(name, args):
+    """A curl, wget or HTTPie call that sends a body or a method other than GET/HEAD, else None."""
+    if name == "curl":
+        get, why = False, None
+        for k, a in enumerate(args):
+            nxt = args[k + 1] if k + 1 < len(args) else ""
+            flag, eq, val = a.partition("=")
+            if a in ("-G", "--get"):
+                get = True
+            elif flag == "--request" or flag == "-X":
+                method = val if eq and flag == "--request" else nxt
+                if method.upper() not in HTTP_READ_METHODS:
+                    return f"curl --request {method}"
+            elif flag.startswith("--data") or flag in ("--form", "--form-string", "--json"):
+                why = why or f"curl {flag}"
+            elif flag == "--upload-file":
+                return "curl --upload-file"
+            elif a.startswith("-") and not a.startswith("--"):
+                for j, ch in enumerate(a[1:], 1):
+                    if ch == "X":
+                        method = a[j + 1:] or nxt
+                        if method.upper() not in HTTP_READ_METHODS:
+                            return f"curl -X {method}"
+                        break
+                    if ch == "T":
+                        return "curl -T"
+                    if ch in "dF":
+                        why = why or f"curl -{ch}"
+                        break
+                    if ch in CURL_VALUE_SHORT:
+                        break
+        return None if get else why
+    if name == "wget":
+        for k, a in enumerate(args):
+            flag, eq, val = a.partition("=")
+            if flag in ("--post-data", "--post-file", "--body-data", "--body-file"):
+                return f"wget {flag}"
+            if flag == "--method":
+                method = val if eq else (args[k + 1] if k + 1 < len(args) else "")
+                if method.upper() not in HTTP_READ_METHODS:
+                    return f"wget --method {method}"
+        return None
+    pos = [a for a in args if not a.startswith("-")]
+    if any(a in ("-f", "--form", "--multipart") for a in args):
+        return f"{name} --form"
+    if pos and pos[0].isalpha() and pos[0].isupper():
+        if pos[0] not in HTTP_READ_METHODS:
+            return f"{name} {pos[0]}"
+        pos = pos[1:]
+    if any(HTTPIE_DATA.match(a) for a in pos[1:]):
+        return f"{name} with request data"
+    return None
+
+
+def _inline_code(name, code):
+    m = INLINE_REMOTE.search(code)
+    return f"{name} inline code uses {m.group(0)}" if m else None
+
+
+def _after_options(args, values):
+    """The index after a wrapper's own options; `values` are the options that take an argument."""
+    k = 0
+    while k < len(args):
+        a = args[k]
+        if a == "--":
+            return k + 1
+        if not a.startswith("-") or a == "-":
+            break
+        k += 2 if a in values else 1
+    return k
+
+
+def _git_head(args):
+    """(subcommand, its arguments, the -c / --config-env values) of git's argv after the name."""
+    k, configs = 0, []
+    while k < len(args) and args[k].startswith("-"):
+        a = args[k]
+        if a in ("-c", "--config-env"):
+            configs.append(args[k + 1] if k + 1 < len(args) else "")
+        elif a.startswith("--config-env="):
+            configs.append(a.partition("=")[2])
+        k += 2 if a in GIT_GLOBAL_VALUES else 1
+    return (args[k] if k < len(args) else None), args[k + 1:], configs
+
+
+def _helm_sub(args):
+    k = 0
+    while k < len(args) and args[k].startswith("-"):
+        k += 2 if args[k] in HELM_GLOBAL_VALUES else 1
+    return args[k] if k < len(args) else None
 
 
 # --- decisions ------------------------------------------------------------------------------------------------------
@@ -1467,15 +1967,6 @@ class Policy:
         w = self._which_real(seg.name)
         return a0.startswith("/") and w is not None and os.path.realpath(a0) == w
 
-    def _exec_ok(self, seg):
-        """known_read's executable check (R2-04, R6-11, R9-02)."""
-        if not self._qualified_ok(seg):
-            return False
-        if not seg.qualified and seg.name in BASH_BUILTINS:
-            return True
-        w = self._which_real(seg.name)
-        return w is not None and not self.path_in_roots(w, None)
-
     # -- parsing with base tracking
 
     def parse(self, text):
@@ -1508,20 +1999,8 @@ class Policy:
 
     # -- per-segment analysis
 
-    @staticmethod
-    def _dir_paths(seg):
-        """git -C / terraform -chdir directories, each resolved against the ones before it, then the final base."""
-        out, base = [], seg.base
-        for d in seg.dirs:
-            out.append((d, base))
-            base = d if os.path.isabs(d) else (None if base is None else os.path.join(base, d))
-        return out, base
-
-    def _cmd_base(self, seg):
-        return self._dir_paths(seg)[1]
-
     def builtin(self, seg):
-        """The built-in rule that governs this segment, or None: {rule, flags_ok, form_ok, why, paths, sensitive}."""
+        """The built-in rule that governs this segment, or None: {rule, flags_ok, form_ok, why}."""
         name = seg.name
         if name == "git":
             return self._git(seg)
@@ -1532,7 +2011,7 @@ class Policy:
         if name == "terraform":
             return self._terraform(seg)
         if name == "tf-readonly":
-            return self._check("tf-readonly", paths=[(a, seg.base) for a in seg.args[1:]])
+            return self._check("tf-readonly")
         if name == "find":
             return self._find(seg)
         if name == "printf" and seg.args[:1] and seg.args[0].startswith("-") and seg.args[0] not in ("-", "--"):
@@ -1547,54 +2026,23 @@ class Policy:
         if name in TEXT_ALL:
             return self._check(name)
         if name == "command" and seg.argv[1:2] == ["-v"]:
-            return self._check("command -v", paths=[(a, seg.base) for a in seg.argv[2:]])
+            return self._check("command -v")
         if name == "cd":
-            return self._check("cd", form_ok=seg.tracked_cd, why="cd outside the tracked prefix",
-                               paths=[(a, seg.base) for a in seg.args])
+            return self._check("cd")
         if name not in BASE_FLAGS:
             return None
         scan = BASE_FLAGS[name].scan(seg.args)
-        chk = self._check(name, flags_ok=scan.ok, why=scan.why)
-        base = seg.base
-        ops = list(scan.operands)
-        if name == "jq":
-            if ops:
-                flt = ops.pop(0)
-                if re.search(r"\b(import|include)\b", flt):
-                    chk["sensitive"] = "a jq filter that imports modules"
-        elif name in ("grep", "rg"):
-            patterned = not any(f in scan.seen for f in ("-e", "--regexp", "-f", "--file", "--files", "--type-list"))
-            if patterned and ops:
-                ops.pop(0)
-        elif name == "date":
-            if any(not o.startswith("+") for o in ops):
-                chk.update(form_ok=False, why="date with an operand other than +FORMAT")
-            ops = []
-        elif name in NO_OPERANDS:
-            if ops:
-                chk.update(form_ok=False, why=f"{name} takes no operands")
-        elif name == "uniq" and len(ops) > 1:
-            chk.update(form_ok=False, why="uniq with an output file")
-        chk["paths"] = [(o, base) for o in ops] + [(f, base) for f in scan.files] + \
-                       [(v, base) for v in scan.values if "/" in v]
-        if name == "diff":
-            for o, b in [(o, base) for o in ops] + [(f, base) for f in scan.files]:
-                full = o if os.path.isabs(o) or b is None else os.path.join(b, o)
-                if os.path.isdir(full):
-                    chk.update(form_ok=False, why="diff with a directory operand")
-        return chk
+        return self._check(name, flags_ok=scan.ok, why=scan.why)
 
     @staticmethod
-    def _check(rule, flags_ok=True, form_ok=True, why="", paths=(), sensitive=None):
-        return {"rule": rule, "flags_ok": flags_ok, "form_ok": form_ok, "why": why, "paths": list(paths),
-                "sensitive": sensitive}
+    def _check(rule, flags_ok=True, form_ok=True, why=""):
+        return {"rule": rule, "flags_ok": flags_ok, "form_ok": form_ok, "why": why}
 
     def _find(self, seg):
-        args, i, paths, chk = seg.args, 0, [], self._check("find")
+        args, i, chk = seg.args, 0, self._check("find")
         while i < len(args) and args[i] in FIND_GLOBAL:
             i += 1
         while i < len(args) and not (args[i].startswith("-") or args[i] in ("(", ")", "!", ",")):
-            paths.append((args[i], seg.base))
             i += 1
         while i < len(args):
             a = args[i]
@@ -1603,12 +2051,10 @@ class Policy:
             elif a in FIND_TEXT and i + 1 < len(args):
                 i += 2
             elif a in FIND_FILE and i + 1 < len(args):
-                paths.append((args[i + 1], seg.base))
                 i += 2
             else:
                 chk.update(flags_ok=False, why=f"find primary {a} is not on the allowlist")
                 break
-        chk["paths"] = paths
         return chk
 
     def _git(self, seg):
@@ -1622,12 +2068,6 @@ class Policy:
             chk.update(flags_ok=False, why="a format that verifies signatures (runs gpg)")
         if scan.ok and sub != "for-each-ref" and any(_git_named_format(f, v) for f, v in scan.pairs):
             chk.update(flags_ok=False, why="a named format that is not built in (a config alias)")
-        base = self._cmd_base(seg)
-        ops = list(scan.operands)
-        if sub == "grep" and ops and not any(f in scan.seen for f in ("-e", "-f")):
-            ops.pop(0)
-        chk["paths"] = self._dir_paths(seg)[0] + [(o, base) for o in ops] + [(f, base) for f in scan.files] + \
-            [(v, base) for v in scan.values if "/" in v]
         return chk
 
     @staticmethod
@@ -1673,8 +2113,6 @@ class Policy:
             chk = self._check("gh api", flags_ok=scan.ok, why=scan.why)
             at_files = [v.partition("=")[2][1:] for f, v in fields
                         if f == "-F" and v.partition("=")[2].startswith("@")]
-            chk["paths"] = self._at_values(seg.args, seg.base) + [(f, seg.base) for f in scan.files] + \
-                [(f, seg.base) for f in at_files if f != "-"]
             if any("=@" in a for a in seg.args):
                 # a @file value in any spelling the scan did not prove in-root
                 chk.update(form_ok=False, why="gh api with a =@ argument")
@@ -1692,21 +2130,7 @@ class Policy:
         if flags is None:
             return None
         scan = flags.scan(seg.args)
-        chk = self._check("gh " + " ".join(sub), flags_ok=scan.ok, why=scan.why)
-        chk["paths"] = self._at_values(seg.args, seg.base) + [(f, seg.base) for f in scan.files]
-        return chk
-
-    @staticmethod
-    def _at_values(args, base):
-        """file://, fileb:// and @ values as paths (aws parameter files are refused outright, see _aws_param_file)."""
-        out = []
-        for a in args:
-            v = a.partition("=")[2] if a.startswith("-") and "=" in a else a
-            for prefix in ("fileb://", "file://", "@"):
-                if v.startswith(prefix):
-                    out.append((v[len(prefix):], base))
-                    break
-        return out
+        return self._check("gh " + " ".join(sub), flags_ok=scan.ok, why=scan.why)
 
     def _aws(self, seg):
         if len(seg.sub) < 2:
@@ -1728,7 +2152,6 @@ class Policy:
             chk.update(form_ok=False, why="aws s3api get-object writes an outfile")
         if _aws_param_file(seg.args):
             chk.update(form_ok=False, why="aws parameter file")
-        chk["paths"] = self._at_values(seg.args, seg.base)
         return chk
 
     def _terraform(self, seg):
@@ -1741,7 +2164,7 @@ class Policy:
         if allowed is None:
             return None
         chk = self._check("terraform " + " ".join(sub))
-        ops, files, k, args = [], [], 0, seg.args
+        ops, k, args = [], 0, seg.args
         while k < len(args):
             a = args[k]
             if a.startswith("-"):
@@ -1757,21 +2180,14 @@ class Policy:
                         chk.update(flags_ok=False, why=f"terraform flag {a} without a value")
                         break
                     k += 1
-                    val = args[k]
-                if kind == FILE:
-                    files.append(val)
             else:
                 ops.append(a)
             k += 1
-        dirs, base = self._dir_paths(seg)
-        paths = dirs + [(f, base) for f in files]
         if sub == ("show",):
-            paths += [(o, base) for o in ops]
             if len(ops) > 1:
                 chk.update(form_ok=False, why="terraform show with more than one operand")
         elif sub in (("validate",), ("version",)) and ops:
             chk.update(form_ok=False, why=f"terraform {sub[0]} with operands")
-        chk["paths"] = paths
         return chk
 
     def _allow_match(self, seg):
@@ -1779,14 +2195,6 @@ class Policy:
         return any(norm[:len(r)] == r for r in self.allow_rules)
 
     # -- predicates (plan §4)
-
-    def known_read(self, seg):
-        if not seg.plain or seg.opaque or not self._exec_ok(seg):
-            return False
-        chk = self.builtin(seg)
-        if chk is not None:
-            return chk["flags_ok"] and chk["form_ok"]
-        return self._allow_match(seg)
 
     def allow_hit(self, seg):
         if not seg.plain or seg.opaque or not self._qualified_ok(seg) or not self._allow_match(seg):
@@ -1833,35 +2241,6 @@ class Policy:
                 a in ("-t", "--show-token") or a.startswith("--show-token=") or
                 (re.fullmatch(r"-[at]+", a) and "t" in a) for a in args):
             return "gh auth status --show-token"
-        return None
-
-    def _class_paths(self, seg):
-        """The segment's path operands by command class (plan §4 `sensitive`), with their bases."""
-        chk = self.builtin(seg)
-        if chk is not None:
-            return chk["paths"]
-        dirs, base = self._dir_paths(seg)
-        if seg.name in ("gh", "aws", "kubectl", "terraform"):
-            return dirs + self._at_values(seg.args, seg.base)
-        if seg.name == "git":
-            return dirs + [(a, base) for a in seg.args if not a.startswith("-")] + \
-                [(a.partition("=")[2], base) for a in seg.args if a.startswith("-") and "/" in a.partition("=")[2]]
-        return []
-
-    def sensitive(self, seg):
-        """A reason when the segment reads secrets or a path outside the roots, else None."""
-        why = self._secret_op(seg)
-        if why:
-            return why
-        for t in seg.inputs:
-            if not self.in_roots(t, seg.base):
-                return f"input redirection from {t} outside the read roots"
-        chk = self.builtin(seg)
-        if chk is not None and chk["sensitive"]:
-            return chk["sensitive"]
-        for text, base in self._class_paths(seg):
-            if not self.in_roots(text, base):
-                return f"path {text} outside the read roots"
         return None
 
     def remote_write(self, seg):
@@ -1924,10 +2303,6 @@ class Policy:
     def self_control(self, text, p=None):
         return self.deny_hit(text, p, SELF_RULES)
 
-    def _relative_after_break(self, seg):
-        targets = seg.inputs + seg.outputs + [t for t, _ in self._class_paths(seg)]
-        return any(not os.path.isabs(t) and t != "/dev/null" for t in targets)
-
     # -- decision functions (plan §4)
 
     def _deny_checks(self, text, p, self_check):
@@ -1939,33 +2314,206 @@ class Policy:
         return None
 
     def decide_shell_read(self, text):
+        """Local commands and shell grammar run: the sandbox blocks local writes. Only a command that can reach a
+        remote service is gated: a known remote mutation is denied, anything else remote goes to the caller."""
         if not self.allow_shell:
             return Decision("deny", "shell is not offered at this level")
-        p = self.parse(text)
-        d = self._deny_checks(text, p, True)
+        d = self._deny_checks(text, self.parse(text), True)
+        return d or self._read_text(text, 0)
+
+    def _read_text(self, text, depth):
+        try:
+            cmds = extract(text)
+        except Undecidable as e:
+            return Decision("caller", f"unparseable: {e}")
+        return _worst([self._read_cmd(c, depth) for c in cmds], "local commands only")
+
+    @staticmethod
+    def _read_seg(argv):
+        """A Segment for the remote tables, or None when a tool option before the subcommand is not known."""
+        seg = Segment(0)
+        seg.argv, seg.args = list(argv), list(argv[1:])
+        seg.name = argv[0].rsplit("/", 1)[-1].casefold()  # a case-insensitive volume runs GIT as git
+        seg.name = "terraform" if seg.name == "tofu" else seg.name
+        seg.qualified = "/" in argv[0]
+        if seg.name in SKIP and seg.name != "git" and _tool_head(seg):
+            return None
+        return seg
+
+    def _read_cmd(self, cmd, depth):
+        argv, dyn = cmd.argv, cmd.dyn
+        if depth > 8:
+            return Decision("caller", "commands nested too deeply")
+        if dyn[0]:
+            return Decision("caller", "the command name is assembled at run time")
+        if any(w.startswith(("/dev/tcp/", "/dev/udp/")) for w in argv + cmd.targets):
+            return Decision("caller", "a /dev/tcp or /dev/udp path reaches the network")
+        name, args, seg = argv[0].rsplit("/", 1)[-1].casefold(), argv[1:], self._read_seg(argv)
+        why = self._read_remote_write(name, seg, args)
+        if why:
+            return Decision("deny", f"{why} is a remote write; leave it to the caller")
+        why = self._secret_op(seg) if seg is not None else None
+        if why:
+            return Decision("caller", why)
+        if "/" in argv[0] and not (argv[0].startswith("/") and self._which_real(name) == os.path.realpath(argv[0])):
+            return Decision("caller", f"{argv[0]} runs a script")
+        # what a wrapper runs is decided on its own: an allow rule for `time` is not one for `time git push`
+        d = self._read_wrapped(name, args, dyn[1:], cmd, depth)
         if d:
             return d
-        if not p.decidable:
-            return Decision("caller", f"undecidable: {p.undecidable}")
-        for seg in p.segments:
-            why = self.remote_write(seg)
-            if why:
-                return Decision("deny", f"{why} is a remote write; leave it to the caller")
-        if p.cd_untracked:
-            return Decision("caller", "a cd, pushd or popd outside the tracked cd prefix")
-        for seg in p.segments:
-            if seg.after_break and self._relative_after_break(seg):
-                return Decision("caller", "a relative path after the tracked cd prefix was broken")
-        for seg in p.segments:
-            if seg.opaque:
-                return Decision("caller", f"{seg.name} runs another command")
-            why = self.sensitive(seg)
-            if why:
-                return Decision("caller", why)
-        for seg in p.segments:
-            if not self.known_read(seg):
-                return Decision("caller", f"{' '.join(seg.norm[:3])} is not a known read")
-        return Decision("approve", "known read")
+        if seg is not None and self._allow_match(seg):
+            return Decision("approve", "matches --allow-shell")
+        return self._read_tool(name, seg, args, cmd, depth)
+
+    def _read_remote_write(self, name, seg, args):
+        if name == "git":
+            sub, rest, _ = _git_head(args)
+            if sub in GIT_REMOTE_WRITES or (sub == "lfs" and rest[:1] == ["push"]):
+                return f"git {sub}"
+            return None
+        if name in ("curl", "wget", "http", "https", "xh", "xhs"):
+            return _http_write(name, args)
+        if name == "helm":
+            sub = _helm_sub(args)
+            return f"helm {sub}" if sub in HELM_WRITES else None
+        return self.remote_write(seg) if seg is not None else None
+
+    def _read_wrapped(self, name, args, dyn, cmd, depth):
+        """The verdict for a command that runs other commands (wrappers, find -exec, shells, eval, watch), else
+        None."""
+        if name == "command" and args[:1] in (["-v"], ["-V"]):
+            return Decision("approve", "command -v")
+        if name in WRAPPERS:
+            if name == "env" and any(a == "-S" or a.startswith("--split-string") for a in args):
+                return Decision("caller", "env -S splits a string into a command")
+            k = _after_options(args, WRAPPERS[name])
+            while name == "env" and k < len(args) and ASSIGNMENT.match(args[k]):
+                k += 1
+            k += name == "timeout"
+            if k >= len(args):
+                return Decision("approve", f"{name} without a command")
+            return self._read_cmd(Cmd(args[k:], dyn[k:], (), cmd.stdin), depth + 1)
+        if name == "find":
+            out, k = [], 0
+            while k < len(args):
+                if args[k] in FIND_EXEC:
+                    j = k + 1
+                    while j < len(args) and args[j] not in (";", "+"):
+                        j += 1
+                    if j > k + 1:
+                        out.append(self._read_cmd(Cmd(args[k + 1:j], dyn[k + 1:j]), depth + 1))
+                    k = j
+                k += 1
+            return _worst(out, "find")
+        if name in ("eval", "watch", "trap"):
+            k = _after_options(args, {"-n", "--interval"}) if name == "watch" else 0
+            # trap's first word is the code; the rest are signal names
+            words = args[k:k + 1] if name == "trap" and len(args) > k + 1 else args[k:]
+            if any(dyn[k:k + len(words)]):
+                return Decision("caller", f"{name} of text assembled at run time")
+            return self._read_text(" ".join(words), depth + 1)
+        if name in SHELLS:
+            k = 0
+            while k < len(args):
+                a = args[k]
+                if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
+                    if k + 1 >= len(args):
+                        return Decision("approve", f"{name} -c without a script")
+                    if dyn[k + 1]:
+                        return Decision("caller", f"{name} -c with a script assembled at run time")
+                    return self._read_text(args[k + 1], depth + 1)
+                if a in ("-o", "+o", "-O", "+O"):
+                    k += 2
+                elif a.startswith(("-", "+")):
+                    k += 1
+                else:
+                    return Decision("caller", f"{name} runs the script {a}")
+            return self._read_stdin(name, cmd, depth, True)
+        return None
+
+    def _read_stdin(self, name, cmd, depth, shell):
+        bodies = [h["body"] for h in cmd.stdin]
+        if not bodies:
+            return Decision("caller", f"{name} reads its program from standard input")
+        if shell:
+            return _worst([self._read_text(b, depth + 1) for b in bodies], f"{name} script without remote commands")
+        whys = [w for w in (_inline_code(name, b) for b in bodies) if w]
+        return Decision("caller", whys[0]) if whys else Decision("approve", "inline code without network or exec")
+
+    def _read_interpreter(self, name, kind, args, dyn, cmd, depth):
+        letters = {f[1] for f in CODE_FLAGS[kind] if len(f) == 2}
+        k = 0
+        while k < len(args):
+            a = args[k]
+            if a in CODE_FLAGS[kind] or (a.startswith("-") and not a.startswith("--") and len(a) > 2 and
+                                         a[-1] in letters):
+                if k + 1 >= len(args):
+                    return Decision("approve", f"{name} without code")
+                if dyn[k + 1]:
+                    return Decision("caller", f"{name} inline code assembled at run time")
+                why = _inline_code(name, args[k + 1])
+                return Decision("caller", why) if why else Decision("approve", "inline code without network or exec")
+            if kind == "python" and a == "-m":
+                mod = args[k + 1] if k + 1 < len(args) else ""
+                if mod in PYTHON_LOCAL_MODULES:
+                    return Decision("approve", f"python -m {mod}")
+                return Decision("caller", f"{name} -m {mod} runs a module")
+            if kind == "python" and a in ("-W", "-X"):
+                k += 2
+            elif a.startswith("-"):
+                k += 1
+            else:
+                return Decision("caller", f"{name} runs the script {a}")
+        if any(a in ("--version", "-V", "-v", "--help", "-h") for a in args):
+            return Decision("approve", f"{name} {args[0]}")
+        return self._read_stdin(name, cmd, depth, False)
+
+    def _read_tool(self, name, seg, args, cmd, depth):
+        if name in REMOTE_TOOLS or (name == "openssl" and args[:1] in (["s_client"], ["s_time"], ["ocsp"])):
+            return Decision("caller", f"{name} can reach a remote service")
+        if name in SCRIPT_TOOLS:
+            return Decision("caller", f"{name} runs project scripts")
+        if name in RUNNER_TOOLS:
+            return Decision("caller", f"{name} runs another command")
+        kind = "python" if PYTHON.fullmatch(name) else "node" if name in ("node", "nodejs") else \
+            name if name in CODE_FLAGS else None
+        if kind:
+            return self._read_interpreter(name, kind, args, cmd.dyn[1:], cmd, depth)
+        if name == "git":
+            return self._read_git(args)
+        if name in PACKAGE_LOCAL:
+            if name in SKIP and seg is None:
+                return Decision("caller", f"{name}: an option before its subcommand is not known")
+            sub = (seg.sub if name in SKIP else args)[:1]
+            if sub and sub[0] in PACKAGE_LOCAL[name]:
+                return Decision("approve", f"{name} {sub[0]}")
+            return Decision("caller", f"{' '.join([name] + sub)} may use the network or run scripts")
+        if name == "helm":
+            sub = _helm_sub(args)
+            return Decision("approve", f"helm {sub}") if sub in HELM_READS else \
+                Decision("caller", f"helm {sub} is not a known read")
+        if name in ("gh", "aws", "terraform", "tofu", "kubectl"):
+            if seg is None:
+                return Decision("caller", f"{name}: an option before its subcommand is not known")
+            if seg.name == "kubectl":
+                return Decision("approve", "kubectl read") if seg.sub[:1] and seg.sub[0] in KUBECTL_READS else \
+                    Decision("caller", f"{' '.join(seg.norm[:2])} is not a known read")
+            chk = self.builtin(seg)
+            if chk is not None and chk["flags_ok"] and chk["form_ok"]:
+                return Decision("approve", "known remote read")
+            return Decision("caller", (chk or {}).get("why") or f"{' '.join(seg.norm[:3])} is not a known read")
+        return Decision("approve", "local command")
+
+    @staticmethod
+    def _read_git(args):
+        sub, rest, configs = _git_head(args)
+        if any(GIT_RISKY_CONFIG.search(c.partition("=")[0]) for c in configs):
+            return Decision("caller", "git -c with a key that runs commands or reaches a remote")
+        ops = [a for a in rest if not a.startswith("-")]
+        if sub in GIT_NETWORK or (sub in GIT_NETWORK_SUB and ops[:1] and ops[0] in GIT_NETWORK_SUB[sub]) or \
+                (sub == "archive" and any(a.startswith("--remote") for a in rest)):
+            return Decision("caller", f"git {sub} can reach a remote")
+        return Decision("approve", "git")
 
     def decide_shell_auto(self, text):
         p = self.parse(text)

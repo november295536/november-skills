@@ -612,5 +612,76 @@ class Differential(unittest.TestCase):
         self.assertEqual(mismatches, [], f"{len(mismatches)} mismatches; first: {mismatches[:5]}")
 
 
+LOG_STUB = '#!/bin/sh\nprintf "%s\\n" "${0##*/}" >> "$RUN_LOG"\n'
+SHAPES = [
+    "{x}; {y}", "{x} && {y}", "{x} || {y}", "{x} | {y}", "{x} & {y}", "( {x} )", "{{ {x}; }}", "! {x}",
+    "if {x}; then {y}; else {z}; fi", "if {x}\nthen\n  {y}\nfi", "for v in 1 2; do {x}; done", "for v; do {x}; done",
+    "case k in k) {x};; *) {y};; esac", "case k in (j|k) {x} ;; esac", "echo $({x})", 'echo "$({x})"', "echo `{x}`",
+    "v=$({x}) {y}", "v=$({x})", "f() {{ {x}; }}; f", "function g {{ {x}; }}; g", "a9 <<EOF\n$({x})\nEOF\n",
+    "a9 <<'EOF'\n$(a8)\nEOF\n{x}", "a9 <(a8) <({x})", "echo ${{v:-$({x})}}", "[[ -n $({x}) ]] && {y}",
+    "(( $({x}) + 1 ))", "while read l; do {x}; done <<< 'q'", "{x} 2>&1 >/dev/null | {y}", "{x} # c\n{y}",
+    "{x} \\\n  arg", "A=1 B='a b' {x}", "echo \"$(echo \"$({x})\")\"", "{x} > out 2>/dev/null; {y}",
+    "for ((i=0; i<1; i++)); do {x}; done", "a9 <<-EOF\n\t$({x})\n\tEOF\n", "echo $(( 1 + $({x}) ))",
+]
+
+
+def gen_shell(rng, depth=0):
+    if depth > 2 or rng.random() < 0.3:
+        return f"a{rng.randint(1, 7)} " + rng.choice(["", "x", "'a b'", '"q"', "-n 1", "$HOME"])
+    shape = rng.choice(SHAPES)
+    return shape.format(**{k: gen_shell(rng, depth + 1) for k in "xyz"})
+
+
+@unittest.skipUnless(os.path.exists(BASH), "needs /bin/bash")
+class Extraction(unittest.TestCase):
+    """The read level's extractor: every program bash runs for a command (logging stubs, nothing real on PATH) is
+    among the commands `extract` finds, through loops, functions, substitutions, heredocs and redirections."""
+
+    def test_bash_runs_nothing_extract_misses(self):
+        root = os.path.realpath(tempfile.mkdtemp(prefix="policy-extract-"))
+        rng = random.Random(SEED)
+        corpus = list(dict.fromkeys([s.format(x="a1 x", y="a2", z="a3") for s in SHAPES] +
+                                    [gen_shell(rng) for _ in range(int(os.environ.get("EXTRACT_CORPUS", "400")))]))
+        try:
+            stubs = os.path.join(root, "stubs")
+            os.makedirs(stubs)
+            for k in range(1, 10):
+                with open(os.path.join(stubs, f"a{k}"), "w") as f:
+                    f.write(LOG_STUB)
+                os.chmod(os.path.join(stubs, f"a{k}"), 0o755)
+
+            def one(job):
+                n, text = job
+                case = os.path.join(root, str(n))
+                os.makedirs(case)
+                log = os.path.join(case, "log")
+                try:
+                    err = subprocess.run([BASH, "-c", text + "\nwait\n"], cwd=case, stdin=subprocess.DEVNULL,
+                                         capture_output=True, timeout=10,
+                                         env={"PATH": stubs, "RUN_LOG": log, "HOME": case}).stderr
+                except subprocess.TimeoutExpired:  # a generated function can recurse forever
+                    err = b""
+                ran = set()
+                if os.path.exists(log):
+                    with open(log) as f:
+                        ran = set(f.read().split())
+                try:
+                    found = {c.argv[0].rsplit("/", 1)[-1] for c in P.extract(text)}
+                except P.Undecidable:
+                    return text, ran, b"syntax error" in err or None
+                return text, ran, found
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(one, enumerate(corpus)))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+        missed = [(t, sorted(ran - found)) for t, ran, found in results if isinstance(found, set) and ran - found]
+        # unparseable text goes to the caller; bash must reject it too
+        unparsed = [t for t, _, found in results if found is None]
+        self.assertEqual(unparsed, [])
+        self.assertGreater(sum(1 for _, ran, _ in results if ran), 0.8 * len(results))
+        self.assertEqual(missed, [], f"{len(missed)} commands ran unseen; first: {missed[:5]}")
+
+
 if __name__ == "__main__":
     unittest.main()

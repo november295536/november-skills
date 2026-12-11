@@ -52,7 +52,7 @@ Copilot started are stopped with it (a macOS system binary detached with `nohup 
 | `--model M` | required | Copilot model id (see Models) |
 | `--effort E` | model default | `none minimal low medium high xhigh max`; prefer `xhigh` (see Effort) |
 | `--tools read\|auto\|all` | `auto` | see Choosing limits; a `--session` turn without it keeps the last turn's level. `edit` was removed (exit 3): use `auto` |
-| `--allow-shell CMD` | — | with `read`: offer the shell, and treat these commands as known reads; with `auto`: approve them without the judge. Not valid with `all` |
+| `--allow-shell CMD` | — | with `read`: offer the shell, and run these commands without asking; with `auto`: approve them without the judge. Not valid with `all` |
 | `--deny-shell CMD` | — | refuse these commands at every level, e.g. `'git reset'`, `'rm'` |
 | `--cwd DIR` | current dir | where Copilot works; it reads that repo's `AGENTS.md` and instructions |
 | `--add-dir DIR` | — | another directory Copilot may use (pass it for files outside the cwd) |
@@ -86,11 +86,12 @@ Copilot cannot drive its own run (`copilot-delegate approve` etc. are refused at
 
 - **`read` — answer only, review, research.** Use **`--policy read-shell`** (`--tools read` plus the shell, with
   `tf-readonly` allowed). The run is in the macOS sandbox: no local write succeeds anywhere but its tmp, so it
-  changes no files; the answer is the handoff. Known reads (git, `rg`, `grep`, `cat`, `ls`, `jq`, …; `gh`, `aws` and
-  `terraform` read commands with the machine's logins: pass `--env AWS_PROFILE`, run `aws sso login` first) run at
-  once; known remote writes (`git push`, `gh pr comment`, `aws … delete-*`, …) are denied; anything else, and paths
-  outside the cwd and `--add-dir`, **come to you** (`waiting_approval`). Add `--allow-shell CMD` for a command of
-  yours that should count as a read. Bare `--tools read` offers no shell at all.
+  changes no files; the answer is the handoff. Local commands and shell grammar (pipes, loops, `$(…)`, `python3 -c`
+  without network code, …) and `gh`, `aws`, `terraform` and `kubectl` read commands (with the machine's logins: pass
+  `--env AWS_PROFILE`, run `aws sso login` first) run at once; known remote writes (`git push`, `gh pr comment`,
+  `curl -X POST`, `aws … delete-*`, …) are denied; other commands that can reach a remote (`curl`, `ssh`,
+  `git fetch`, secret reads, package installs, `make`, `npm run`, scripts) **come to you** (`waiting_approval`). Add
+  `--allow-shell CMD` for a command of yours that should run without asking. Bare `--tools read` offers no shell.
   Web fetches are not reviewed. With a shell, the brief starts with a line telling Copilot not to change anything
   remote. Extra read-only paths for the sandbox (default `~/.config/gh`, `~/.aws`) are
   `sandbox_read_paths` in `~/.config/copilot-delegate/config.json`.
