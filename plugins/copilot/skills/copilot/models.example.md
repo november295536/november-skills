@@ -1,7 +1,8 @@
 # Model picks
 
-As of 2026-12. A template, not meant to be edited in place: copy it to `~/.config/copilot-delegate/models.md` and
-edit that copy to choose your models. Plugin updates replace this file but never touch your copy.
+As of 2026-12. The plugin ships these picks as the template `models.example.md`, which plugin updates replace. A copy
+at `~/.config/copilot-delegate/models.md` is the user's own: it wins over the template, plugin updates never touch it,
+and it is edited in place.
 `copilot-delegate models` shows what the account can use right now.
 
 ## Quality-first picks per task

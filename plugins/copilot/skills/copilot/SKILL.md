@@ -1,6 +1,6 @@
 ---
 name: copilot
-description: Delegate a task to GitHub Copilot CLI to use another vendor's model (GPT, Gemini, Grok, Claude via Copilot) — a second-opinion review, research, an implementation, a debugging run. Each call starts one headless Copilot session with one chosen model in the background and returns the answer, a summary and the diff. Use whenever you want a non-Anthropic model's work or opinion, or several reviewers from different vendors.
+description: Launch a subagent that runs on a model of your choice through GitHub Copilot (GPT, Gemini, Grok, Claude). It runs in the background; you can send it follow-ups, answer its questions, approve its tool calls and resume it later.
 ---
 
 # copilot — delegate one task to one Copilot model
@@ -196,8 +196,12 @@ every object, and OpenAI-style strict mode needs every property in `required`. A
 
 If `~/.config/copilot-delegate/models.md` exists, it holds the user's own picks and is authoritative. Otherwise use
 `${CLAUDE_PLUGIN_ROOT}/skills/copilot/models.example.md` as the default, and the first time you use the template in a
-conversation, mention that the user can copy it to `~/.config/copilot-delegate/models.md` to set their own. If neither can be read, pick from `copilot-delegate models`
-(what the account can use right now).
+conversation, mention that the user can make their own copy. When they want one and it does not exist yet, run
+`mkdir -p -m 700 ~/.config/copilot-delegate && cp ${CLAUDE_PLUGIN_ROOT}/skills/copilot/models.example.md ~/.config/copilot-delegate/models.md`.
+If neither file can be read, pick from `copilot-delegate models` (what the account can use right now).
+
+If a pick fails as unknown (exit 3), or the user's file has no pick for the task, check `copilot-delegate models`, fall
+back to the template, and tell the user their `models.md` may be out of date.
 
 **Several opinions** (e.g. a formal review): the same brief, one `--policy read-shell` run per family, then compare
 the answers yourself. Verify Gemini's line numbers and quotes item by item and drop only the bad items; its other
@@ -213,15 +217,16 @@ printf 'Review the change in /tmp/review.diff for correctness bugs. Numbered lis
 file:line, the problem and a fix. Write the whole list in your final message.\n' > /tmp/brief.md
 copilot-delegate run --model gpt-6.2-astra --effort xhigh --policy read-shell --add-dir /tmp --prompt-file /tmp/brief.md --wait 100
 
-# Three reviewers from three vendors, collected later (substitute your picks from models.md)
+# Three reviewers from three vendors, collected later (substitute your picks from models.md, each with an effort it
+# supports: `copilot-delegate models` shows them; omit --effort for the model default)
 for m in gpt-6.2-astra claude-opus-5.5 gemini-4-neon; do
   case $m in gemini-*) e=high ;; *) e=xhigh ;; esac   # Gemini refuses xhigh
-  copilot-delegate run --model $m --effort $e --policy read-shell --subagents off --prompt-file /tmp/brief.md
+  copilot-delegate run --model $m --effort $e --policy read-shell --subagents off --add-dir /tmp --prompt-file /tmp/brief.md
 done
 copilot-delegate wait <run_id> 100   # for each run id; exit 124 + waiting_approval → approve or deny
 
 # A structured review: findings as JSON in `structured`
-copilot-delegate run --model gpt-6.2-sol --policy read-shell --schema findings.schema.json --prompt-file /tmp/brief.md --wait 100
+copilot-delegate run --model gpt-6.2-sol --policy read-shell --schema findings.schema.json --add-dir /tmp --prompt-file /tmp/brief.md --wait 100
 
 # An implementation at auto, in a clone; a call the judge does not approve comes to you
 copilot-delegate run --model gpt-6.2-sol --effort xhigh --tools auto --isolate --prompt-file task.md

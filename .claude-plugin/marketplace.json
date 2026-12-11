@@ -9,7 +9,7 @@
     {
       "name": "copilot",
       "source": "./plugins/copilot",
-      "description": "Delegate a task to GitHub Copilot CLI to get another vendor's model (GPT, Gemini, Grok, Claude via Copilot): a second-opinion review, research, an implementation or a debugging run, in the background, with the answer, a summary and the diff.",
+      "description": "A subagent that runs on a model of your choice through GitHub Copilot (GPT, Gemini, Grok, Claude), with the copilot-delegate and tf-readonly commands.",
       "category": "development"
     }
   ]

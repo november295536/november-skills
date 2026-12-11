@@ -63,10 +63,15 @@ class SkillDoc(unittest.TestCase):
         self.assertIn("${CLAUDE_PLUGIN_ROOT}/skills/copilot/models.example.md", doc)
         self.assertIn("Verify Gemini's line numbers and quotes", doc)
         with open(MODELS, encoding="utf-8") as f:
-            self.assertIn("`gpt-6.2-astra`", f.read())
+            picks = f.read()
+        self.assertIn("`gpt-6.2-astra`", picks)
+        self.assertNotIn("copy it to", picks)  # also read as the user's copy
         if os.path.exists(README):  # absent in an installed copy
             with open(README, encoding="utf-8") as f:
-                self.assertIn("models.example.md | sort -V | tail -1)", f.read())
+                readme = f.read()
+            self.assertIn("[ -e ~/.config/copilot-delegate/models.md ] ||", readme)
+            self.assertIn("| sort -V | tail -1)", readme)
+            self.assertNotIn("cp -n", readme)
 
 
 if __name__ == "__main__":

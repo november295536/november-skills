@@ -4,7 +4,7 @@ A Claude Code plugin marketplace: one plugin per tool, under `plugins/`.
 
 | Plugin | What it does |
 |---|---|
-| [`copilot`](plugins/copilot/) | Delegates a task to GitHub Copilot CLI, so Claude can get another vendor's model (GPT, Gemini, Grok, or Claude through Copilot) for a second-opinion review, research, an implementation or a debugging run. Each call starts one headless Copilot session with one model in the background and returns the answer, a summary and the diff. Runs survive the call that started them, can be continued, and are cleaned up by `gc`. |
+| [`copilot`](plugins/copilot/) | A subagent that runs on a model of your choice through GitHub Copilot (GPT, Gemini, Grok, Claude), with the copilot-delegate and tf-readonly commands. |
 
 ## Install
 
@@ -13,13 +13,14 @@ claude plugin marketplace add november295536/november-skills
 claude plugin install copilot@november-skills
 ```
 
-Then make your own copy of the model picks and edit it to choose your models (this copies the template from the
-newest installed version; `-n` keeps an existing copy):
+Then make your own copy of the model picks and edit it to choose your models. The command copies the template from
+the newest installed version; if you already have a copy, it keeps it and still exits 0:
 
 ```bash
-mkdir -p ~/.config/copilot-delegate
-cp -n "$(ls -d ~/.claude/plugins/cache/november-skills/copilot/*/skills/copilot/models.example.md | sort -V | tail -1)" \
-  ~/.config/copilot-delegate/models.md
+mkdir -p -m 700 ~/.config/copilot-delegate
+[ -e ~/.config/copilot-delegate/models.md ] ||
+  cp "$(ls -d "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/plugins/cache/november-skills/copilot/*/skills/copilot/models.example.md \
+    | sort -V | tail -1)" ~/.config/copilot-delegate/models.md
 ```
 
 Plugin updates replace the plugin directory but never touch `~/.config/copilot-delegate/models.md`.

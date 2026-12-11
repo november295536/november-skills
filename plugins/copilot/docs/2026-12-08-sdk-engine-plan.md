@@ -763,18 +763,21 @@ phase before it obeys these rules; a change that cannot is redesigned.
    1. Check every run dir in the real state (not `status`): non-blocking `flock` on each run and session lock,
       and no live `supervisor.json` pid. Any active run → wait.
    2. Copy `~/.claude/skills/copilot` to `~/.cache/copilot-delegate/skill-backup-<date>`; back up
-      `~/.claude/settings.json` and the three memory files that cite the old paths.
+      `~/.claude/settings.json` and the memory files that cite the old skill paths or flags (find them with grep;
+      the owner had 9, in two projects).
    3. Install the plugin in the user scope with auto-update on.
    4. Move the old skill directory away; remove the `~/.local/bin/tf-readonly` symlink. Repeat step 1; a run
       started in between → roll back.
    5. `COPILOT_DELEGATE_STATE=~/.cache/copilot-delegate copilot-delegate doctor --adopt-state` (adoption refuses
       without an explicit `COPILOT_DELEGATE_STATE`); check that `/copilot` resolves to the plugin and reads the
       existing runs and sessions.
-   6. Update the three memory files to `copilot-delegate` and `--policy read-shell`.
-   7. Copy `skills/copilot/models.example.md` to `~/.config/copilot-delegate/models.md` and set the owner's picks.
+   6. Update those memory files to `copilot-delegate` and `--policy read-shell`.
+   7. Run the README Install copy command against the installed plugin, then set the owner's picks. It writes the
+      real `~/.config/copilot-delegate/models.md`, which `COPILOT_DELEGATE_CONFIG` does not redirect, so a
+      rehearsal uses a scratch `HOME`.
 
    **Rollback:** disable the plugin, move the backup back, restore the symlink, `settings.json` and the memory
-   files. The old skill ignores new fields; an SDK-engine run without a summary is settled by it as failed.
+   files, and restore or remove `~/.config/copilot-delegate/models.md`. The old skill ignores new fields; an SDK-engine run without a summary is settled by it as failed.
    After 1.0.0, `--engine cli` is an emergency fallback only and warns.
 
 ## 3. Architecture
@@ -1261,7 +1264,7 @@ has only a local bare remote, whose refs are checked after the run (R3-17).
 | 9 | 0.10.0 | Caller decisions and `auto` | user-input handler, approvals in `Policy`, `cmd_answer`, `cmd_approve`, `cmd_deny`, `ACTIVE`/`WAITABLE`, `--ask`, `--ask-timeout`, `--approval-timeout`, `--tools auto` (assisted mode); the legacy `edit` → `auto` resume mapping and `resume --tools` narrowing (R3-09) | answer by text and choice; invalid choice → 3; ask timeout; approval approve / deny / timeout / late answer / several pending / bare `approve` → 3 after a sole pending approval was replaced / stop while waiting / deadline first / `status` responsive while pending; `wait` returns both waiting states; judge statuses mapped; hook-kind request with assessment; an invocation without the assessment key → `waiting_approval` (R4-04); a reused verdict only for the same id, operation class and normalised target (R4-05, R5-11); what the caller sees for `excluded` and `failed` (R5-09); `write_bash` input with a deny rule, at each level (R5-08); a late `approve` after the deadline with a fake clock → timeout, exit 3 (R5-12); a question and an approval pending together, in both arrival and both resolution orders (`pending_kinds`, state precedence; R7-12); the caller round-trip for `cat` of a file in a git grant (R7-13); a v1 `tools: edit` record resumes at `auto` with a warning and with `--tools read` at `read`, `resume --tools all` on an `auto` record → 3 | `waiting_input` and `waiting_approval` visible in `wait`, `status`, `result`. Verify: V12, the typed-request list, `write_bash` arguments, both requests and ids per call, judge billing, whether a read in an `--add-dir` directory at `auto` produces a request (R4-10) | **2.7**: ask round trip (V12); `read` undecided call approved and denied by the caller; approval timeout; `auto` judge approve, `requireApproval` → caller; auto-approved shell call reviewed via hook `ask`; a handler record for every tool whose policy depends on one, and the expected hook and child-request coverage for the documented exceptions (`task`, reads in `--add-dir` directories) (R5-15); judge billing; caller approvals per `read` run logged (UD-4) |
 | 10 | 0.11.0 | Structured output and context control | `--schema`, `--system-file`, `--instructions-dir`; `session_options`; `finalize` | schema subset → 3; non-JSON and wrong-shape answers → `schema_mismatch`; schema on every non-immediate turn; options re-supplied on resume | Summary fields present | **1.0** |
 | 11 | 1.0.0 | Switch the default engine (parity changes X1–X5, X8–X11) | default `sdk`; `--tools edit` → 3; `hooks/hooks.json` shipped; `policies/read-shell.json` → `tools: read`; `SKILL.md`; `docs/upgrade-checklist.md` (G5); design doc; changelog lists every parity change | read-shell policy end to end on the fake; AC-C1 vectors | **Pre-default gate:** suite green; `smoke.py --all` green; every MUST except AC-I10 checked off; rule 6 rehearsal passes; cutover and rollback rehearsed in a scratch config directory | **≈ 10**: `smoke --all` (≈ 6) + one `auto` run per vendor family (Claude, GPT, Gemini, Grok), each with one native write (R2-24), and one `read` run per vendor family (GPT, Gemini, Claude, Grok; R7-17) that searches and reads files (R6-01) + rehearsal resume; caller approvals per `read` run logged (UD-4) |
-| 12 | 1.1.x | Cutover (fixes found in rehearsal only) | the user's settings, the old skill directory, three memory files | — | **Cutover gate:** rule 7 steps 1–7 done; one real three-vendor review through the plugin; auto-update picks up a patch release (explicit `claude plugin marketplace update` + `plugin update` in the check) | ≈ 3 |
+| 12 | 1.1.x | Cutover (fixes found in rehearsal only) | the user's settings (auto-update), the old skill directory, the memory files, `models.md` | — | **Cutover gate:** rule 7 steps 1–7 done; one real three-vendor review through the plugin; auto-update picks up a patch release (explicit `claude plugin marketplace update` + `plugin update` in the check) | ≈ 3 |
 | 13 | 1.2.0 | Remove the CLI engine, after the soak | delete `build_argv`, `tool_args`, `deny_args`, `ALWAYS_FLAGS`, `INVALID_REQUEST`, the ACP code, `copilot_bin`, `--engine`, `tests/fake_copilot.py`; keep the offline JSONL decoder for settle | settle of a leftover CLI-engine run; `state-v1` still passes | **Post-cutover gate:** AC-I10 (including the unforced auto-update) and the soak (§10) met; suite green on one engine | 0 |
 
 **Live budget (U4, M19):** no limit; checks are not trimmed for cost. Estimate: pre-default (phases 0–11) about 23
@@ -1761,6 +1764,15 @@ phase 4b.
   `copilot` skill. Invoking `/copilot` needs a logged-in Claude in the scratch config: deferred to the phase-12
   cutover by user decision, 2026-12-11. The update to 1.0.0 is re-run after its push and tag.
 - **Review round 1:** a CLI-engine `all` record resumed on the SDK engine's `all` now carries an X9 warning.
+
+**Phase 12 outcomes (in progress, 2026-12-11):**
+
+- Rule 7 steps 1–7 were done on the owner's machine; the plugin is 1.1.0 at user scope with auto-update on.
+- `/copilot` resolves to the plugin, which closes the AC-I2 leg deferred in phase 11.
+- The gate's three-vendor review ran through the plugin: `gpt-6.2-sol` 1.0, `claude-opus-5.5` 15.0 and
+  `gemini-4-neon` 1.0 premium requests, all `done`, no files changed. Each run hit `waiting_approval` once on a
+  read the rules could not classify, and the caller approved it.
+- 1.1.1 (doc fixes from the cutover) is the patch release that checks auto-update.
 
 ## 6. Documented parity changes
 

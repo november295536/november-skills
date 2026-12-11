@@ -3,6 +3,25 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 1.1.1
+
+Doc fixes found during the cutover; no code change.
+
+- The skill description now says what the skill is: a background subagent on a model of your choice through
+  Copilot, which you can send follow-ups, answer, approve and resume.
+- README Install: the copy step uses `[ -e … ] || cp …` (an existing `models.md` is kept and the command exits 0),
+  creates the directory with mode 700 and honours `CLAUDE_CONFIG_DIR`.
+- The `models.example.md` header reads true both as the template and as the user's copy.
+- `SKILL.md` Models: the copy command for when the user wants their own picks, and a fallback when a pick is unknown
+  (exit 3) or missing: check `copilot-delegate models`, use the template, and tell the user `models.md` may be out
+  of date.
+- `SKILL.md` examples whose brief is under `/tmp` pass `--add-dir /tmp`, so the read does not come to the caller as
+  `waiting_approval`; substituted reviewer picks use an effort the model supports.
+- The plugin and marketplace descriptions match: a subagent on a model of your choice, with the `copilot-delegate`
+  and `tf-readonly` commands.
+- Plan: rule 7 generalised (memory files found with grep; the `models.md` copy and its rollback; rehearse with a
+  scratch `HOME`), and the phase 12 outcomes so far.
+
 ## 1.1.0
 
 - The model picks (per-task table, not-recommended list, reviewer roster, per-model review timings) moved out of
