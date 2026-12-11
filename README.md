@@ -14,19 +14,21 @@ claude plugin install copilot@november-skills
 ```
 
 Then make your own copy of the model picks and edit it to choose your models. The command copies the template from
-the newest installed version; if you already have a copy, it keeps it and still exits 0:
+the newest installed version; if you already have a copy, it keeps it and still exits 0. It needs 1.2.0 or later (on
+1.1.x the template is under `skills/copilot/`):
 
 ```bash
 mkdir -p -m 700 ~/.config/copilot-delegate
 [ -e ~/.config/copilot-delegate/models.md ] ||
-  cp "$(ls -d "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/plugins/cache/november-skills/copilot/*/skills/copilot/models.example.md \
+  cp "$(ls -d "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/plugins/cache/november-skills/copilot/*/skills/delegate/models.example.md \
     | sort -V | tail -1)" ~/.config/copilot-delegate/models.md
 ```
 
 Plugin updates replace the plugin directory but never touch `~/.config/copilot-delegate/models.md`.
 
 While the plugin is enabled, `copilot-delegate` and `tf-readonly` are on the PATH of Claude's Bash tool, and the
-skill loads as `/copilot` (or `/copilot:copilot` when another skill holds the name).
+skill loads as `/delegate` (or `/copilot:delegate` when another skill holds the name). The skill is `/delegate` from
+1.2.0; `/copilot` no longer resolves.
 
 Updates: `claude plugin marketplace update november-skills` and `claude plugin update copilot@november-skills`. To
 receive them automatically, set `extraKnownMarketplaces.november-skills.autoUpdate: true` in your Claude Code

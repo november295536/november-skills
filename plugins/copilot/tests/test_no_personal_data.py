@@ -99,7 +99,7 @@ class NoPersonalData(unittest.TestCase):
     def test_policies_and_skill_cite_no_local_paths(self):
         with open(os.path.join(PLUGIN, "policies", "read-shell.json")) as f:
             self.assertNotIn("add_dirs", json.load(f))
-        with open(os.path.join(PLUGIN, "skills", "copilot", "SKILL.md")) as f:
+        with open(os.path.join(PLUGIN, "skills", "delegate", "SKILL.md")) as f:
             skill = f.read()
         self.assertNotRegex(skill, r"~/\.claude/skills|~/\.local/bin|/policies/[a-z-]+\.json")
         self.assertIn("--policy read-shell", skill)

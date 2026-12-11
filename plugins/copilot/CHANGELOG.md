@@ -3,6 +3,17 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 1.2.0
+
+The skill is renamed from `copilot` to `delegate`; the plugin is still `copilot`. No code change.
+
+- Type `/delegate`, or `/copilot:delegate` when another skill holds the name. `/copilot` no longer resolves.
+- The template moved to `skills/delegate/models.example.md`; the README's copy command uses the new path.
+- Your `~/.config/copilot-delegate/models.md` is unaffected, as are the `copilot-delegate` and `tf-readonly`
+  commands and the state in `~/.cache/copilot-delegate`.
+- Update any notes, memory files and skills that still say `/copilot`.
+- Plan: phase 12 is done and the soak started 2026-12-11; the CLI-engine removal (phase 13) is now 1.3.0.
+
 ## 1.1.1
 
 Doc fixes found during the cutover; no code change.

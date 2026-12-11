@@ -2,7 +2,7 @@
 
 Date: 2026-12-08 (revision 10, after review rounds 1–9 and spikes A1–A9; phase 4b, 5, 6 and 7 outcomes added 2026-12-10;
 2026-12-11: phase 12 renumbered to 1.1.x and phase 13 to 1.2.0 because 1.1.0 moved the model picks into a
-user-copied `models.md` template).
+user-copied `models.md` template; later that day 1.2.0 renamed the skill to `delegate` and phase 13 moved to 1.3.0).
 Inputs: `2026-12-08-sdk-engine-context.md`, `2026-12-08-rpc-engine-spike-results.md` (T1–T10, R1–R7, A1–A9),
 `2026-12-08-sdk-engine-acceptance.md` (criteria, `AC-…`), `2026-12-08-sdk-engine-crosscheck.md` (X1–X5, G1–G7),
 `2026-12-08-plugin-distribution.md`, `reviews/2026-12-08-plan-review-consolidated.md` (not published; B1–B4, M1–M19, m1–m9,
@@ -790,7 +790,7 @@ november-skills/
   LICENSE (AGPL-3.0)  README.md  .github/workflows/{ci,release}.yml
   plugins/copilot/
     .claude-plugin/plugin.json         # name, version, license
-    LICENSE  skills/copilot/{SKILL.md,models.example.md}
+    LICENSE  skills/delegate/{SKILL.md,models.example.md}
     hooks/hooks.json                   # from 1.0.0: SessionStart → bin/copilot-delegate-setup
     bin/{copilot-delegate,copilot-delegate-setup,tf-readonly}
     lib/  policies/  tests/  docs/  requirements.lock  CHANGELOG.md
@@ -1265,7 +1265,7 @@ has only a local bare remote, whose refs are checked after the run (R3-17).
 | 10 | 0.11.0 | Structured output and context control | `--schema`, `--system-file`, `--instructions-dir`; `session_options`; `finalize` | schema subset → 3; non-JSON and wrong-shape answers → `schema_mismatch`; schema on every non-immediate turn; options re-supplied on resume | Summary fields present | **1.0** |
 | 11 | 1.0.0 | Switch the default engine (parity changes X1–X5, X8–X11) | default `sdk`; `--tools edit` → 3; `hooks/hooks.json` shipped; `policies/read-shell.json` → `tools: read`; `SKILL.md`; `docs/upgrade-checklist.md` (G5); design doc; changelog lists every parity change | read-shell policy end to end on the fake; AC-C1 vectors | **Pre-default gate:** suite green; `smoke.py --all` green; every MUST except AC-I10 checked off; rule 6 rehearsal passes; cutover and rollback rehearsed in a scratch config directory | **≈ 10**: `smoke --all` (≈ 6) + one `auto` run per vendor family (Claude, GPT, Gemini, Grok), each with one native write (R2-24), and one `read` run per vendor family (GPT, Gemini, Claude, Grok; R7-17) that searches and reads files (R6-01) + rehearsal resume; caller approvals per `read` run logged (UD-4) |
 | 12 | 1.1.x | Cutover (fixes found in rehearsal only) | the user's settings (auto-update), the old skill directory, the memory files, `models.md` | — | **Cutover gate:** rule 7 steps 1–7 done; one real three-vendor review through the plugin; auto-update picks up a patch release (explicit `claude plugin marketplace update` + `plugin update` in the check) | ≈ 3 |
-| 13 | 1.2.0 | Remove the CLI engine, after the soak | delete `build_argv`, `tool_args`, `deny_args`, `ALWAYS_FLAGS`, `INVALID_REQUEST`, the ACP code, `copilot_bin`, `--engine`, `tests/fake_copilot.py`; keep the offline JSONL decoder for settle | settle of a leftover CLI-engine run; `state-v1` still passes | **Post-cutover gate:** AC-I10 (including the unforced auto-update) and the soak (§10) met; suite green on one engine | 0 |
+| 13 | 1.3.0 (skill renamed in 1.2.0, 2026-12-11) | Remove the CLI engine, after the soak | delete `build_argv`, `tool_args`, `deny_args`, `ALWAYS_FLAGS`, `INVALID_REQUEST`, the ACP code, `copilot_bin`, `--engine`, `tests/fake_copilot.py`; keep the offline JSONL decoder for settle | settle of a leftover CLI-engine run; `state-v1` still passes | **Post-cutover gate:** AC-I10 (including the unforced auto-update) and the soak (§10) met; suite green on one engine | 0 |
 
 **Live budget (U4, M19):** no limit; checks are not trimmed for cost. Estimate: pre-default (phases 0–11) about 23
 premium requests (including the per-vendor `read` runs, R6-01), cutover about 3, post-cutover AC-I10 about 1. Judge
@@ -1765,14 +1765,19 @@ phase 4b.
   cutover by user decision, 2026-12-11. The update to 1.0.0 is re-run after its push and tag.
 - **Review round 1:** a CLI-engine `all` record resumed on the SDK engine's `all` now carries an X9 warning.
 
-**Phase 12 outcomes (in progress, 2026-12-11):**
+**Phase 12 outcomes (done, 2026-12-11):**
 
 - Rule 7 steps 1–7 were done on the owner's machine; the plugin is 1.1.0 at user scope with auto-update on.
 - `/copilot` resolves to the plugin, which closes the AC-I2 leg deferred in phase 11.
 - The gate's three-vendor review ran through the plugin: `gpt-6.2-sol` 1.0, `claude-opus-5.5` 15.0 and
   `gemini-4-neon` 1.0 premium requests, all `done`, no files changed. Each run hit `waiting_approval` once on a
   read the rules could not classify, and the caller approved it.
-- 1.1.1 (doc fixes from the cutover) is the patch release that checks auto-update.
+- 1.1.1 (doc fixes from the cutover) is the patch release that checks auto-update: `claude plugin marketplace
+  update` plus `claude plugin update` picked it up on the owner's machine, `doctor` was ok on 1.1.1, a new
+  session's `/copilot` loaded `copilot/1.1.1/skills/copilot`, and the user's `models.md` was untouched.
+- The soak started 2026-12-11.
+- 1.2.0 renames the skill to `delegate` (`/delegate`, or `/copilot:delegate` when another skill holds the name);
+  the plugin is still `copilot`.
 
 ## 6. Documented parity changes
 

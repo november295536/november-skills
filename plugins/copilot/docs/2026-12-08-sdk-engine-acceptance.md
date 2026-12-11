@@ -256,10 +256,10 @@ These criteria determine when the Copilot SDK (`microsoft-copilot-sdk`, Python, 
 
 ## I. Distribution and non-breaking development
 
-- **AC-I1 (MUST)** The repository is a valid marketplace monorepo: `.claude-plugin/marketplace.json` at the root and `plugins/copilot/.claude-plugin/plugin.json`, with the skill at `plugins/copilot/skills/copilot/SKILL.md` and an AGPL-3.0 `LICENSE` at the root and in `plugins/copilot/`.
+- **AC-I1 (MUST)** The repository is a valid marketplace monorepo: `.claude-plugin/marketplace.json` at the root and `plugins/copilot/.claude-plugin/plugin.json`, with the skill at `plugins/copilot/skills/delegate/SKILL.md` and an AGPL-3.0 `LICENSE` at the root and in `plugins/copilot/`.
   - **Verify:** Automated test (the coordinator's local suite; revision 11) — `claude plugin validate --strict` (pinned `@anthropic-ai/claude-code`, JSON-schema fallback if it needs auth) runs before every push: it passes on the marketplace root, and on the plugin it passes except for the single accepted claude.ai `bin/` warning (claude.ai refuses plugins with a `bin/` folder; Claude Code loads them). The check fails on any other warning or error.
 
-- **AC-I2 (MUST)** A user can add the marketplace, install the plugin and receive an update, and afterwards `copilot-delegate` and `tf-readonly` run as bare commands and `/copilot` loads the plugin's skill.
+- **AC-I2 (MUST)** A user can add the marketplace, install the plugin and receive an update, and afterwards `copilot-delegate` and `tf-readonly` run as bare commands and `/delegate` (`/copilot` before 1.2.0) loads the plugin's skill.
   - **Verify:** Live check — with `CLAUDE_CONFIG_DIR`, `COPILOT_DELEGATE_STATE`, `COPILOT_DELEGATE_CONFIG` and `COPILOT_DELEGATE_ENGINE_DIR` pointing at scratch paths: add the marketplace, install `copilot`, run `copilot-delegate status` from a Bash tool call, publish a higher version, update, and confirm the new version runs.
 
 - **AC-I3 (MUST)** Releases follow semver per plugin from 0.0.1: `version` appears only in `plugins/copilot/.claude-plugin/plugin.json`; the release check (`check_release.py`) fails unless a diff under `plugins/copilot/**` bumps it and adds the matching `CHANGELOG.md` heading; the tag `copilot-vX.Y.Z` is created after the push (by hand with `check_release.py --tag` while CI is disabled, revision 11); `hooks/hooks.json` ships from 1.0.0 only; and a new release installs with `claude plugin marketplace update` + `claude plugin update`.
@@ -284,7 +284,7 @@ These criteria determine when the Copilot SDK (`microsoft-copilot-sdk`, Python, 
   - **Verify:** Live check — run `status`, `result`, `gc` and `resume` (one fresh scratch conversation, haiku) on the copy with both the new plugin and the old skill; perform cutover and rollback in the scratch directory and confirm the old skill works again.
 
 - **AC-I10 (MUST, post-cutover gate)** After cutover, runs and sessions written by the old skill remain usable: `status` / `result` read them, `resume` and `run --session NAME` continue their conversations (including CLI-engine ones; legacy `tools: edit` records at `auto`, or `read` with `resume --tools read`), `gc` prunes and purges them by the unchanged rules, and records carry `format_version` so that a later plugin update can read the previous version's `run.json` and `session.json`. During the soak one unforced auto-update (`extraKnownMarketplaces.<mkt>.autoUpdate: true`) is observed (R2-24, R3-20).
-  - **Verify:** Automated test + Live check — `tests/test_format_compat.py` on `tests/fixtures/state-v1/` (settle, resume, status, gc; including a v1 `tools: edit` record); after cutover, `result` on one pre-cutover run and one `--session` turn on a pre-cutover session; the soak log shows one unforced auto-update to a new patch release.
+  - **Verify:** Automated test + Live check — `tests/test_format_compat.py` on `tests/fixtures/state-v1/` (settle, resume, status, gc; including a v1 `tools: edit` record); after cutover, `result` on one pre-cutover run and one `--session` turn on a pre-cutover session; the soak log shows one unforced auto-update to a new release (minor or patch; what counts is that auto-update picked it up without a manual step, since the 1.1.1 check covered patch pickup manually).
 
 ---
 

@@ -7,7 +7,7 @@ import unittest
 
 from helpers import cd
 
-SKILL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "skills", "copilot", "SKILL.md")
+SKILL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "skills", "delegate", "SKILL.md")
 MODELS = os.path.join(os.path.dirname(SKILL), "models.example.md")
 README = os.path.join(os.path.dirname(SKILL), "..", "..", "..", "..", "README.md")
 
@@ -60,18 +60,20 @@ class SkillDoc(unittest.TestCase):
         doc = text()
         self.assertNotIn("| Task |", doc)
         self.assertIn("~/.config/copilot-delegate/models.md", doc)
-        self.assertIn("${CLAUDE_PLUGIN_ROOT}/skills/copilot/models.example.md", doc)
+        self.assertIn("${CLAUDE_PLUGIN_ROOT}/skills/delegate/models.example.md", doc)
         self.assertIn("Verify Gemini's line numbers and quotes", doc)
         with open(MODELS, encoding="utf-8") as f:
             picks = f.read()
         self.assertIn("`gpt-6.2-astra`", picks)
         self.assertNotIn("copy it to", picks)  # also read as the user's copy
+        self.assertTrue(MODELS.endswith(os.path.join("skills", "delegate", "models.example.md")))
         if os.path.exists(README):  # absent in an installed copy
             with open(README, encoding="utf-8") as f:
                 readme = f.read()
             self.assertIn("[ -e ~/.config/copilot-delegate/models.md ] ||", readme)
             self.assertIn("| sort -V | tail -1)", readme)
             self.assertNotIn("cp -n", readme)
+            self.assertIn("/skills/delegate/models.example.md", readme)
 
 
 if __name__ == "__main__":

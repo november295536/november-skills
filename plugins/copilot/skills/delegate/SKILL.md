@@ -1,9 +1,9 @@
 ---
-name: copilot
+name: delegate
 description: Launch a subagent that runs on a model of your choice through GitHub Copilot (GPT, Gemini, Grok, Claude). It runs in the background; you can send it follow-ups, answer its questions, approve its tool calls and resume it later.
 ---
 
-# copilot — delegate one task to one Copilot model
+# delegate — run a subagent on a Copilot model
 
 `copilot-delegate` (on PATH while this plugin is enabled) starts a headless Copilot session in the background with
 **one model and one task**, and collects the result as files. Treat it like one of your own subagents: you choose the
@@ -195,9 +195,9 @@ every object, and OpenAI-style strict mode needs every property in `required`. A
 ## Models
 
 If `~/.config/copilot-delegate/models.md` exists, it holds the user's own picks and is authoritative. Otherwise use
-`${CLAUDE_PLUGIN_ROOT}/skills/copilot/models.example.md` as the default, and the first time you use the template in a
+`${CLAUDE_PLUGIN_ROOT}/skills/delegate/models.example.md` as the default, and the first time you use the template in a
 conversation, mention that the user can make their own copy. When they want one and it does not exist yet, run
-`mkdir -p -m 700 ~/.config/copilot-delegate && cp ${CLAUDE_PLUGIN_ROOT}/skills/copilot/models.example.md ~/.config/copilot-delegate/models.md`.
+`mkdir -p -m 700 ~/.config/copilot-delegate && cp "${CLAUDE_PLUGIN_ROOT}/skills/delegate/models.example.md" ~/.config/copilot-delegate/models.md`.
 If neither file can be read, pick from `copilot-delegate models` (what the account can use right now).
 
 If a pick fails as unknown (exit 3), or the user's file has no pick for the task, check `copilot-delegate models`, fall

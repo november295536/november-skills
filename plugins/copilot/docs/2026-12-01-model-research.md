@@ -28,7 +28,7 @@ gemini-4-neon (GA 2026-11-18), gemini-4-argon, mai-code-2 / mai-code-2-flash (20
 
 ## Unverified
 
-The AA speed figure used Neon xhigh, unavailable in Copilot; Neon review wall-clock in our own runs (update the waits in `skills/copilot/models.example.md` once measured); any
+The AA speed figure used Neon xhigh, unavailable in Copilot; Neon review wall-clock in our own runs (update the waits in `skills/delegate/models.example.md` once measured); any
 GPT-6.2 code-review benchmark; Gemini 4 prose / zh-TW quality.
 
 ## Sources
