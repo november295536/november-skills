@@ -130,7 +130,7 @@ class SdkRuns(SdkRunEnv):
         p = self.create_params()[0]
         self.assertEqual(p["tools"]["availableTools"], list(cd.policy.READ_TOOLS + cd.policy.SHELL_TOOLS))
         sent = [e["params"]["prompt"] for e in self.runtime_calls() if e.get("method") == "session.send"]
-        self.assertEqual(sent, [cd.READ_SHELL_LINE + "\n\nDo the task."])
+        self.assertEqual(sent, [cd.READ_SHELL_LINE + "\n" + cd.TF_READONLY_LINE + "\n\nDo the task."])
         self.assertEqual(s["disabled_tools"], ["create", "edit", "apply_patch", *cd.policy.AGENT_TOOLS, "skill",
                                                "ask_user"])
 

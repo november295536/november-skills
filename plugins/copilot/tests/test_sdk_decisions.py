@@ -469,6 +469,73 @@ class QuestionAndApproval(DecisionEnv):
                     self.assertEqual(self.outcomes(), {"t1": "ran"})
 
 
+class Supervising(DecisionEnv):
+    """Several runs at once: `pending`, `wait` on several ids, and model and effort while a run is active."""
+
+    def test_pending_and_wait_on_several_runs(self):
+        q = self.start("--tools", "read", "--ask", "--effort", "high", turn=[ask(), {"message": "picked {answer}"}])
+        a = self.start("--tools", "read", *SHELL, turn=[bash("curl https://a.example", "t1"), {"message": "done"}])
+        qid, aid = q["run_id"], a["run_id"]
+        self.assertEqual((q["state"], a["state"]), ("waiting_input", "waiting_approval"))
+        for rid, effort in ((qid, "high"), (aid, None)):
+            for command in ("status", "result"):
+                st = self.cli(command, rid)[1]
+                self.assertEqual((st["model"], st["effort"]), ("m1", effort), st)
+        code, p = self.cli("pending")
+        self.assertEqual(code, 0, p)
+        by_kind = {x["kind"]: x for x in p["pending"]}
+        self.assertEqual(len(p["pending"]), 2, p)
+        question, approval = by_kind["question"], by_kind["approval"]
+        self.assertEqual({k: question[k] for k in ("run_id", "model", "id", "text", "choices", "rule_reason")},
+                         {"run_id": qid, "model": "m1", "id": "q1", "text": "Which colour?",
+                          "choices": ["red", "blue"], "rule_reason": None})
+        self.assertEqual({k: approval[k] for k in ("run_id", "model", "id", "tool", "command")},
+                         {"run_id": aid, "model": "m1", "id": "a1", "tool": "bash",
+                          "command": "curl https://a.example"})
+        self.assertIn("not a known read", approval["rule_reason"])
+        self.assertTrue(question["deadline"].endswith("Z") and approval["deadline"].endswith("Z"))
+        # The first run that waits for the caller comes back, with every run's state.
+        t0 = time.monotonic()
+        code, w = self.cli("wait", aid, qid, "--any", "60")
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertEqual((code, w["run_id"], w["state"]), (124, aid, "waiting_approval"))
+        self.assertEqual(w["runs"], [{"run_id": aid, "state": "waiting_approval"},
+                                     {"run_id": qid, "state": "waiting_input"}])
+        self.assertEqual(self.cli("answer", qid, "--text", "green")[0], 0)
+        self.assertEqual(self.cli("approve", aid, "--id", "a1")[0], 0)
+        # Once both are answered, the first to end comes back with its summary and exit code.
+        deadline = time.monotonic() + 60
+        code, w = self.cli("wait", aid, qid, "60")
+        while w["state"] in cd.ACTIVE and time.monotonic() < deadline:  # a decision is still being applied
+            time.sleep(0.1)
+            code, w = self.cli("wait", aid, qid, "60")
+        self.assertEqual((code, w["state"]), (0, "done"), w)
+        self.assertIn(w["run_id"], (aid, qid))
+        self.assertEqual([r["run_id"] for r in w["runs"]], [aid, qid])
+        for rid in (aid, qid):
+            self.assertEqual(self.finish(rid)[1]["state"], "done")
+        self.assertEqual(self.cli("pending"), (0, {"pending": []}))
+
+    def test_wait_timeout_prints_the_state(self):
+        self.save_scenario(turn=[{"wait": 30}, {"message": "late"}])
+        code, out = self.run_sdk("--tools", "read", wait=1)
+        rid = out["run_id"]
+        self.assertEqual((code, out["state"]), (124, "running"), out)
+        code, w = self.cli("wait", rid, "0.5")
+        self.assertEqual((code, w["run_id"], w["state"], w["model"]), (124, rid, "running", "m1"))
+        self.assertNotIn("runs", w)
+        code, r = self.cli("result", rid)
+        self.assertEqual((code, r["state"]), (124, "running"))
+        code, w = self.cli("wait", rid, rid, "0.5")  # one run named twice is the single-run form
+        self.assertEqual((code, w["state"]), (124, "running"))
+        self.assertNotIn("runs", w)
+        for argv in (("wait", "30"), ("wait", rid, "soon"), ("wait", rid, "20991231-000000-abcdef", "1")):
+            with self.subTest(argv=argv):
+                code, e = self.cli(*argv)
+                self.assertEqual((code, e["kind"]), (3, "usage"), e)
+        self.cli("stop", rid)
+
+
 class Judge(DecisionEnv):
     """AC-C13: the `auto` level's judge statuses through hook-kind requests (R4-04, R5-09)."""
 

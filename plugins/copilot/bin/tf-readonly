@@ -7,7 +7,8 @@ set -e
 sub=$1; [ $# -gt 0 ] && shift
 case "$sub" in
   fmt)      exec terraform fmt -check -diff -recursive "${1:-.}" ;;
-  validate) [ -d .terraform ] || { echo "tf-readonly: no .terraform here (not initialised); validate needs 'terraform init', which is not allowed" >&2; exit 2; }
+  validate) [ -d .terraform ] || {
+              echo "tf-readonly: not initialised: run terraform init first (tf-readonly cannot)" >&2; exit 2; }
             exec terraform validate -no-color ;;
   version)  exec terraform version ;;
   graph)    exec terraform graph -type=plan ;;

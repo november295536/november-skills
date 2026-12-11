@@ -3,6 +3,19 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 1.3.0
+
+Fixes from a real multi-run review batch, where several runs were hard to supervise.
+
+- `wait RUN_ID RUN_ID… [SECONDS]` (`--any` may be added anywhere) returns as soon as any of the runs ends or waits
+  for you, and adds `runs: [{run_id, state}]`. A last word that is a number is the timeout; the single-run form is
+  unchanged.
+- `pending` prints every open question and approval across active runs.
+- `status` and `result` of an active run show `model` and `effort`.
+- `tf-readonly validate` outside an initialised directory says to run `terraform init` first; the read-shell brief
+  line mentions it.
+- Plan: the CLI-engine removal (phase 13) is now 1.4.0.
+
 ## 1.2.1
 
 - README drops upgrade notes that belong in the CHANGELOG.

@@ -105,3 +105,22 @@ class Launcher(Env):
 if __name__ == "__main__":
     import unittest
     unittest.main()
+
+
+class TfReadonly(Env):
+    def test_validate_needs_an_initialised_directory(self):
+        tf = os.path.realpath(os.path.join(HERE, "..", "bin", "tf-readonly"))
+        # terraform on PATH would make a missed check visible as a run instead of the message
+        stub = os.path.join(self.tmp, "terraform")
+        with open(stub, "w") as f:
+            f.write("#!/bin/sh\necho ran >&2\nexit 0\n")
+        os.chmod(stub, 0o755)
+        p = subprocess.run([tf, "validate"], cwd=self.tmp, capture_output=True, text=True,
+                           env={"PATH": f"{self.tmp}:/bin:/usr/bin"})
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(p.stderr.strip(),
+                         "tf-readonly: not initialised: run terraform init first (tf-readonly cannot)")
+        os.mkdir(os.path.join(self.tmp, ".terraform"))
+        p = subprocess.run([tf, "validate"], cwd=self.tmp, capture_output=True, text=True,
+                           env={"PATH": f"{self.tmp}:/bin:/usr/bin"})
+        self.assertEqual((p.returncode, p.stderr.strip()), (0, "ran"))

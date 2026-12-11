@@ -27,6 +27,7 @@ copilot-delegate run --model MODEL [options] --session NAME [--prompt-file F]   
 copilot-delegate run ... --wait 100           # block up to 100 s; prints the summary if finished, else exits 124
 copilot-delegate resume RUN_ID [--prompt-file F] [--tools LEVEL] [--timeout S] [--wait S] [--no-followup]
 copilot-delegate wait RUN_ID [SECONDS]        # default 100 s; returns at once on a waiting state
+copilot-delegate wait --any RUN_ID… [SECONDS]  # the first run that ends or waits for you, + `runs` [{run_id, state}]
 copilot-delegate result RUN_ID                # summary (124 while running or waiting)
 copilot-delegate status [RUN_ID]              # recent runs, or one run with progress, question and approvals (exit 0)
 copilot-delegate tail RUN_ID [--since N] [--wait S]   # the run's events from number N; next N in `next`
@@ -34,6 +35,7 @@ copilot-delegate send RUN_ID --prompt-file F [--mode immediate|enqueue] [--reque
 copilot-delegate interrupt RUN_ID [--prompt-file F] [--request-id ID]
 copilot-delegate answer RUN_ID (--text T | --choice N | --prompt-file F) [--id QID]
 copilot-delegate approve RUN_ID --id AID      # deny RUN_ID [--id AID] [--reason T]
+copilot-delegate pending                      # every open question and approval of the active runs (exit 0)
 copilot-delegate stop RUN_ID                  # stops Copilot and everything it started (124 = still stopping)
 copilot-delegate models [--refresh]           # entitled models; multiplier, or "unpriced": true
 copilot-delegate gc [--older-than DAYS] [--purge-after DAYS|never]
@@ -87,12 +89,14 @@ Copilot cannot drive its own run (`copilot-delegate approve` etc. are refused at
   changes no files; the answer is the handoff. Known reads (git, `rg`, `grep`, `cat`, `ls`, `jq`, …; `gh`, `aws` and
   `terraform` read commands with the machine's logins: pass `--env AWS_PROFILE`, run `aws sso login` first) run at
   once; known remote writes (`git push`, `gh pr comment`, `aws … delete-*`, …) are denied; anything else, and paths
-  outside the cwd and `--add-dir`, **come to you** (`waiting_approval`). Bare `--tools read` offers no shell at all.
+  outside the cwd and `--add-dir`, **come to you** (`waiting_approval`). Add `--allow-shell CMD` for a command of
+  yours that should count as a read. Bare `--tools read` offers no shell at all.
   Web fetches are not reviewed. With a shell, the brief starts with a line telling Copilot not to change anything
   remote. Extra read-only paths for the sandbox (default `~/.config/gh`, `~/.aws`) are
   `sandbox_read_paths` in `~/.config/copilot-delegate/config.json`.
-  - **Terraform:** use the wrapper `tf-readonly` (on PATH): `tf-readonly fmt [DIR]`, `validate` (in an initialised
-    dir), `version`, `graph`; it refuses everything else. Mention it in the brief.
+  - **Terraform:** use the wrapper `tf-readonly` (on PATH): `tf-readonly fmt [DIR]`, `validate` (only where
+    `terraform init` has run; it exits 2 elsewhere), `version`, `graph`; it refuses everything else. Mention it in
+    the brief.
 - **`auto` — change code with review.** Your `--deny-shell` and `--allow-shell` decide first; then Copilot's judge
   reviews each call, and whatever it does not approve comes to you. There is no built-in remote-write deny here: the
   judge approves what the brief names, a push, publish or comment included, and that call runs without you. Name
@@ -116,7 +120,9 @@ Copilot cannot drive its own run (`copilot-delegate approve` etc. are refused at
   A `send` right after `run` can exit 1 while Copilot is still starting; retry with the printed `--request-id`.
 - `interrupt RUN_ID --prompt-file F` stops the current work and continues with F; without F the run ends `aborted`
   / `interrupted` and `resume` continues it.
-- `wait` returns at once (exit 124) when the run waits for you:
+- `wait` and `result` always print `state`; `wait` returns at once (exit 124) when the run waits for you, and
+  `pending` lists what every active run waits for (`{run_id, model, kind, id, tool, command, text, rule_reason,
+  deadline}`):
   - `waiting_input`: `question {id, text, choices, deadline}` → `answer RUN_ID --text T` or `--choice N` (from 1).
     Unanswered by `--ask-timeout`, Copilot is told to decide itself.
   - `waiting_approval`: `approvals [{id, tool, target, command, stage, rule_reason, judge, agent_id, deadline}]` →
@@ -205,8 +211,8 @@ back to the template, and tell the user their `models.md` may be out of date.
 
 **Several opinions** (e.g. a formal review): the same brief, one `--policy read-shell` run per family, then compare
 the answers yourself. Verify Gemini's line numbers and quotes item by item and drop only the bad items; its other
-findings can still be right. Reviews take 5–60 minutes (Gemini Carbon is the slowest): don't stop after one `wait`, and
-don't block on a slow run if you can proceed without it.
+findings can still be right. Reviews take 5–60 minutes (Gemini Carbon is the slowest): supervise them as in Examples,
+and don't block on a slow run if you can proceed without it.
 
 ## Examples
 
@@ -217,13 +223,15 @@ printf 'Review the change in /tmp/review.diff for correctness bugs. Numbered lis
 file:line, the problem and a fix. Write the whole list in your final message.\n' > /tmp/brief.md
 copilot-delegate run --model gpt-6.2-astra --effort xhigh --policy read-shell --add-dir /tmp --prompt-file /tmp/brief.md --wait 100
 
-# Three reviewers from three vendors, collected later (substitute your picks from models.md, each with an effort it
-# supports: `copilot-delegate models` shows them; omit --effort for the model default)
-for m in gpt-6.2-astra claude-opus-5.5 gemini-4-neon; do
+# N reviewers in parallel (your picks from models.md, each with an effort it supports), supervised together
+for m in gpt-6.2-astra gemini-4-neon; do
   case $m in gemini-*) e=high ;; *) e=xhigh ;; esac   # Gemini refuses xhigh
   copilot-delegate run --model $m --effort $e --policy read-shell --subagents off --add-dir /tmp --prompt-file /tmp/brief.md
-done
-copilot-delegate wait <run_id> 100   # for each run id; exit 124 + waiting_approval → approve or deny
+done                                  # note each run_id
+copilot-delegate wait --any <id1> <id2> 300   # repeat until every entry in `runs` has ended:
+#   124 + waiting_*: `pending` lists every open call → approve/deny/answer each before its deadline, wait again
+#   0 or 2: that run ended → read its summary, keep waiting on the others; 124 + running: wait again
+copilot-delegate pending
 
 # A structured review: findings as JSON in `structured`
 copilot-delegate run --model gpt-6.2-sol --policy read-shell --schema findings.schema.json --add-dir /tmp --prompt-file /tmp/brief.md --wait 100

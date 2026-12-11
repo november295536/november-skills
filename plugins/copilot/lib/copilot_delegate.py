@@ -93,6 +93,8 @@ OUTWARD_LINE = ("Constraint from the caller: do not push, publish, deploy, or us
 # The SDK engine's line at `read` when shell is offered (X9, R2-13); `all` has none.
 READ_SHELL_LINE = ("You may read with gh, aws and terraform. Do not push, publish, deploy, comment or change anything "
                    "remote; leave that to the caller.")
+TF_READONLY_LINE = ("tf-readonly validate needs a directory where terraform init has run; it cannot initialise one, so "
+                    "skip validation where there is no .terraform.")
 FOLLOWUP_PROMPT = ("Your previous turn ended without a final answer. Do not start over, make no further changes and "
                    "run no commands: only write your complete final answer now, in your final message, from the work "
                    "you have already done, in the format the original instructions asked for.")
@@ -428,6 +430,8 @@ def compose_prompt(opts, brief, run_dir, engine="cli"):
     """Prefix the outward rule; redirect very large briefs to a file Copilot reads."""
     if engine == "sdk":
         lines = [READ_SHELL_LINE] if opts["tools"] == "read" and opts["allow_shell"] else []
+        if lines and "tf-readonly" in opts["allow_shell"]:
+            lines.append(TF_READONLY_LINE)
     else:
         lines = [OUTWARD_LINE]
     if opts["deny_shell"]:
@@ -1283,8 +1287,11 @@ def runs_dir():
     return os.path.join(state_dir(), "runs")
 
 
+RUN_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{6}")
+
+
 def run_path(run_id):
-    if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{6}", run_id or ""):
+    if not RUN_ID.fullmatch(run_id or ""):
         raise UsageError(f"not a run id: {run_id}")
     path = os.path.join(runs_dir(), run_id)
     if not os.path.isdir(path):
@@ -1322,7 +1329,8 @@ def current_state(run_dir, session_locked=False):
                 "error": f"run {rid} was {unknown_format(meta)}"}
     if "options" not in meta or not read_json(os.path.join(run_dir, "supervisor.json"), {}).get("pid"):
         return {"run_id": rid, "run_dir": run_dir, "state": "starting"}
-    st = {"run_id": rid, "run_dir": run_dir, "state": "running", "model_requested": meta["options"]["model"],
+    st = {"run_id": rid, "run_dir": run_dir, "state": "running", "model": meta["options"]["model"],
+          "effort": meta["options"].get("effort"), "model_requested": meta["options"]["model"],
           "session_uuid": meta.get("session_uuid"), "resumed_from": meta.get("resumed_from"),
           "warnings": meta.get("warnings", [])}
     waiting = read_json(os.path.join(run_dir, "waiting.json"))
@@ -1681,7 +1689,7 @@ def start_run(opts, brief, wait, resume=None, held=None, sdk=None):
             fcntl.flock(held, fcntl.LOCK_UN)
 
     if wait is not None:
-        return wait_for(run_dir, wait)
+        return wait_for([run_dir], wait)
     emit({"run_id": run_id, "run_dir": run_dir, "session": opts["session"], "session_uuid": meta["session_uuid"],
           "resumed_from": meta["resumed_from"], "state": "running", "warnings": meta["warnings"]})
     return EXIT_OK
@@ -1883,16 +1891,20 @@ def prepare_sdk_run(opts, brief, run_id, run_dir, created, sdk, home, sid, cwd, 
     return meta
 
 
-def wait_for(run_dir, seconds):
+def wait_for(run_dirs, seconds):
+    """Waits until one of the runs has ended or waits for the caller, and prints its state (the first run's on
+    timeout); with several runs, also `runs`: every run's id and state."""
     deadline = time.time() + float(seconds)
     while True:
-        st = current_state(run_dir)
-        if st["state"] not in WAITABLE:
+        states = [current_state(d) for d in run_dirs]
+        ready = next((st for st in states if st["state"] not in WAITABLE), None)
+        timed_out = ready is None and time.time() >= deadline
+        if ready is not None or timed_out:
+            st = ready or states[0]
+            if len(run_dirs) > 1:
+                st = dict(st, runs=[{"run_id": x["run_id"], "state": x["state"]} for x in states])
             emit(st)
-            return exit_for(st)
-        if time.time() >= deadline:
-            emit(st)
-            return EXIT_RUNNING
+            return EXIT_RUNNING if timed_out else exit_for(st)
         time.sleep(min(1, max(0, deadline - time.time())))
 
 
@@ -1909,7 +1921,23 @@ def exit_for(summary):
 
 
 def cmd_wait(args):
-    return wait_for(run_path(args.run), args.seconds)
+    """`wait RUN_ID… [SECONDS]`: a last word that is a number and not a run id is the timeout."""
+    words, seconds = list(args.runs) + list(args.any or []), 100.0
+    if not words:
+        raise UsageError("wait needs a run id")
+    if len(words) > 1 and not RUN_ID.fullmatch(words[-1]):
+        try:
+            seconds = float(words[-1])
+        except ValueError:
+            pass
+        else:
+            words.pop()
+    dirs = []
+    for w in words:
+        d = run_path(w)
+        if d not in dirs:
+            dirs.append(d)
+    return wait_for(dirs, seconds)
 
 
 def cmd_result(args):
@@ -1940,6 +1968,28 @@ def cmd_status(args):
                     "started": datetime.fromtimestamp(meta["created"]).isoformat(timespec="seconds"),
                     **({"pruned": True} if meta.get("pruned") else {})})
     emit({"runs": out})
+    return EXIT_OK
+
+
+def cmd_pending(args):
+    """Every open question and approval of the active runs, oldest run first."""
+    out = []
+    for rid in sorted(os.listdir(runs_dir())) if os.path.isdir(runs_dir()) else []:
+        rdir = os.path.join(runs_dir(), rid)
+        if os.path.exists(os.path.join(rdir, "summary.json")):
+            continue
+        st = current_state(rdir)
+        if st["state"] not in ("waiting_input", "waiting_approval"):
+            continue
+        base = {"run_id": rid, "model": st.get("model")}
+        q = st.get("question")
+        if q:
+            out.append(dict(base, kind="question", id=q.get("id"), text=q.get("text"), choices=q.get("choices"),
+                            rule_reason=None, deadline=q.get("deadline")))
+        for a in st.get("approvals") or []:
+            out.append(dict(base, kind="approval", id=a.get("id"), tool=a.get("tool"), command=a.get("command"),
+                            target=a.get("target"), rule_reason=a.get("rule_reason"), deadline=a.get("deadline")))
+    emit({"pending": out})
     return EXIT_OK
 
 
@@ -3499,7 +3549,10 @@ def make_parser():
     p.add_argument("--timeout", type=int); p.add_argument("--wait", type=float)
     p.add_argument("--no-followup", dest="followup", action="store_const", const=False)
     p.add_argument("--tools", choices=["read", "auto", "edit", "all"])
-    p = sub.add_parser("wait"); p.add_argument("run"); p.add_argument("seconds", nargs="?", type=float, default=100)
+    # --any marks waiting on several runs (the only mode); it takes words too, so it may stand anywhere among them
+    p = sub.add_parser("wait"); p.add_argument("runs", nargs="*", metavar="RUN_ID")
+    p.add_argument("--any", nargs="*", metavar="RUN_ID")
+    sub.add_parser("pending")
     p = sub.add_parser("result"); p.add_argument("run")
     p = sub.add_parser("status"); p.add_argument("run", nargs="?")
     p = sub.add_parser("stop"); p.add_argument("run")
@@ -3526,7 +3579,7 @@ def make_parser():
 
 COMMANDS = {"run": cmd_run, "resume": cmd_resume, "wait": cmd_wait, "result": cmd_result, "status": cmd_status,
             "stop": cmd_stop, "tail": cmd_tail, "send": cmd_send, "interrupt": cmd_interrupt, "answer": cmd_answer,
-            "approve": cmd_approve, "deny": cmd_deny, "gc": cmd_gc,
+            "approve": cmd_approve, "deny": cmd_deny, "pending": cmd_pending, "gc": cmd_gc,
             "models": cmd_models, "doctor": cmd_doctor}
 
 
@@ -3542,7 +3595,7 @@ def main(argv=None):
         args = make_parser().parse_args(argv)
         if not args.command:
             raise UsageError("a command is required: run, resume, wait, result, status, tail, send, interrupt, "
-                             "answer, approve, deny, stop, models, gc, doctor")
+                             "answer, approve, deny, pending, stop, models, gc, doctor")
         if args.command == "run" and args.subagents is not None:
             args.subagents = args.subagents == "on"
         if args.command == "doctor" and args.adopt_state:

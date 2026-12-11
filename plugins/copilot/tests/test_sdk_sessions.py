@@ -8,6 +8,7 @@ import signal
 
 from test_sdk_runs import SdkRunEnv
 
+READ_TF = cd.READ_SHELL_LINE + "\n" + cd.TF_READONLY_LINE
 MODE_CALLS = ["session.permissions.getMode", "session.permissions.clearResumeEscalation", "session.permissions.setMode",
               "session.permissions.getMode"]
 
@@ -441,9 +442,9 @@ class SdkResumes(SdkConversationEnv):
         self.assertTrue(p["permissions"]["sandbox"]["enabled"])
         self.assertIn(os.path.join(meta1["home"], "session-state", r1["session_uuid"]),
                       p["permissions"]["sandbox"]["userPolicy"]["filesystem"]["readonlyPaths"])
-        self.assertEqual(self.prompts_of(r2), [cd.READ_SHELL_LINE + "\n\nSecond."])
-        self.assertEqual(self.conversation_prompts(r2), [cd.READ_SHELL_LINE + "\n\nFirst.",
-                                                         cd.READ_SHELL_LINE + "\n\nSecond."])
+        self.assertEqual(self.prompts_of(r2), [READ_TF + "\n\nSecond."])
+        self.assertEqual(self.conversation_prompts(r2), [READ_TF + "\n\nFirst.",
+                                                         READ_TF + "\n\nSecond."])
         self.assertEqual((meta2["options"]["tools"], meta2["options"]["allow_shell"], meta2["options"]["timeout"]),
                          ("read", ["tf-readonly"], 900))
         self.assertEqual((r2["resumed_from"], r2["premium_requests"], meta2["engine"]), (r1["run_id"], 2, "sdk"))
