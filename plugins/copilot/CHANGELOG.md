@@ -3,6 +3,10 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 1.2.1
+
+- README drops upgrade notes that belong in the CHANGELOG.
+
 ## 1.2.0
 
 The skill is renamed from `copilot` to `delegate`; the plugin is still `copilot`. No code change.

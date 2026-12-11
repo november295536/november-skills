@@ -1,6 +1,6 @@
 {
   "name": "copilot",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "A subagent that runs on a model of your choice through GitHub Copilot (GPT, Gemini, Grok, Claude), with the copilot-delegate and tf-readonly commands.",
   "author": {
     "name": "november-skills maintainers"
