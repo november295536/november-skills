@@ -48,7 +48,7 @@ caller decision is pending the supervisor stays alive.
 | Level | Mode | Tools | Who decides |
 |---|---|---|---|
 | `read` | `manual` | view, grep, rg, glob, web tools; shell only with `--allow-shell` (`--policy read-shell`); no write tools | Rules first; anything they cannot approve goes to the caller. The OS sandbox (macOS) makes every local write outside the run's tmp fail. |
-| `auto` | `assisted` | everything but the always-excluded tools | Rules first (`--deny-shell`, the self-control deny, `--allow-shell`), then the runtime's judge; only its `approve` runs a call, anything else goes to the caller. |
+| `auto` | `assisted` | everything but the always-excluded tools | Rules first (`--deny-shell`, the self-control deny, `--allow-shell`, and file reads inside the run's roots: the cwd, which is the clone with `--isolate`, `--add-dir` directories and the run's own files), then the runtime's judge; only its `approve` runs a call, anything else goes to the caller. |
 | `all` | `manual` | everything but the always-excluded tools | Every permission is approved; only `--deny-shell` and the exclusions refuse calls. |
 
 Two places enforce it, with the same parser and decision functions:

@@ -852,6 +852,7 @@ class HandlerTable(unittest.TestCase):
         self.assertEqual(perm(self.p("read"), read_in), "approve-once")
         self.assertEqual(perm(self.p("read"), read_out), "reject")
         self.assertEqual(perm(self.p("auto"), read_out, JUDGE_OK), "approve-once")
+        self.assertEqual(perm(self.p("auto"), read_out), "reject")  # outside the roots: the judge, then the caller
         self.assertEqual(perm(self.p("read"), url), "approve-once")  # UD-1 caveat
         self.assertEqual(perm(self.p("auto"), url, JUDGE_OK), "approve-once")
         self.assertEqual(perm(self.p("auto"), url), "reject")
@@ -1225,6 +1226,25 @@ class Mismatch(unittest.TestCase):
         holder[0] = None
         self.assertEqual(perm(p, dict(shell, kind="shell", full_command_text="python3 s.py")), "approve-once")
         self.assertEqual(len(p.approvals.items), 1)
+
+
+class AutoReadsInTheWorkspace(unittest.TestCase):
+    """At auto, reads inside the run's roots are approved by rule: an --isolate run's cwd is its clone under the
+    state directory, which the judge took for a foreign path."""
+
+    def test_reads_in_the_clone_need_no_judge(self):
+        clone = os.path.join(T.root, "state", "runs", "r1", "work")
+        os.makedirs(os.path.join(clone, "sub"), exist_ok=True)
+        p = P.Policy("auto", cwd=clone, home=T.home, path=T.bin, roots=[T.tmp])
+        for req in ({"kind": "read", "path": clone}, {"kind": "read", "path": os.path.join(clone, "sub", "f.py")},
+                    {"kind": "hook", "tool_name": "view", "tool_args": {"path": "sub/f.py"}},
+                    {"kind": "hook", "tool_name": "glob", "tool_args": {"pattern": "**/*.py", "path": clone}}):
+            with self.subTest(req=req):
+                d = p.decide_permission(req)  # no judge assessment: anything sent to the judge would not approve
+                self.assertEqual((d.verdict, d.stage), ("approve", "rule"))
+        self.assertEqual(p.decide_permission({"kind": "read", "path": T.outside}).verdict, "caller")
+        self.assertEqual(P.Policy("all", cwd=clone, home=T.home, path=T.bin).decide_permission(
+            {"kind": "read", "path": T.outside}).verdict, "approve")
 
 
 class DecisionLog(unittest.TestCase):  # AC-C15

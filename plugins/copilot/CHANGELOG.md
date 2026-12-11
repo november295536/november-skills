@@ -14,6 +14,9 @@ Fixes from a real multi-run review batch, where several runs were hard to superv
 - `status` and `result` of an active run show `model` and `effort`.
 - `tf-readonly validate` outside an initialised directory says to run `terraform init` first; the read-shell brief
   line mentions it.
+- At `auto`, reads of files inside the run's roots are approved by rule instead of the judge. With `--isolate` the
+  cwd is the run's clone under the state directory, and the judge had sent reads of it to you as outside the
+  repository.
 - Plan: the CLI-engine removal (phase 13) is now 1.4.0.
 
 ## 1.2.1

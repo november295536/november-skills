@@ -2197,15 +2197,12 @@ class Policy:
             if tool == "write_bash":
                 return self._write_bash(lvl, args)
             if tool in PATH_TOOLS:
-                return self.decide_path_read(args, tool) if lvl == "read" else \
-                    Decision("judge" if lvl == "auto" else "approve", "path tool")
+                return self._path_read(lvl, args, tool, "path tool")
             if lvl == "read":
                 return Decision("deny", f"{tool} is not offered at the read level")
             return Decision("judge" if lvl == "auto" else "approve", f"{tool}")
         if kind == "read":
-            if lvl == "read":
-                return self.decide_path_read({"path": _get(request, "path")}, "read")
-            return Decision("judge" if lvl == "auto" else "approve", "read request")
+            return self._path_read(lvl, {"path": _get(request, "path")}, "read", "read request")
         if kind == "url":
             return Decision("approve", "web access (documented caveat at read)") if lvl != "auto" else \
                 Decision("judge", "url request")
@@ -2214,6 +2211,14 @@ class Policy:
                 return Decision("deny", f"{kind} requests are refused at the read level")
             return Decision("judge" if lvl == "auto" else "approve", f"{kind} request")
         return Decision("deny", f"unknown permission kind {kind!r}")
+
+    def _path_read(self, lvl, args, tool, what):
+        """At `auto` a read inside the run's roots (its cwd, an --isolate clone included) needs no judge: the judge
+        does not know that a clone under the state directory is the workspace."""
+        if lvl == "all":
+            return Decision("approve", what)
+        d = self.decide_path_read(args, tool)
+        return d if lvl == "read" or d.verdict == "approve" else Decision("judge", what)
 
     async def on_permission(self, request, invocation=None):
         """Plan §4 permission handler: {"kind": "approve-once"} or {"kind": "reject", "feedback"}; any exception
