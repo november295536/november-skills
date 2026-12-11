@@ -13,6 +13,17 @@ claude plugin marketplace add november295536/november-skills
 claude plugin install copilot@november-skills
 ```
 
+Then make your own copy of the model picks and edit it to choose your models (this copies the template from the
+newest installed version; `-n` keeps an existing copy):
+
+```bash
+mkdir -p ~/.config/copilot-delegate
+cp -n "$(ls -d ~/.claude/plugins/cache/november-skills/copilot/*/skills/copilot/models.example.md | sort -V | tail -1)" \
+  ~/.config/copilot-delegate/models.md
+```
+
+Plugin updates replace the plugin directory but never touch `~/.config/copilot-delegate/models.md`.
+
 While the plugin is enabled, `copilot-delegate` and `tf-readonly` are on the PATH of Claude's Bash tool, and the
 skill loads as `/copilot` (or `/copilot:copilot` when another skill holds the name).
 

@@ -1,6 +1,8 @@
 # copilot-delegate as a plugin on the Copilot SDK: implementation plan
 
-Date: 2026-12-08 (revision 10, after review rounds 1–9 and spikes A1–A9; phase 4b, 5, 6 and 7 outcomes added 2026-12-10).
+Date: 2026-12-08 (revision 10, after review rounds 1–9 and spikes A1–A9; phase 4b, 5, 6 and 7 outcomes added 2026-12-10;
+2026-12-11: phase 12 renumbered to 1.1.x and phase 13 to 1.2.0 because 1.1.0 moved the model picks into a
+user-copied `models.md` template).
 Inputs: `2026-12-08-sdk-engine-context.md`, `2026-12-08-rpc-engine-spike-results.md` (T1–T10, R1–R7, A1–A9),
 `2026-12-08-sdk-engine-acceptance.md` (criteria, `AC-…`), `2026-12-08-sdk-engine-crosscheck.md` (X1–X5, G1–G7),
 `2026-12-08-plugin-distribution.md`, `reviews/2026-12-08-plan-review-consolidated.md` (not published; B1–B4, M1–M19, m1–m9,
@@ -769,6 +771,7 @@ phase before it obeys these rules; a change that cannot is redesigned.
       without an explicit `COPILOT_DELEGATE_STATE`); check that `/copilot` resolves to the plugin and reads the
       existing runs and sessions.
    6. Update the three memory files to `copilot-delegate` and `--policy read-shell`.
+   7. Copy `skills/copilot/models.example.md` to `~/.config/copilot-delegate/models.md` and set the owner's picks.
 
    **Rollback:** disable the plugin, move the backup back, restore the symlink, `settings.json` and the memory
    files. The old skill ignores new fields; an SDK-engine run without a summary is settled by it as failed.
@@ -784,7 +787,7 @@ november-skills/
   LICENSE (AGPL-3.0)  README.md  .github/workflows/{ci,release}.yml
   plugins/copilot/
     .claude-plugin/plugin.json         # name, version, license
-    LICENSE  skills/copilot/SKILL.md
+    LICENSE  skills/copilot/{SKILL.md,models.example.md}
     hooks/hooks.json                   # from 1.0.0: SessionStart → bin/copilot-delegate-setup
     bin/{copilot-delegate,copilot-delegate-setup,tf-readonly}
     lib/  policies/  tests/  docs/  requirements.lock  CHANGELOG.md
@@ -1258,8 +1261,8 @@ has only a local bare remote, whose refs are checked after the run (R3-17).
 | 9 | 0.10.0 | Caller decisions and `auto` | user-input handler, approvals in `Policy`, `cmd_answer`, `cmd_approve`, `cmd_deny`, `ACTIVE`/`WAITABLE`, `--ask`, `--ask-timeout`, `--approval-timeout`, `--tools auto` (assisted mode); the legacy `edit` → `auto` resume mapping and `resume --tools` narrowing (R3-09) | answer by text and choice; invalid choice → 3; ask timeout; approval approve / deny / timeout / late answer / several pending / bare `approve` → 3 after a sole pending approval was replaced / stop while waiting / deadline first / `status` responsive while pending; `wait` returns both waiting states; judge statuses mapped; hook-kind request with assessment; an invocation without the assessment key → `waiting_approval` (R4-04); a reused verdict only for the same id, operation class and normalised target (R4-05, R5-11); what the caller sees for `excluded` and `failed` (R5-09); `write_bash` input with a deny rule, at each level (R5-08); a late `approve` after the deadline with a fake clock → timeout, exit 3 (R5-12); a question and an approval pending together, in both arrival and both resolution orders (`pending_kinds`, state precedence; R7-12); the caller round-trip for `cat` of a file in a git grant (R7-13); a v1 `tools: edit` record resumes at `auto` with a warning and with `--tools read` at `read`, `resume --tools all` on an `auto` record → 3 | `waiting_input` and `waiting_approval` visible in `wait`, `status`, `result`. Verify: V12, the typed-request list, `write_bash` arguments, both requests and ids per call, judge billing, whether a read in an `--add-dir` directory at `auto` produces a request (R4-10) | **2.7**: ask round trip (V12); `read` undecided call approved and denied by the caller; approval timeout; `auto` judge approve, `requireApproval` → caller; auto-approved shell call reviewed via hook `ask`; a handler record for every tool whose policy depends on one, and the expected hook and child-request coverage for the documented exceptions (`task`, reads in `--add-dir` directories) (R5-15); judge billing; caller approvals per `read` run logged (UD-4) |
 | 10 | 0.11.0 | Structured output and context control | `--schema`, `--system-file`, `--instructions-dir`; `session_options`; `finalize` | schema subset → 3; non-JSON and wrong-shape answers → `schema_mismatch`; schema on every non-immediate turn; options re-supplied on resume | Summary fields present | **1.0** |
 | 11 | 1.0.0 | Switch the default engine (parity changes X1–X5, X8–X11) | default `sdk`; `--tools edit` → 3; `hooks/hooks.json` shipped; `policies/read-shell.json` → `tools: read`; `SKILL.md`; `docs/upgrade-checklist.md` (G5); design doc; changelog lists every parity change | read-shell policy end to end on the fake; AC-C1 vectors | **Pre-default gate:** suite green; `smoke.py --all` green; every MUST except AC-I10 checked off; rule 6 rehearsal passes; cutover and rollback rehearsed in a scratch config directory | **≈ 10**: `smoke --all` (≈ 6) + one `auto` run per vendor family (Claude, GPT, Gemini, Grok), each with one native write (R2-24), and one `read` run per vendor family (GPT, Gemini, Claude, Grok; R7-17) that searches and reads files (R6-01) + rehearsal resume; caller approvals per `read` run logged (UD-4) |
-| 12 | 1.0.x | Cutover (fixes found in rehearsal only) | the user's settings, the old skill directory, three memory files | — | **Cutover gate:** rule 7 steps 1–6 done; one real three-vendor review through the plugin; auto-update picks up a patch release (explicit `claude plugin marketplace update` + `plugin update` in the check) | ≈ 3 |
-| 13 | 1.1.0 | Remove the CLI engine, after the soak | delete `build_argv`, `tool_args`, `deny_args`, `ALWAYS_FLAGS`, `INVALID_REQUEST`, the ACP code, `copilot_bin`, `--engine`, `tests/fake_copilot.py`; keep the offline JSONL decoder for settle | settle of a leftover CLI-engine run; `state-v1` still passes | **Post-cutover gate:** AC-I10 (including the unforced auto-update) and the soak (§10) met; suite green on one engine | 0 |
+| 12 | 1.1.x | Cutover (fixes found in rehearsal only) | the user's settings, the old skill directory, three memory files | — | **Cutover gate:** rule 7 steps 1–7 done; one real three-vendor review through the plugin; auto-update picks up a patch release (explicit `claude plugin marketplace update` + `plugin update` in the check) | ≈ 3 |
+| 13 | 1.2.0 | Remove the CLI engine, after the soak | delete `build_argv`, `tool_args`, `deny_args`, `ALWAYS_FLAGS`, `INVALID_REQUEST`, the ACP code, `copilot_bin`, `--engine`, `tests/fake_copilot.py`; keep the offline JSONL decoder for settle | settle of a leftover CLI-engine run; `state-v1` still passes | **Post-cutover gate:** AC-I10 (including the unforced auto-update) and the soak (§10) met; suite green on one engine | 0 |
 
 **Live budget (U4, M19):** no limit; checks are not trimmed for cost. Estimate: pre-default (phases 0–11) about 23
 premium requests (including the per-vendor `read` runs, R6-01), cutover about 3, post-cutover AC-I10 about 1. Judge

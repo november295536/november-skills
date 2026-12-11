@@ -1,4 +1,5 @@
-"""AC-H3: SKILL.md documents every command and option of the CLI, stays within 22 KB, and its examples parse."""
+"""AC-H3: SKILL.md documents every command and option of the CLI, stays within 22 KB, and its examples parse.
+The model picks live in the models.example.md template; the user copies it to set their own."""
 import os
 import re
 import shlex
@@ -7,6 +8,8 @@ import unittest
 from helpers import cd
 
 SKILL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "skills", "copilot", "SKILL.md")
+MODELS = os.path.join(os.path.dirname(SKILL), "models.example.md")
+README = os.path.join(os.path.dirname(SKILL), "..", "..", "..", "..", "README.md")
 
 
 def text():
@@ -52,6 +55,18 @@ class SkillDoc(unittest.TestCase):
                        "emergency fallback", "unpriced", "interrupted", "strict: true", "--mode enqueue",
                        ".instructions.md"):
             self.assertIn(needle, doc)
+
+    def test_model_picks_are_a_separate_file(self):
+        doc = text()
+        self.assertNotIn("| Task |", doc)
+        self.assertIn("~/.config/copilot-delegate/models.md", doc)
+        self.assertIn("${CLAUDE_PLUGIN_ROOT}/skills/copilot/models.example.md", doc)
+        self.assertIn("Verify Gemini's line numbers and quotes", doc)
+        with open(MODELS, encoding="utf-8") as f:
+            self.assertIn("`gpt-6.2-astra`", f.read())
+        if os.path.exists(README):  # absent in an installed copy
+            with open(README, encoding="utf-8") as f:
+                self.assertIn("models.example.md | sort -V | tail -1)", f.read())
 
 
 if __name__ == "__main__":

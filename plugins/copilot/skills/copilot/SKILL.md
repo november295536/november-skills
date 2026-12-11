@@ -192,41 +192,17 @@ schema is always sent with `strict: true`): `claude-haiku-4.5`, for one, needs `
 every object, and OpenAI-style strict mode needs every property in `required`. A schema a provider refuses ends `failed` /
 `copilot_error` with its message and no premium cost.
 
-## Models (quality-first picks)
+## Models
 
-| Task | Best overall | Best non-Anthropic |
-|---|---|---|
-| Code review / bug finding | `gpt-6.2-astra` | `gpt-6.2-astra` (then `gpt-6.2-sol`) |
-| Multi-file implementation | `claude-opus-5.5` | `gpt-6.2-astra` ≈ `gpt-6.2-sol` |
-| Debugging / root cause | `gpt-6.2-sol` | `gpt-6.2-sol` |
-| Architecture / spec critique | `claude-opus-5.5` | `gpt-6.2-astra` ≈ `gemini-4-neon` |
-| Long-context reading | `gpt-6.2-astra` | `gpt-6.2-astra` (`gemini-4-neon` as second view) |
-| Web research / fact-checking | `gpt-6.2-astra` | `gpt-6.2-astra` |
-| Math / algorithms | `gpt-6.2-astra` | `gpt-6.2-astra` |
-| Frontend / UI | `claude-sonnet-5.5` | `gemini-4-neon` |
-| Prose / translation | `claude-opus-5.5` | `gemini-4-carbon` |
-| Terminal / DevOps | `claude-opus-5.5` | `gpt-6.2-astra` |
+If `~/.config/copilot-delegate/models.md` exists, it holds the user's own picks and is authoritative. Otherwise use
+`${CLAUDE_PLUGIN_ROOT}/skills/copilot/models.example.md` as the default, and the first time you use the template in a
+conversation, mention that the user can copy it to `~/.config/copilot-delegate/models.md` to set their own. If neither can be read, pick from `copilot-delegate models`
+(what the account can use right now).
 
-Gemini is not an implementation pick: it is slow and can time out. Not recommended: `gemini-4-argon` and
-`gemini-4-hydrogen` (weaker than Carbon/Neon on coding), `mai-code-2` / `mai-code-2-flash` (no independent
-evaluation yet). GPT-6.2 code-review picks rest on the previous generation's MacroscopeBench result.
-
-**Several opinions** (e.g. a formal review): start one `--policy read-shell` run per family with the same brief, then
-compare the answers yourself:
-
-- GPT: `gpt-6.2-astra` (alt `gpt-6.2-sol`)
-- Claude: `claude-opus-5.5` — never a Sonnet or Haiku model for a formal review
-- Gemini: `gemini-4-neon` (`--effort high`; alt `gemini-4-carbon --effort high`)
-- optional fourth vendor: `grok-4.7`
-
-Review timings (2026-10-01 to 2026-12-01): `gpt-6.2-astra` median ~5 min, p90 ~8 min; `claude-opus-5.5` median ~9
-min, p90 ~25 min; `gemini-4-neon --effort high` ~7–9 min; `gemini-4-carbon` median ~14 min, p90 ~28 min. Wait 30
-minutes before stopping a Neon run and 45–60 for Carbon; if you can proceed without it, don't block on it.
-
-Gemini's review answers need item-by-item verification: its line numbers and quotes are often wrong, and it sometimes
-reviews material that is not there. Its other findings can still be right, so drop only the bad items.
-
-`copilot-delegate models` shows what the account can use right now.
+**Several opinions** (e.g. a formal review): the same brief, one `--policy read-shell` run per family, then compare
+the answers yourself. Verify Gemini's line numbers and quotes item by item and drop only the bad items; its other
+findings can still be right. Reviews take 5–60 minutes (Gemini Carbon is the slowest): don't stop after one `wait`, and
+don't block on a slow run if you can proceed without it.
 
 ## Examples
 
@@ -237,9 +213,9 @@ printf 'Review the change in /tmp/review.diff for correctness bugs. Numbered lis
 file:line, the problem and a fix. Write the whole list in your final message.\n' > /tmp/brief.md
 copilot-delegate run --model gpt-6.2-astra --effort xhigh --policy read-shell --add-dir /tmp --prompt-file /tmp/brief.md --wait 100
 
-# Three reviewers from three vendors, collected later
+# Three reviewers from three vendors, collected later (substitute your picks from models.md)
 for m in gpt-6.2-astra claude-opus-5.5 gemini-4-neon; do
-  e=xhigh; [ $m = gemini-4-neon ] && e=high
+  case $m in gemini-*) e=high ;; *) e=xhigh ;; esac   # Gemini refuses xhigh
   copilot-delegate run --model $m --effort $e --policy read-shell --subagents off --prompt-file /tmp/brief.md
 done
 copilot-delegate wait <run_id> 100   # for each run id; exit 124 + waiting_approval → approve or deny

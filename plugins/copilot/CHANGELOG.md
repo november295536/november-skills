@@ -3,6 +3,16 @@
 One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
 `.claude-plugin/plugin.json` and adds its heading here.
 
+## 1.1.0
+
+- The model picks (per-task table, not-recommended list, reviewer roster, per-model review timings) moved out of
+  `SKILL.md` into the template `skills/copilot/models.example.md`, dated 2026-12. Copy it to
+  `~/.config/copilot-delegate/models.md` and edit it (see the README's Install section); that copy is authoritative,
+  and plugin updates never touch it. Without it the template is the default. No code change.
+- The review procedure (one read-shell run per family, verifying Gemini's items, how long to wait) stays in
+  `SKILL.md`.
+- In the plan, the cutover patch releases (phase 12) are now 1.1.x and the CLI-engine removal (phase 13) is 1.2.0.
+
 ## 1.0.0
 
 The SDK engine is the default. Runs drive the pinned Copilot runtime through the Copilot SDK; `--engine cli` (the old
