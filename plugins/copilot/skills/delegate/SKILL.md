@@ -51,7 +51,7 @@ Copilot started are stopped with it (a macOS system binary detached with `nohup 
 |---|---|---|
 | `--model M` | required | Copilot model id (see Models) |
 | `--effort E` | model default | `none minimal low medium high xhigh max`; prefer `xhigh` (see Effort) |
-| `--tools read\|auto\|all` | `all` | see Choosing limits. `edit` was removed (exit 3): use `auto` |
+| `--tools read\|auto\|all` | `auto` | see Choosing limits; a `--session` turn without it keeps the last turn's level. `edit` was removed (exit 3): use `auto` |
 | `--allow-shell CMD` | — | with `read`: offer the shell, and treat these commands as known reads; with `auto`: approve them without the judge. Not valid with `all` |
 | `--deny-shell CMD` | — | refuse these commands at every level, e.g. `'git reset'`, `'rm'` |
 | `--cwd DIR` | current dir | where Copilot works; it reads that repo's `AGENTS.md` and instructions |
@@ -71,7 +71,7 @@ Copilot started are stopped with it (a macOS system binary detached with `nohup 
 | `--no-followup` | off | no automatic follow-up after an empty answer |
 | `--sandbox` (+ `--deny-path P`) | off | OS sandbox at `auto`/`all` for untrusted trees; at `read`, `--deny-path` adds to its sandbox |
 | `--policy NAME\|FILE` | — | the same settings as JSON; flags win, lists merge. A name without `/` is built in (`read-shell`); a file needs a `/` |
-| `--engine cli\|sdk` | sdk | `cli` is an emergency fallback (old `copilot -p`; warns; no `auto`, no read-shell, no SDK-only options) |
+| `--engine cli\|sdk` | sdk | `cli` is an emergency fallback (old `copilot -p`; warns; no `auto`, so its default level is `all`; no read-shell, no SDK-only options) |
 
 Policy fields: `model`, `effort`, `tools`, `cwd`, `session`, `schema`, `system_file` (strings) · `allow_shell`,
 `deny_shell`, `add_dirs`, `deny_paths`, `env`, `instructions_dirs` (lists) · `isolate`, `sandbox`, `long_context`,
@@ -97,7 +97,7 @@ Copilot cannot drive its own run (`copilot-delegate approve` etc. are refused at
   - **Terraform:** use the wrapper `tf-readonly` (on PATH): `tf-readonly fmt [DIR]`, `validate` (only where
     `terraform init` has run; it exits 2 elsewhere), `version`, `graph`; it refuses everything else. Mention it in
     the brief.
-- **`auto` — change code with review.** Your `--deny-shell` and `--allow-shell` decide first; then Copilot's judge
+- **`auto` (default) — change code with review.** Your `--deny-shell` and `--allow-shell` decide first; then Copilot's judge
   reviews each call, and whatever it does not approve comes to you. There is no built-in remote-write deny here: the
   judge approves what the brief names, a push, publish or comment included, and that call runs without you. Name
   only what you mean, and pass `--deny-shell` for outward actions you keep (`--deny-shell 'git push'

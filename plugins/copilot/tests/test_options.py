@@ -101,14 +101,30 @@ class Options(Env):
         self.assertEqual(o["deny_shell"], ["git reset", "git clean"])
 
     def test_validation(self):
-        bad = [dict(), dict(model="m", tools="x"), dict(model="m", allow_shell=["ls"]),
-               dict(model="m", tools="all", allow_shell=["ls"]), dict(model="m", deny_paths=["/x"]),
+        bad = [dict(), dict(model="m", tools="x"), dict(model="m", tools="all", allow_shell=["ls"]), dict(model="m", deny_paths=["/x"]),
                dict(model="m", env=["GH_TOKEN"]), dict(model="m", cwd="/nonexistent-dir"),
                dict(model="m", timeout=0)]
         for kw in bad:
             kw.setdefault("cwd", self.tmp)
             with self.assertRaises(cd.UsageError, msg=kw):
                 cd.resolve_options(args(**kw))
+
+    def test_default_level(self):
+        o = cd.resolve_options(args(model="m", cwd=self.tmp))
+        self.assertEqual(o["tools"], "auto")
+        self.assertEqual(cd.resolve_options(args(model="m", allow_shell=["ls"], cwd=self.tmp))["tools"], "auto")
+        self.assertEqual(cd.resolve_options(args(model="m", cwd=self.tmp), engine="cli")["tools"], "all")
+        self.assertEqual(cd.resolve_options(args(model="m", tools="all", cwd=self.tmp))["tools"], "all")
+        # A session's next turn keeps the level its last turn recorded.
+        rid = "20260101-000000-abcdef"
+        os.makedirs(os.path.join(cd.runs_dir(), rid))
+        cd.write_json_atomic(os.path.join(cd.runs_dir(), rid, "run.json"), {"options": {"tools": "all"}})
+        os.makedirs(cd.session_dir("s1"))
+        cd.write_json_atomic(os.path.join(cd.session_dir("s1"), "session.json"), {"current_run": rid})
+        self.assertEqual(cd.resolve_options(args(model="m", session="s1", cwd=self.tmp))["tools"], "all")
+        self.assertEqual(cd.resolve_options(args(model="m", session="s1", tools="read", cwd=self.tmp))["tools"],
+                         "read")
+        self.assertEqual(cd.resolve_options(args(model="m", session="new", cwd=self.tmp))["tools"], "auto")
 
     def test_policy_by_name(self):
         """M8: a name without a slash is a built-in policy, found through the module's own location."""

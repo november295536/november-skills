@@ -202,7 +202,8 @@ LIST_FIELDS = ("allow_shell", "deny_shell", "add_dirs", "env", "deny_paths", "in
 BOOL_FIELDS = ("long_context", "isolate", "sandbox", "instructions", "subagents", "followup", "ask")
 INT_FIELDS = ("timeout", "ask_timeout", "approval_timeout")
 STR_FIELDS = ("model", "effort", "tools", "cwd", "session", "schema", "system_file")
-DEFAULTS = {"model": None, "effort": None, "long_context": False, "tools": "all", "allow_shell": [],
+# `tools`: None until resolved by default_level.
+DEFAULTS = {"model": None, "effort": None, "long_context": False, "tools": None, "allow_shell": [],
             "deny_shell": [], "cwd": None, "add_dirs": [], "isolate": False, "sandbox": False, "deny_paths": [],
             "env": [], "subagents": True, "instructions": True, "timeout": 3600, "session": None,
             "followup": True, "ask": False, "ask_timeout": 300, "approval_timeout": 600, "schema": None,
@@ -290,6 +291,8 @@ def resolve_options(args, engine="sdk"):
             opts[key] = list(opts[key]) + list(value or [])
         elif value is not None:
             opts[key] = value
+    if opts["tools"] is None:
+        opts["tools"] = default_level(opts["session"], engine)
     if not opts["model"]:
         raise UsageError("--model is required")
     opts["system_append"] = None  # recorded on every engine, so a resumed run records the same options
@@ -307,6 +310,20 @@ def resolve_options(args, engine="sdk"):
         if opts[key] <= 0:
             raise UsageError(f"--{key.replace('_', '-')} must be positive")
     return opts
+
+
+def default_level(session, engine):
+    """The level when neither --tools nor --policy names one: a session's next turn keeps its last turn's level (a
+    session started before the default changed stays at its recorded level); otherwise `auto`. The CLI engine has no
+    `auto` and keeps its own default, `all`."""
+    if session:
+        sess = read_json(os.path.join(session_dir(session), "session.json"), {}) or {}
+        meta = read_json(os.path.join(runs_dir(), str(sess.get("current_run")), "run.json")) or {} \
+            if isinstance(sess, dict) and sess.get("current_run") else {}
+        level = (meta.get("options") or {}).get("tools") if isinstance(meta, dict) else None
+        if level in ("read", "auto", "all", "edit"):
+            return "auto" if level == "edit" else level
+    return "auto" if engine == "sdk" else "all"
 
 
 def check_cli_options(opts):

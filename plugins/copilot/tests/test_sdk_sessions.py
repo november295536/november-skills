@@ -80,7 +80,7 @@ class SdkConversationEnv(SdkRunEnv):
                  if m != "session.options.update"]
         self.assertEqual(after, MODE_CALLS + ["session.usage.getMetrics"])  # the mode reset, then the baseline
         [set_mode] = self.params_of(run, "session.permissions.setMode")
-        self.assertEqual(set_mode["mode"], "manual")
+        self.assertEqual(set_mode["mode"], "assisted" if self.meta(run)["options"]["tools"] == "auto" else "manual")
         self.assertEqual((run["resumed"], run["session_uuid"]), (True, sid))
         return p
 
@@ -203,8 +203,8 @@ class SdkSessions(SdkConversationEnv):
                             "--session", "s1", "--wait", "180")
         self.quiet(t1)
         self.assertEqual((code, t1["failure_reason"]), (3, "invalid_request"))
-        self.save_scenario(mode_result={"success": False, "mode": "manual"})
-        code, t2 = self.session_turn("s1")
+        self.save_scenario(mode_result={"success": False, "mode": "assisted"})
+        code, t2 = self.session_turn("s1", "--tools", "all")  # manual not applied is fatal
         self.assertEqual((code, t2["failure_reason"]), (2, "engine_mismatch"), t2)
         self.assertTrue(os.path.isdir(cd.conversation_state(self.meta(t2))))
         self.assertFalse(cd.conversation_saved(self.meta(t2)))

@@ -45,6 +45,9 @@ caller decision is pending the supervisor stays alive.
 
 ## Tool levels and the policy
 
+The level is `--tools` (or the policy's `tools`); without one a run is at `auto`, and a `--session` turn keeps its last
+turn's level. `resume` keeps the run's recorded level. The CLI engine has no `auto`; its default is `all`.
+
 | Level | Mode | Tools | Who decides |
 |---|---|---|---|
 | `read` | `manual` | view, grep, rg, glob, web tools; shell only with `--allow-shell` (`--policy read-shell`); no write tools | Rules first; anything they cannot approve goes to the caller. The OS sandbox (macOS) makes every local write outside the run's tmp fail. |
@@ -109,8 +112,8 @@ against a small JSON Schema subset; a mismatch is `schema_mismatch`.
 | X11 | Legacy `tools: edit` records (every old read-shell run) resume at `auto`, which can write; `resume --tools read` keeps them read-only. |
 
 `--engine cli` stays as an emergency fallback until the soak ends: `read` without a shell and `all` with their old
-semantics (its `all` still denies outward actions), no `auto`, no read-shell, no SDK-only options, and a warning on
-every run.
+semantics (its `all` still denies outward actions; `all` is also its default level), no `auto`, no read-shell, no
+SDK-only options, and a warning on every run.
 
 ## Known limitations and residuals
 

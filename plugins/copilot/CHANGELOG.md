@@ -7,6 +7,10 @@ One heading per release. Every pull request that changes `plugins/copilot/` bump
 
 Fixes from a real multi-run review batch, where several runs were hard to supervise.
 
+- The default level is now `auto` (it was `all`): a run without `--tools` or a policy level gets the judge and your
+  approvals instead of every permission. A `--session` turn without `--tools` keeps its last turn's level, `resume`
+  keeps the recorded level, and the CLI engine (no `auto`) keeps `all` as its default. Pass `--tools all` for the
+  old behaviour.
 - `wait RUN_ID RUN_ID… [SECONDS]` (`--any` may be added anywhere) returns as soon as any of the runs ends or waits
   for you, and adds `runs: [{run_id, state}]`. A last word that is a number is the timeout; the single-run form is
   unchanged.
