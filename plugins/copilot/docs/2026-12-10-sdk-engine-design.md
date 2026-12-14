@@ -77,15 +77,18 @@ worst verdict. A rule approval is final, so it is kept simple and certain; when 
 - approve: a name on the local command list (coreutils and text tools, `jq`, `yq`, `rg`, `tf-readonly`, shell
   builtins such as `cd`, `export`, `read`, `set`, …; one sorted table, `LOCAL_TOOLS`); a function the text defines; a
   read of an exact known shape on the `gh`, `aws`, `terraform`/`tofu`, `kubectl` and `helm` tables; a known local git
-  subcommand; a package manager's local subcommands; an interpreter's version or help; `sed` whose script has no
-  `e` or `w` command (the script is parsed, filenames never); `awk` whose program text has no `system`, `getline`,
-  `|` or `>`; an `--allow-shell` match (never for a known remote write, a secret read or what a wrapper runs);
+  subcommand; a package manager's local subcommands; an interpreter's version or help (literal words only); `sed`
+  whose script has no `e` or `w` command (the script is parsed, filenames never; a script that is all expansion, an
+  option after the operand or a separate BSD `-i` suffix that hides the script asks); `awk` whose literal program
+  text has no `system`, `getline`, `|` or `>` after `print`/`printf` (an option that might supply a program asks);
+  an `--allow-shell` match (never for a known remote write, a secret read or what a wrapper runs);
 - caller: every other name (deploy and forge CLIs, environment runners such as `aws-vault exec` or `mise exec`,
   network, database and container tools, task runners, scripts); inline code (`python3 -c`, `node -e`, a heredoc or
   here-string to an interpreter), whatever it does; a secret read; any other use of a table tool; a git subcommand
   that reaches a remote, runs hooks, an editor or a command of its own (`commit`, `rebase`, aliases, …) and any
   `git -c`; a word built at run time in `gh`, `aws`, `terraform`, `kubectl`, `helm` or a package manager, and in git
-  except as a positional word of a local read or a `-C`/`--git-dir`/`--work-tree` value (`git show "$sha"` runs,
+  except as a double-quoted positional word of a local read other than `grep` or a double-quoted
+  `-C`/`--git-dir`/`--work-tree` value (`git show "$sha"` runs; an unquoted `$x` may split, so it asks;
   `git "$op"` and `gh pr view "$n"` ask); a program fed to a shell on stdin that contains an expansion; an
   assignment to a variable that makes a command load code or run a program (`GIT_*`, `PATH`, a pager other than
   `cat`, `LD_*`, …); `printf -v` or `%n`; `rg --pre`, `split --filter`, `sort --compress-program`; a command name

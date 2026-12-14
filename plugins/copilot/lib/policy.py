@@ -917,7 +917,8 @@ def raw_hit(command, tokens):
 
 class Cmd:
     """One simple command: `argv` with quoting removed; `dyn[k]` when word k is assembled at run time (an expansion,
-    a substitution or a glob); `targets` its redirection targets; `stdin` its heredocs and here-strings; `assigns`
+    a substitution or a glob; "q" when every expansion in it is double-quoted, so it stays one word; "g" for a glob
+    without expansions); `targets` its redirection targets; `stdin` its heredocs and here-strings; `assigns`
     the assignments before it (a command of assignments only has an empty argv)."""
     __slots__ = ("argv", "dyn", "targets", "stdin", "assigns")
 
@@ -1036,6 +1037,7 @@ class _Lexer:
         """(end, text, dynamic, quoted, Word). The Word's `plain` is the closed grammar's: only PLAIN_CHARS unquoted,
         no expansion, escape or non-ASCII character anywhere."""
         t, n, out, unq, dyn, quoted, plain, start = self.t, self.n, [], [], False, False, True, i
+        split = False
         while i < n:
             c = t[i]
             if c in " \t" or c in META:
@@ -1061,11 +1063,11 @@ class _Lexer:
                 out.append(s)
                 quoted, dyn, i = True, dyn or d, j
             elif c == "`":
-                i, dyn, plain = self._backtick(i + 1), True, False
+                i, dyn, plain, split = self._backtick(i + 1), True, False, True
             elif c == "$":
                 i, d, s = self._dollar(i)
                 out.append(s)
-                dyn, plain = dyn or d, False
+                dyn, plain, split = dyn or d, False, split or d
             elif c == "~" and i == start and (i + 1 >= n or t[i + 1] in "/ \t" or t[i + 1] in META):
                 out.append(self.home or "~")
                 i += 1
@@ -1080,7 +1082,9 @@ class _Lexer:
             plain = False
         glob = bool(re.search(r"[*?]|\[.*\]|\{.*(,|\.\.).*\}", "".join(unq)))
         bare = not quoted and plain
-        return i, text, dyn or glob, quoted, Word(text, plain, bare and text.isdigit(), not quoted,
+        # "q": every expansion double-quoted, one field; "g": a glob alone, which expands to existing paths
+        dyn = True if split or glob and dyn else "q" if dyn else "g" if glob else False
+        return i, text, dyn, quoted, Word(text, plain, bare and text.isdigit(), not quoted,
                                                  t[start:i] if not quoted else None)
 
     def _dquote(self, i, closing):
@@ -1341,8 +1345,8 @@ TABLE_TOOLS = frozenset(["git", "gh", "aws", "terraform", "tofu", "kubectl", "he
 GIT_GLOBAL_VALUES = frozenset(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
                                "--super-prefix", "--attr-source"])
 # Local reads whose positional words may be built at run time: none takes a word that changes what it does.
-GIT_READS = frozenset("""blame cat-file describe diff diff-files diff-index diff-tree for-each-ref grep log ls-files
-    ls-tree merge-base name-rev rev-list rev-parse shortlog show show-branch show-ref status""".split())
+GIT_READS = frozenset("""blame cat-file describe diff diff-files diff-index diff-tree for-each-ref log ls-files ls-tree
+    merge-base name-rev rev-list rev-parse shortlog show show-branch show-ref status""".split())
 GIT_REMOTE_WRITES = frozenset(["push", "send-email", "send-pack", "http-push", "imap-send"])
 GIT_NETWORK = frozenset(["fetch", "pull", "clone", "ls-remote", "fetch-pack", "request-pull", "svn", "p4", "lfs",
                          "credential", "daemon", "instaweb"])
@@ -1411,6 +1415,7 @@ WRAPPERS = {  # options that take a value, then the command (timeout: also its d
 }
 XARGS_REPLACE = frozenset(["-I", "-J", "--replace", "-i"])
 FD_EXEC = frozenset(["-x", "--exec", "-X", "--exec-batch"])
+FD_VALUE_SHORT = frozenset("tedESjocl")  # short options that take a value: the rest of a cluster is that value
 # Options of local tools that run a program of the caller's choosing.
 PROGRAM_OPTIONS = {"rg": ("--pre",), "split": ("--filter",), "sort": ("--compress-program",)}
 
@@ -1502,12 +1507,17 @@ def _http_write(name, args):
     return None
 
 
-def _sed_scripts(args):
-    """sed's scripts (every -e, else the first operand), or None when a script comes from a file."""
-    scripts, k, given = [], 0, False
+SED_UNPARSED = "a sed script that does not parse here"  # as the other -i reading, sed would reject it
+
+
+def _sed_scripts(args, dyn):
+    """sed's scripts as (text, built at run time, maybe): every -e, else the first operand; `maybe` marks the word
+    BSD would run after taking the first as -i's suffix. None when one comes from a file or the options leave it
+    unclear which word is the script."""
+    scripts, k, given, suffix = [], 0, False, None
     while k < len(args):
         a = args[k]
-        nxt = args[k + 1] if k + 1 < len(args) else ""
+        nxt = (args[k + 1], dyn[k + 1]) if k + 1 < len(args) else ("", False)
         if a == "--":
             k += 1
             break
@@ -1518,7 +1528,7 @@ def _sed_scripts(args):
             if len(flag) > 3 and "--file".startswith(flag):
                 return None
             if len(flag) > 3 and "--expression".startswith(flag):
-                scripts.append(val if eq else nxt)
+                scripts.append((val, dyn[k], False) if eq else (*nxt, False))
                 given, k = True, k + (1 if eq else 2)
             elif len(flag) > 3 and "--line-length".startswith(flag):
                 k += 1 if eq else 2
@@ -1531,28 +1541,43 @@ def _sed_scripts(args):
             if ch == "f":
                 return None
             if ch == "e":
-                scripts.append(rest or nxt)
+                scripts.append((rest, dyn[k - 1], False) if rest else (*nxt, False))
                 given, k = True, k + (0 if rest else 1)
                 break
             if ch == "l":
                 k += 0 if rest else 1
                 break
-            if ch == "i":
-                # BSD -i takes its suffix as the next word ('' or .bak); GNU -i only attached
-                if not rest and (nxt == "" or nxt.startswith(".")) and k < len(args):
-                    k += 1
+            if ch in "iI":
+                # BSD takes the next word as the backup suffix, GNU does not: both readings are checked below
+                if not rest and k < len(args) and not args[k].startswith("-"):
+                    suffix = k
                 break
+    if any(a.startswith("-") and a != "-" for a in args[k + 1:]):
+        return None  # GNU reads options after the operands too
     if not given and k < len(args):
-        scripts.append(args[k])
+        scripts.append((args[k], dyn[k], False))
+        if suffix == k and k + 1 < len(args):
+            scripts.append((args[k + 1], dyn[k + 1], True))
     return scripts
 
 
-def _sed_why(script):
-    """Why a sed script runs a command or writes a file, or None; a script that does not parse asks."""
+def _sed_why(script, loose=False):
+    """Why a sed script runs a command or writes a file, or None; a script that does not parse asks. `loose`: the
+    script had expansions, which the text leaves out, so an address part may be missing."""
     s, i, n = script, 0, len(script)
 
     def regex_end(i, d):
         while i < n and s[i] != d:
+            if s[i] == "[":  # a delimiter inside a bracket expression does not end the regex
+                j = i + 1 + (s[i + 1:i + 2] == "^")
+                j += s[j:j + 1] == "]"
+                while j < n and s[j] != "]":
+                    j = s.find(s[j + 1] + "]", j + 2) + 2 if s[j] == "[" and s[j + 1:j + 2] in (":", ".", "=") \
+                        else j + 1
+                    if j < 2:
+                        raise ValueError
+                i = j + 1
+                continue
             i += 2 if s[i] == "\\" else 1
         if i >= n:
             raise ValueError
@@ -1585,7 +1610,7 @@ def _sed_why(script):
                     i += 1
                     while i < n and s[i].isdigit():
                         i += 1
-                elif part:
+                elif part and not loose:
                     raise ValueError
                 while i < n and s[i] in " \t":
                     i += 1
@@ -1630,16 +1655,20 @@ def _sed_why(script):
             else:
                 raise ValueError
     except ValueError:
-        return "a sed script that does not parse here"
+        return SED_UNPARSED
     return None
 
 
-def _awk_programs(args):
-    """awk's programs (every -e/--source, else the first operand), or None when one comes from a file."""
+AWK_LONG_VALUE = ("--field-separator", "--assign")
+
+
+def _awk_programs(args, dyn):
+    """awk's programs as (text, built at run time): every -e/--source, else the first operand. None when one comes
+    from a file or an option that might supply one is not fully recognised."""
     progs, k, given = [], 0, False
     while k < len(args):
         a = args[k]
-        nxt = args[k + 1] if k + 1 < len(args) else ""
+        nxt = (args[k + 1], dyn[k + 1]) if k + 1 < len(args) else ("", False)
         if a == "--":
             k += 1
             break
@@ -1647,22 +1676,27 @@ def _awk_programs(args):
             break
         if a.startswith("--"):
             flag, eq, val = a.partition("=")
-            if flag in ("--file", "--exec", "--include", "--load"):
-                return None
             if flag == "--source":
-                progs.append(val if eq else nxt)
+                progs.append((val, dyn[k]) if eq else nxt)
                 given = True
-            k += 1 if eq or flag not in ("--source", "--field-separator", "--assign") else 2
+            elif flag not in AWK_LONG_VALUE and (eq or any(o.startswith(flag) for o in (
+                    "--file", "--source", "--exec", "--include", "--load", *AWK_LONG_VALUE))):
+                return None  # gawk accepts abbreviations
+            k += 1 if eq or flag not in ("--source", *AWK_LONG_VALUE) else 2
             continue
-        ch, rest = a[1], a[2:]
-        if ch in "fEil":
-            return None
-        if ch == "e":
-            progs.append(rest or nxt)
-            given = True
-        k += 1 if rest or ch not in "eFvW" else 2
+        body, k = a[1:], k + 1
+        for j, ch in enumerate(body):
+            rest = body[j + 1:]
+            if ch in "fEilW":
+                return None
+            if ch in "eFv":
+                if ch == "e":
+                    progs.append((rest, dyn[k - 1]) if rest else nxt)
+                    given = True
+                k += 0 if rest else 1
+                break
     if not given and k < len(args):
-        progs.append(args[k])
+        progs.append((args[k], dyn[k]))
     return progs
 
 
@@ -1722,6 +1756,18 @@ KUBECTL_FLAGS = {v: _pflag(f"{spec} {KUBECTL_GLOBALS}") for v, spec in KUBECTL_R
 KUBECTL_CALLER = _pflag(KUBECTL_GLOBALS_CALLER)
 HELM_FLAGS = _pflag(f"{HELM_READ_FLAGS} {HELM_GLOBALS}")
 HELM_CALLER = _pflag(HELM_GLOBALS_CALLER)
+
+
+def _neutral(w):
+    """A word built at run time with its literal option name or prefix kept and the rest read as GET (`-d"$x"`
+    keeps -d; lower case, so `-s` does not become curl's -sG)."""
+    if "=" in w and not w.startswith("="):
+        return w.partition("=")[0] + "=GET"
+    if w.startswith("s3://"):
+        return "s3://GET"
+    if len(w) >= 2 and w[0] == "-" and w[1].isalpha() and not w.startswith("--"):
+        return w[:2] + "get"
+    return "GET"
 
 
 def _submitted(seg):
@@ -2600,9 +2646,9 @@ class Policy:
         if any(w.startswith(("/dev/tcp/", "/dev/udp/")) for w in argv + cmd.targets):
             return Decision("caller", "a /dev/tcp or /dev/udp path reaches the network")
         name, args, seg = argv[0].rsplit("/", 1)[-1].casefold(), argv[1:], self._read_seg(argv)
-        # an expanded word counts as GET: a write that holds whatever it expands to is denied, one that depends
-        # on it asks below
-        known = [argv[0], *("GET" if d else w for w, d in zip(args, dyn[1:]))] if any(dyn[1:]) else argv
+        # the expanded part of a word counts as GET: a write that holds whatever it expands to is denied, one that
+        # depends on it asks below
+        known = [argv[0], *(_neutral(w) if d else w for w, d in zip(args, dyn[1:]))] if any(dyn[1:]) else argv
         why = self._read_remote_write(name, self._read_seg(known) if known is not argv else seg, known[1:])
         if why:
             return Decision("deny", f"{why} is a remote write; leave it to the caller")
@@ -2643,7 +2689,8 @@ class Policy:
             dirs = {j + 1 for j in range(head) if args[j] in ("-C", "--git-dir", "--work-tree")} | \
                 {j for j in range(head) if args[j].startswith(("--git-dir=", "--work-tree="))}
             if sub in GIT_READS and not configs and \
-                    all(not d or (j > head and not args[j].startswith("-")) or j in dirs for j, d in enumerate(dyn)):
+                    all(not d or (d in ("q", "g") and j > head and not args[j].startswith("-"))
+                        or (d == "q" and j in dirs) for j, d in enumerate(dyn)):
                 return None
         return f"{name} with a word built at run time"
 
@@ -2719,9 +2766,9 @@ class Policy:
                        [a[2:] for a in args[:k] if a[:2] in ("-I", "-J") and len(a) > 2] + \
                        ["{}" for a in args[:k] if a == "-i" or a.startswith(("-i", "--replace"))]
                 if reps:
-                    idyn = [d or any(r and r in w for r in reps) for w, d in zip(inner, idyn)]
+                    idyn = [d or any(r and r in w for r in reps) and "q" for w, d in zip(inner, idyn)]
                 else:
-                    inner, idyn = inner + ["…"], idyn + [True]
+                    inner, idyn = inner + ["…"], idyn + ["q"]
             return self._read_cmd(Cmd(inner, idyn, (), cmd.stdin), depth + 1)
         if name == "find":
             out, k = [], 0
@@ -2732,24 +2779,33 @@ class Policy:
                         j += 1
                     if j > k + 1:
                         words = args[k + 1:j]
-                        out.append(self._read_cmd(Cmd(words, [d or "{}" in w for w, d in zip(words, dyn[k + 1:j])]),
-                                                  depth + 1))
+                        wdyn = [d or "{}" in w and "q" for w, d in zip(words, dyn[k + 1:j])]
+                        out.append(self._read_cmd(Cmd(words, wdyn), depth + 1))
                     k = j
                 k += 1
             return _worst(out, "find")
         if name == "fd":
             out, k = [], 0
             while k < len(args):
-                if args[k] in FD_EXEC:
-                    j = k + 1
-                    while j < len(args) and args[j] != ";":
-                        j += 1
-                    words = args[k + 1:j]
-                    if words:
-                        out.append(self._read_cmd(Cmd(words, [d or ("{" in w and "}" in w)
-                                                              for w, d in zip(words, dyn[k + 1:j])]), depth + 1))
-                    k = j
-                k += 1
+                a, first = args[k], []
+                if a.startswith(("--exec=", "--exec-batch=")):
+                    first = [a.partition("=")[2]]
+                elif not (a in FD_EXEC or a[:1] == "-" and a[1:2] not in ("-", "") and
+                          next((ch in "xX" for ch in a[1:] if ch in "xX" or ch in FD_VALUE_SHORT), False)):
+                    k += 1
+                    continue
+                if a[:2] != "--" and a[-1] not in "xX":
+                    return Decision("caller", f"fd {a}: a command attached to an exec option")
+                j = k + 1
+                while j < len(args) and args[j] != ";":
+                    j += 1
+                words, wdyn = first + args[k + 1:j], [dyn[k]] * len(first) + dyn[k + 1:j]
+                if words:
+                    wdyn = [d or ("{" in w and "}" in w and "q") for w, d in zip(words, wdyn)]
+                    if not any("{" in w and "}" in w for w in words):  # fd appends the path, as xargs does
+                        words, wdyn = words + ["…"], wdyn + ["q"]
+                    out.append(self._read_cmd(Cmd(words, wdyn), depth + 1))
+                k = j + 1
             return _worst(out, "fd") if out else None
         if name in ("eval", "watch"):
             k = _after_options(args, {"-n", "--interval"}) if name == "watch" else 0
@@ -2804,6 +2860,8 @@ class Policy:
     def _read_interpreter(name, kind, args, cmd):
         """Only a version or help query and `python -m` of a local tool approve; inline code, a program on
         standard input and a script ask."""
+        if any(cmd.dyn[1:]):
+            return Decision("caller", f"{name} with a word built at run time")
         if args and all(a in VERSION_FLAGS[kind] for a in args):
             return Decision("approve", f"{name} version or help")
         if kind == "python" and args[:1] == ["-m"] and args[1:2] and args[1] in PYTHON_LOCAL_MODULES:
@@ -2841,12 +2899,15 @@ class Policy:
                 return Decision("approve", "known remote read")
             return Decision("caller", (chk or {}).get("why") or f"{' '.join(seg.norm[:3])} is not a known read")
         if name in ("awk", "gawk", "mawk", "nawk"):
-            progs = _awk_programs(args)
-            if progs is None or any(re.search(r"system|getline|[|>]", p) for p in progs):
+            progs = _awk_programs(args, cmd.dyn[1:])
+            if progs is None or any(d or re.search(r"system|getline|\||\bprintf?\b[^;{}]*>", p) for p, d in progs):
                 return Decision("caller", f"{name} program that may run a command or write a file")
         if name == "sed":
-            scripts = _sed_scripts(args)
-            why = "a script from a file" if scripts is None else next((w for w in map(_sed_why, scripts) if w), None)
+            scripts, loose = _sed_scripts(args, cmd.dyn[1:]), any(cmd.dyn[1:])
+            why = "a script from a file or an unclear operand" if scripts is None else \
+                "a script built at run time" if any(d and not x.strip() for x, d, _ in scripts) else \
+                next((w for w, maybe in ((_sed_why(x, loose), m) for x, _, m in scripts)
+                      if w and not (maybe and w == SED_UNPARSED)), None)
             if why:
                 return Decision("caller", f"sed: {why}")
         for a in args if name in PROGRAM_OPTIONS else ():

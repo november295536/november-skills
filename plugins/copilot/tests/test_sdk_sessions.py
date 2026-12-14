@@ -5,6 +5,8 @@ from sdk_helpers import cd  # noqa: F401 (first: offline guard)
 import json
 import os
 import signal
+import subprocess
+import sys
 from unittest import mock
 
 from test_sdk_runs import SdkRunEnv
@@ -154,6 +156,42 @@ class SdkSessions(SdkConversationEnv):
             code, _ = self.session_turn("fresh", "--tools", "all")
         self.assertNotEqual(code, 0)
         self.assertFalse(os.path.exists(os.path.join(self.state, "sessions", "fresh", "session.json")))
+
+    def test_a_supervisor_that_never_takes_over_leaves_the_level(self):
+        code, t1 = self.session_turn("lv", "--tools", "read")
+        self.assertEqual((code, t1["state"]), (0, "done"), t1)
+        sess = os.path.join(self.state, "sessions", "lv", "session.json")
+        real = subprocess.Popen
+        for launcher_exit in (1, 0):  # the launcher fails, or exits as if it forked a supervisor that never starts
+
+            def popen(argv, *a, **kw):
+                if "_supervise" not in argv:
+                    return real(argv, *a, **kw)
+                kw.pop("pass_fds", None)
+                return real([sys.executable, "-c", f"raise SystemExit({launcher_exit})"], *a, **kw)
+            with mock.patch.object(cd.subprocess, "Popen", popen), mock.patch.object(cd, "LAUNCH_TIMEOUT", 1):
+                code, _ = self.session_turn("lv", "--tools", "all")
+            self.assertNotEqual(code, 0)
+            self.assertEqual({k: cd.read_json(sess)[k] for k in ("current_run", "last_tools")},
+                             {"current_run": t1["run_id"], "last_tools": "read"})
+        code, t3 = self.session_turn("lv")
+        self.assertEqual((code, t3["state"], self.meta(t3)["options"]["tools"]), (0, "done", "read"), t3)
+
+    def test_an_inherited_level_takes_its_read_paths_under_the_lock(self):
+        code, t1 = self.session_turn("lv", "--tools", "read")
+        self.assertEqual((code, t1["state"]), (0, "done"), t1)
+        cfg = cd.read_json(cd.config_path(), {}) or {}
+        cd.write_json_atomic(cd.config_path(), dict(cfg, sandbox_read_paths=["relative"]))  # an error at read only
+        real, other = cd.read_brief, []
+
+        def slow_stdin(args):  # a turn at all ends while the brief is still being read
+            with mock.patch.object(cd, "read_brief", real):
+                other.append(self.session_turn("lv", "--tools", "all"))
+            return real(args)
+        with mock.patch.object(cd, "read_brief", slow_stdin):
+            code, t3 = self.session_turn("lv")
+        self.assertEqual([(c, t["state"]) for c, t in other], [(0, "done")], other)
+        self.assertEqual((code, t3["state"], self.meta(t3)["options"]["tools"]), (0, "done", "all"), t3)
 
     def test_the_turns_options_are_re_supplied(self):
         # R5-14: context_tier only with --long-context; each turn takes its own options.

@@ -450,7 +450,7 @@ class LocalAndRemote(unittest.TestCase):
         self.assertEqual(cmd.stdin[0]["body"], "$(x)")
         self.assertEqual([c.argv[0] for c in P.extract("cat <<EOF\n$(x)\nEOF")], ["cat", "x"])
         self.assertEqual([c.argv[0] for c in P.extract("cat <<'EOF'\n$(x)\nEOF")], ["cat"])
-        self.assertEqual([c.dyn[0] for c in P.extract("$a; cur*; ls")], [True, True, False])
+        self.assertEqual([c.dyn[0] for c in P.extract("$a; cur*; ls; \"$a\"; \"$a\"*")], [True, "g", False, "q", True])
         for text in ("echo 'a", 'echo "a', "echo $(a", "echo `a", "(ls"):
             with self.subTest(text=text), self.assertRaises(P.Undecidable):
                 P.extract(text)
@@ -561,7 +561,8 @@ class ReadByName(unittest.TestCase):
             "python3 -c 'from __future__ import annotations; import os; print(os.getcwd())'",
             "python3 -c 'import sqlite3; sqlite3.connect(\"a.db\").execute(\"select 1\")'",
             "python3 -B -c 'print(1)'", "python3 -Bc 'print(1)'", "python3 - <<'EOF'\nprint(1)\nEOF")] +
-            [(c, "approve") for c in ("python3 --version", "python3 -V", "python3 -m json.tool a.json")])
+            [(c, "approve") for c in ("python3 --version", "python3 -V", "python3 -m json.tool a.json")] +
+            [(c, "caller") for c in ('python3 -m json.tool"$s" f.json', 'python3 "--version$x"')])
 
     def test_inline_node_ruby_perl_php(self):
         self.table([(c, "caller") for c in (
@@ -645,7 +646,11 @@ class ReadByNameDetails(unittest.TestCase):
             ("fd -e md -x sh -c 'cat {}'", "caller"),
             ("rg --pre ./x.sh foo", "caller"), ("rg --pre=./x.sh foo", "caller"), ("rg --pre-glob '*.gz' foo", "approve"),
             ("split --filter='git push' x", "caller"), ("sort --compress-program=./x f", "caller"),
-            ("sort --compress-prog=./x f", "caller"), ("sort -k2 f", "approve")])
+            ("sort --compress-prog=./x f", "caller"), ("sort -k2 f", "approve"),
+            # exec in a cluster or attached; without a placeholder fd appends the path
+            ("fd -Hx git push", "deny"), ("fd -Ix git push", "deny"), ("fd --exec=git push", "deny"),
+            ("fd -H -x git push", "deny"), ("fd -xH git push", "caller"),
+            ("fd -e md -x gh pr view", "caller"), ("fd -e sh -x bash -c", "caller")])
 
     def test_sed_scripts(self):
         self.table([
@@ -656,7 +661,18 @@ class ReadByNameDetails(unittest.TestCase):
             ("sed 'y/abc/xyz/' f", "approve"), ("sed 's|/|_|g' f", "approve"), ("sed '/x/{p;d}' f", "approve"),
             ("sed 's/a/b/e' f", "caller"), ("sed -e p -e '1e date' f", "caller"), ("sed 's/a/b/w out' f", "caller"),
             ("sed '/x/w out' f", "caller"), ("sed -f prog.sed f", "caller"), ("sed --file=prog.sed f", "caller"),
-            ("sed -i '' 's/a/b/e' f", "caller"), ("sed --expression='e date' f", "caller")])
+            ("sed -i '' 's/a/b/e' f", "caller"), ("sed --expression='e date' f", "caller"),
+            # brackets hold the delimiter
+            ("sed 's/[^/]*$//' a.txt", "approve"), ("sed 's/[/]/_/g' f", "approve"),
+            ("sed 's/[[:space:]/]//' f", "approve"), ("sed '/[a/b]/e git push' a.txt", "caller"),
+            # options after the operand, and BSD's separate -i suffix
+            ("sed data.txt -e 'e printf ok'", "caller"), ("sed -i bak -e '/x/w /dev/null' input", "caller"),
+            ("sed -I '' '1e date' f", "caller"), ("sed -i 's/a/b/' f", "approve"), ("sed -i -e 's/a/b/' f", "approve"),
+            # ranges from variables read; a script that is all expansion asks
+            ('sed -n "${start},${end}p" f', "approve"), ('sed -n "10,${end}p" f', "approve"),
+            ('sed -n "$((l-5)),$((l+5))p" f', "approve"), ('sed -n "$start,$end p" "$f"', "approve"),
+            ('sed -n "${a},${b}w out" f', "caller"), ('sed -n "${a}e date" f', "caller"),
+            ('sed "$x" f', "caller"), ('sed -e "$e" f', "caller")])
 
     def test_awk_programs(self):
         self.table([
@@ -670,13 +686,25 @@ class ReadByNameDetails(unittest.TestCase):
             # a plain text check: any |, >, system or getline asks, also in a regex, a string or a comparison
             ("awk '/ERROR|WARN/ {print}' a.txt", "caller"), ("awk 'NR==1 || NR==5 {print}' a.txt", "caller"),
             ("awk '/x\\|y/ {print}' a", "caller"), ("awk '{print \"x\" > \"/dev/stderr\"}' a", "caller"),
-            ("awk '{print \"a|b; system(x)\"}' a", "caller")])
+            ("awk '{print \"a|b; system(x)\"}' a", "caller"),
+            # > writes only after print or printf
+            ("awk 'NR>1 {print $2}' f", "approve"), ("awk 'NR>=10 && NR<=20' f", "approve"),
+            ("awk '{printf \"%s\", $1 > \"f\"}' g", "caller"),
+            # programs the text check cannot see
+            ('gawk --source="$p" f', "caller"), ('awk -F "$sep" \'{print $1}\' f', "approve"),
+            ("gawk -W source='BEGIN{system(\"date\")}' f", "caller"), ("gawk --fil=rules.awk f", "caller"),
+            ("gawk --sou='BEGIN{system(\"date\")}' f", "caller"), ("gawk -bf prog.awk f", "caller"),
+            ("gawk -nF : 'BEGIN{system(\"git push\")}' a.txt", "caller")])
 
     def test_words_assembled_after_a_known_subcommand(self):
         self.table([
             ("for f in $(git ls-files '*.md'); do git log -1 --format=%cd -- \"$f\"; done", "approve"),
             ('git diff -- "$f"', "approve"), ('git show "$sha"', "approve"),
-            ("base=$(git merge-base main HEAD); git diff $base --stat", "approve"), ("git log -- src/*.ts", "approve"),
+            ('base=$(git merge-base main HEAD); git diff "$base" --stat', "approve"), ("git log -- src/*.ts", "approve"),
+            # an unquoted expansion may split into more words; git grep has program-running options
+            ("base=$(git merge-base main HEAD); git diff $base --stat", "caller"),
+            ("repo='docs version'; git -C $repo status", "caller"), ("git -C */ status", "caller"),
+            ('git grep "${options[@]}" -e needle', "caller"), ("find . -name '*.go' -exec git log {} \\;", "approve"),
             ('for d in */; do git -C "$d" status -s; done', "approve"), ("git ls-files | xargs git blame -s", "approve"),
             ('gh pr view "$PR" --json title', "caller"),
             ("gh pr list -q '.[].number' | while read n; do gh pr view \"$n\"; done", "caller"),
@@ -686,6 +714,25 @@ class ReadByNameDetails(unittest.TestCase):
             ('gh pr "$op" 1', "caller"), ('kubectl "$verb" pods', "caller"), ('git remote "$x"', "caller"),
             ('aws s3 ls "$b"', "caller"), ('git commit -m "$msg"', "caller"),
             ('gh api -X POST "$ep"', "deny"), ('git push "$remote"', "deny"), ('kubectl -n "$ns" apply -f x', "deny")])
+
+    def test_a_built_value_keeps_its_option_name(self):
+        self.table([
+            ('terraform -chdir="$d" apply', "deny"), ('tofu -chdir="$dir" apply', "deny"),
+            ("terraform -chdir=$dir destroy", "deny"), ("find . -name x -exec terraform -chdir={} apply \\;", "deny"),
+            ('kubectl --context="$c" delete pod p', "deny"), ('kubectl --namespace="$ns" apply -f x', "deny"),
+            ('kubectl rollout --namespace="$ns" restart deploy/x', "deny"), ('helm --namespace="$ns" upgrade r c', "deny"),
+            ('gh --repo="$r" pr merge 1', "deny"), ('gh api repos/o/r/issues -f"title=$t"', "deny"),
+            ('gh api repos/o/r/issues --field="title=$t"', "deny"), ('aws --profile="$p" s3 rm s3://b/k', "deny"),
+            ('aws s3 cp f "s3://$b/k"', "deny"), ('aws s3 sync . "s3://$b/prefix"', "deny"),
+            ('aws --region="$r" ec2 terminate-instances --instance-ids i-1', "deny"),
+            ('curl --data="$d" https://x', "deny"), ('curl -d"$b" https://x', "deny"),
+            ('curl --json="$p" https://x', "deny"), ('curl -F"file=@$f" https://x', "deny"),
+            ('curl --upload-file="$f" https://x', "deny"), ('wget --post-data="$b" https://x', "deny"),
+            ('http https://x "name=$v"', "deny"), ('git --git-dir="$g" push', "deny"),
+            ('git --work-tree="$w" --git-dir="$g" push origin main', "deny"), ('npm --registry="$r" publish', "deny"),
+            # the method itself is unknown
+            ('gh api -X "$m" /user', "caller"), ('curl -X"$m" https://x', "caller"),
+            ('curl --request="$m" https://x', "caller"), ('gh api --method="$m" /user', "caller")])
 
     def test_inline_python(self):  # inline code asks, whatever it does
         self.table([

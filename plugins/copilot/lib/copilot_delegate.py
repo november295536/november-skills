@@ -1563,7 +1563,7 @@ def cmd_run(args):
         sdk = sdk_engine_for_run()
         if isinstance(sdk, int):
             return sdk
-        if opts["tools"] == "read":
+        if opts["tools"] == "read" and not resolved:  # an inherited level and its paths are resolved under the lock
             sdk["read_paths"] = effective_read_paths()
         return start_run(opts, brief, args.wait, sdk=sdk, inherit=bool(resolved))
     return start_run(opts, brief, args.wait, inherit=bool(resolved))
@@ -1707,13 +1707,16 @@ def start_run(opts, brief, wait, resume=None, held=None, sdk=None, inherit=False
                                pass_fds=fds, env=env)
         launched = True
         log.close()
-        sup.wait(timeout=LAUNCH_TIMEOUT)  # the launcher forks the real supervisor and exits at once
+        if sup.wait(timeout=LAUNCH_TIMEOUT):  # the launcher forks the real supervisor and exits 0 at once
+            raise RuntimeError(f"the supervisor failed to start; see {run_dir}/supervisor.log")
         deadline = time.time() + LAUNCH_TIMEOUT
         while not os.path.exists(os.path.join(run_dir, "ready")):
             if time.time() > deadline:
                 raise RuntimeError(f"supervisor did not start in time, so the run is stopped; see "
                                    f"{run_dir}/supervisor.log")
             time.sleep(0.05)
+        if "publish" in undo:
+            publish_turn(run_dir, opts["session"], undo["publish"])
     except BaseException:
         if launched:  # a supervisor that starts late honours the stop and never starts Copilot
             open(os.path.join(run_dir, "stop-requested"), "w").close()
@@ -1738,6 +1741,20 @@ def start_run(opts, brief, wait, resume=None, held=None, sdk=None, inherit=False
     emit({"run_id": run_id, "run_dir": run_dir, "session": opts["session"], "session_uuid": meta["session_uuid"],
           "resumed_from": meta["resumed_from"], "state": "running", "warnings": meta["warnings"]})
     return EXIT_OK
+
+
+def publish_turn(run_dir, session, fields):
+    """Make a started turn the session's current one, still under the session lock. The run lock keeps this apart
+    from the supervisor recording the turn's end in session.json."""
+    fd = flock(os.path.join(run_dir, "lock"))
+    try:
+        path = os.path.join(session_dir(session), "session.json")
+        sess = read_json(path, {})
+        if not unknown_format(sess):
+            sess.update(fields)
+            write_json_atomic(path, stamped(sess))
+    finally:
+        os.close(fd)
 
 
 def supervisor_env(tmpdir):
@@ -1792,7 +1809,7 @@ def prepare_run(opts, brief, run_id, run_dir, created, resume=None, sdk=None, in
             # under the session lock: from the turn this one continues, not one that ended meanwhile
             opts["tools"] = default_level(opts["session"], "sdk" if sdk else "cli", sess)
             (check_sdk_options if sdk else check_cli_options)(opts)
-            if sdk and opts["tools"] == "read" and "read_paths" not in sdk:
+            if sdk and opts["tools"] == "read":
                 sdk["read_paths"] = effective_read_paths()
         home = os.path.join(sdir, "home")
         # Only now, with the previous turn settled, is uuid final.
@@ -1828,8 +1845,9 @@ def prepare_run(opts, brief, run_id, run_dir, created, resume=None, sdk=None, in
     if sess is not None:
         if undo is not None:  # a launch that fails before the supervisor starts puts the record back
             undo["session"] = read_json(sess_path)
-        sess.update(pinned={k: opts[k] for k in ("cwd", "isolate", "sandbox")}, attempted=True, current_run=run_id,
-                    last_tools=opts["tools"])
+            # the turn and its level become the session's only once the supervisor has taken over (start_run)
+            undo["publish"] = {"current_run": run_id, "last_tools": opts["tools"]}
+        sess.update(pinned={k: opts[k] for k in ("cwd", "isolate", "sandbox")}, attempted=True)
         write_json_atomic(sess_path, stamped(sess))
 
     # A denied path in the caller's checkout is denied in the clone too; run.json keeps the options as given.
