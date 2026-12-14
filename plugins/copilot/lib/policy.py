@@ -1520,7 +1520,9 @@ def _sed_scripts(args, dyn):
     while k < len(args):
         a = args[k]
         nxt = (args[k + 1], dyn[k + 1]) if k + 1 < len(args) else ("", False)
-        if a == "--" and not dyn[k]:  # `--"$x"` is not an end of options
+        if a.startswith("-") and dyn[k]:
+            return None  # `--"$x"` may be any option
+        if a == "--":
             k, ended = k + 1, True
             break
         if not a.startswith("-") or a == "-":

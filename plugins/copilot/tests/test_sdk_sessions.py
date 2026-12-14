@@ -181,44 +181,39 @@ class SdkSessions(SdkConversationEnv):
     def test_a_launcher_that_sees_ready_late_does_not_undo_a_later_turn(self):
         code, t1 = self.session_turn("lv", "--tools", "read")
         self.assertEqual((code, t1["state"]), (0, "done"), t1)
-        real_sleep, later, before = time.sleep, [], set(os.listdir(cd.runs_dir()))
+        real, later = cd.wait_ready, []
 
-        def slow_launcher(seconds):  # the turn ends and the next one runs before this launcher looks again
-            if later:
-                return real_sleep(seconds)
-            later.append(None)
-            run, = set(os.listdir(cd.runs_dir())) - before
+        def slow_launcher(run_dir):  # the turn ends and the next one runs before this launcher goes on
+            real(run_dir)
             deadline = time.time() + 60
-            while not os.path.exists(os.path.join(cd.runs_dir(), run, "summary.json")) and time.time() < deadline:
-                real_sleep(0.05)
+            while not os.path.exists(os.path.join(run_dir, "summary.json")) and time.time() < deadline:
+                time.sleep(0.05)
             while time.time() < deadline:  # the supervisor gives the session lock up after the summary
                 fd = cd.flock(cd.session_lock_path("lv"), blocking=False)
                 if fd is not None:
                     os.close(fd)
                     break
-                real_sleep(0.05)
-            later.append(self.session_turn("lv", "--tools", "read"))
-        with mock.patch.object(cd.time, "sleep", slow_launcher):
+                time.sleep(0.05)
+            with mock.patch.object(cd, "wait_ready", real):
+                later.append(self.session_turn("lv", "--tools", "read"))
+        with mock.patch.object(cd, "wait_ready", slow_launcher):
             code, t2 = self.session_turn("lv", "--tools", "all")
         self.assertEqual((code, t2["state"]), (0, "done"), t2)
-        self.assertEqual(later[1][0], 0, later)
+        self.assertEqual(later[0][0], 0, later)
         sess = cd.read_json(os.path.join(self.state, "sessions", "lv", "session.json"))
-        self.assertEqual((sess["current_run"], sess["last_tools"]), (later[1][1]["run_id"], "read"))
+        self.assertEqual((sess["current_run"], sess["last_tools"]), (later[0][1]["run_id"], "read"))
 
     def test_a_launcher_interrupted_after_the_handoff_puts_the_turn_back(self):
         code, t1 = self.session_turn("lv", "--tools", "read")
         self.assertEqual((code, t1["state"]), (0, "done"), t1)
-        path, real_sleep, hits = os.path.join(self.state, "sessions", "lv", "session.json"), time.sleep, []
+        path = os.path.join(self.state, "sessions", "lv", "session.json")
 
-        def interrupted(seconds):  # Ctrl-C once the supervisor has published the turn
-            if hits:
-                return real_sleep(seconds)
-            hits.append(None)
+        def interrupted(run_dir):  # Ctrl-C once the supervisor has published the turn
             deadline = time.time() + 60
             while cd.read_json(path).get("current_run") == t1["run_id"] and time.time() < deadline:
-                real_sleep(0.02)
+                time.sleep(0.02)
             raise KeyboardInterrupt
-        with mock.patch.object(cd.time, "sleep", interrupted), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(cd, "wait_ready", interrupted), self.assertRaises(KeyboardInterrupt):
             self.session_turn("lv", "--tools", "all")
         sess = cd.read_json(path)
         self.assertEqual((sess["current_run"], sess["last_tools"]), (t1["run_id"], "read"))

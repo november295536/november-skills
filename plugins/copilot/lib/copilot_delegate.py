@@ -1709,17 +1709,12 @@ def start_run(opts, brief, wait, resume=None, held=None, sdk=None, inherit=False
         log.close()
         if sup.wait(timeout=LAUNCH_TIMEOUT):  # the launcher forks the real supervisor and exits 0 at once
             raise RuntimeError(f"the supervisor failed to start; see {run_dir}/supervisor.log")
-        deadline = time.time() + LAUNCH_TIMEOUT
-        while not os.path.exists(os.path.join(run_dir, "ready")):
-            if time.time() > deadline:
-                raise RuntimeError(f"supervisor did not start in time, so the run is stopped; see "
-                                   f"{run_dir}/supervisor.log")
-            time.sleep(0.05)
+        wait_ready(run_dir)
     except BaseException:
         if launched:  # a supervisor that starts late honours the stop and never starts Copilot
             open(os.path.join(run_dir, "stop-requested"), "w").close()
             if "session" in undo:
-                abandon_turn(run_dir, opts["session"], undo["session"])
+                abandon_turn(run_dir, opts["session"], undo["session"], lock_fd)
         else:
             shutil.rmtree(run_dir, ignore_errors=True)
             if "session" in undo:  # still under the session lock
@@ -1741,6 +1736,14 @@ def start_run(opts, brief, wait, resume=None, held=None, sdk=None, inherit=False
     emit({"run_id": run_id, "run_dir": run_dir, "session": opts["session"], "session_uuid": meta["session_uuid"],
           "resumed_from": meta["resumed_from"], "state": "running", "warnings": meta["warnings"]})
     return EXIT_OK
+
+
+def wait_ready(run_dir):
+    deadline = time.time() + LAUNCH_TIMEOUT
+    while not os.path.exists(os.path.join(run_dir, "ready")):
+        if time.time() > deadline:
+            raise RuntimeError(f"supervisor did not start in time, so the run is stopped; see {run_dir}/supervisor.log")
+        time.sleep(0.05)
 
 
 def supervisor_env(tmpdir):
@@ -3288,6 +3291,9 @@ def supervise(run_dir, lease, session_lock=None):
                        | marked_processes(table, rid))
         finalize_once(run_dir, held="lease" in ctx, proc_exit=-1)
         release_lease(ctx)
+        if session_lock is not None:  # as after a turn that ends normally
+            fcntl.flock(session_lock, fcntl.LOCK_UN)
+            os.close(session_lock)
         raise
     else:
         if session_lock is not None:  # the turn is over: the session's next turn may start during the compression
@@ -3341,24 +3347,20 @@ def publish_turn(meta):
     return set_turn(meta["session"], {"current_run": meta["run_id"], "last_tools": meta["options"]["tools"]})
 
 
-def abandon_turn(run_dir, session, before):
+def abandon_turn(run_dir, session, before, lock_fd):
     """A turn whose launcher gave up after starting its supervisor, which may have published it: once that
-    supervisor has ended, the session gets its previous turn and level back."""
+    supervisor has ended, the session gets its previous turn and level back. `lock_fd`: the launcher's session
+    lock, the descriptor it shares with the supervisor."""
     summary = os.path.join(run_dir, "summary.json")
     if os.path.exists(os.path.join(run_dir, "supervisor.json")):
         deadline = time.time() + LAUNCH_TIMEOUT
         while not os.path.exists(summary) and time.time() < deadline:
             time.sleep(0.05)
-    fd = None
-    if os.path.exists(summary):  # the supervisor gave the shared session lock up: take it again
-        fd = flock(session_lock_path(session), blocking=False)
-        if fd is None:  # a later turn holds it and publishes its own
-            return
-    try:
-        set_turn(session, {k: (before or {}).get(k) for k in TURN_FIELDS}, only_if=os.path.basename(run_dir))
-    finally:
-        if fd is not None:
-            os.close(fd)
+    try:  # a no-op while the supervisor still holds it; taken again once the supervisor has let it go
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:  # a later turn holds it and publishes its own
+        return
+    set_turn(session, {k: (before or {}).get(k) for k in TURN_FIELDS}, only_if=os.path.basename(run_dir))
 
 
 def mark_ready(run_dir):

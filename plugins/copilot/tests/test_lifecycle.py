@@ -146,6 +146,46 @@ class Runs(Env):
         sess = cd.read_json(path)
         self.assertEqual((sess["current_run"], sess["last_tools"]), ("earlier", "read"))
 
+    def abandoned_turn(self):
+        """A session turn prepared and published as its supervisor would, with the launcher's session lock."""
+        os.makedirs(cd.session_dir("s1"))
+        path = os.path.join(cd.session_dir("s1"), "session.json")
+        cd.write_json_atomic(path, {"current_run": "earlier", "last_tools": "read"})
+        lock = cd.flock(cd.session_lock_path("s1"))
+        self.addCleanup(os.close, lock)
+        run_dir = self.prepare_here("--session", "s1", "--tools", "all")
+        return run_dir, path, lock, cd.read_json(path)
+
+    def test_a_launcher_that_gives_up_restores_while_the_supervisor_still_holds_the_lock(self):
+        run_dir, path, lock, before = self.abandoned_turn()
+        cd.publish_turn(cd.read_json(os.path.join(run_dir, "run.json")))
+        for name in ("supervisor.json", "summary.json"):  # ended, but not yet unlocked: the gap stays open
+            cd.write_json_atomic(os.path.join(run_dir, name), {})
+        supervisor = os.dup(lock)
+        self.addCleanup(os.close, supervisor)
+        cd.abandon_turn(run_dir, "s1", before, lock)
+        sess = cd.read_json(path)
+        self.assertEqual((sess["current_run"], sess["last_tools"]), ("earlier", "read"))
+
+    def test_a_launcher_that_gives_up_restores_after_the_supervisor_fails_past_ready(self):
+        run_dir, path, lock, before = self.abandoned_turn()
+        real, calls = cd.release_lease, []
+
+        def fail_once(ctx):  # the first call comes right after mark_ready
+            calls.append(None)
+            if len(calls) == 1:
+                raise RuntimeError("after ready")
+            return real(ctx)
+        with mock.patch.object(cd, "release_lease", fail_once), self.assertRaises(RuntimeError):
+            self.supervise_here(run_dir, session_lock=os.dup(lock))
+        self.assertEqual(cd.read_json(path)["current_run"], os.path.basename(run_dir))
+        free = cd.flock(cd.session_lock_path("s1"), blocking=False)  # the failed supervisor let it go
+        self.assertIsNotNone(free)
+        os.close(free)
+        cd.abandon_turn(run_dir, "s1", before, lock)
+        sess = cd.read_json(path)
+        self.assertEqual((sess["current_run"], sess["last_tools"]), ("earlier", "read"))
+
     def test_main_hands_the_supervisor_the_session_lock_it_was_given(self):
         run_dir, path = self.prepare_here("--session", "s1"), cd.session_lock_path("s1")
         lock, free = cd.flock(path), []
