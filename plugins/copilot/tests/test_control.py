@@ -167,6 +167,14 @@ class Commands(Env):
                 code, w = self.cli(*argv)
                 self.assertEqual((code, [r["run_id"] for r in w["runs"]]), (0, [rid, other]), w)
 
+    def test_wait_keeps_the_order_given(self):
+        a, _ = self.ended_run()
+        b, _ = self.ended_run()
+        for argv in (("wait", "--any", a, "--", b), ("wait", a, "--any", b), ("wait", "--any", a, b, "5")):
+            with self.subTest(argv=argv), mock.patch.object(cd, "wait_for", return_value=0) as w:
+                self.assertEqual(cd.main(list(argv)), 0)
+                self.assertEqual([os.path.basename(d) for d in w.call_args[0][0]], [a, b])
+
     def test_usage_errors_exit_3(self):
         code, out = self.run_and_wait()
         self.assertEqual(code, 0, out)

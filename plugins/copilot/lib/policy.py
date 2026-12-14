@@ -1309,14 +1309,14 @@ def extract(text, home=None, funcs=None):
 # Local commands read approves by name: none runs another program or reaches a remote service, and local writes are
 # the sandbox's. A name that is neither here nor decided by a table below goes to the caller.
 LOCAL_TOOLS = frozenset("""
-    (( : [ [[ base64 basename break bunzip2 bzcat bzip2 cat cd chmod cksum cmp column comm continue cp csplit cut date
-    declare df diff diff3 dirname dirs du echo egrep exit expand export expr false fd fgrep file fmt fold getconf
-    getopts grep groups gunzip gzip head hexdump iconv id jobs join jq let ln local locale ls mapfile md5 md5sum mkdir
-    mktemp mv nl nproc numfmt od paste popd pr print printenv printf ps pushd pwd read readarray readlink readonly
-    realpath return rev rg rm rmdir sed seq set sha1sum sha256sum sha512sum shasum shift shopt shuf sleep sort split
-    stat strings sum sw_vers tac tail tee test tf-readonly times touch tr tree true truncate tsort tty type typeset
-    ulimit umask uname unexpand uniq unset unxz unzip uptime wait wc whence which whoami xxd xz xzcat yes yq zcat
-    awk gawk mawk nawk""".split())
+    (( : [ [[ awk base64 basename break bunzip2 bzcat bzip2 cat cd chmod cksum cmp column comm continue cp csplit
+    cut date declare df diff diff3 dirname dirs du echo egrep exit expand export expr false fd fgrep file fmt fold
+    gawk getconf getopts grep groups gunzip gzip head hexdump iconv id jobs join jq let ln local locale ls mapfile
+    mawk md5 md5sum mkdir mktemp mv nawk nl nproc numfmt od paste popd pr print printenv printf ps pushd pwd read
+    readarray readlink readonly realpath return rev rg rm rmdir sed seq set sha1sum sha256sum sha512sum shasum
+    shift shopt shuf sleep sort split stat strings sum sw_vers tac tail tee test tf-readonly times touch tr tree
+    true truncate tsort tty type typeset ulimit umask uname unexpand uniq unset unxz unzip uptime wait wc whence
+    which whoami xxd xz xzcat yes yq zcat""".split())
 # Variables that make a command load code or run another program, or point git, a pager or a loader elsewhere.
 RISKY_ENV = re.compile(r"GIT_\w*|\w*PAGER|EDITOR|VISUAL|\w*BROWSER|PATH|LD_\w+|DYLD_\w+|BASH_ENV|ENV|PROMPT_COMMAND"
                        r"|PS4|SHELLOPTS|BASHOPTS|ZDOTDIR|HOME|XDG_CONFIG_HOME|NODE_OPTIONS|PYTHON\w*|RUBYOPT|RUBYLIB"
@@ -1338,8 +1338,10 @@ PACKAGE_LOCAL = {
 PACKAGE_LOCAL["pip3"] = PACKAGE_LOCAL["pip"]
 # Tools the tables below decide: an argument assembled at run time may be a subcommand or an option, so it asks.
 TABLE_TOOLS = frozenset(["git", "gh", "aws", "terraform", "tofu", "kubectl", "helm", *PACKAGE_LOCAL])
-GIT_GLOBAL_VALUES = frozenset(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path",
+GIT_GLOBAL_VALUES = frozenset(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
                                "--super-prefix", "--attr-source"])
+# Local subcommands whose arguments can still reach a remote or change config: an argument built at run time asks.
+GIT_DYNAMIC_ASK = frozenset(["remote", "submodule", "archive", "config"])
 GIT_REMOTE_WRITES = frozenset(["push", "send-email", "send-pack", "http-push", "imap-send"])
 GIT_NETWORK = frozenset(["fetch", "pull", "clone", "ls-remote", "fetch-pack", "request-pull", "svn", "p4", "lfs",
                          "credential", "daemon", "instaweb"])
@@ -1408,16 +1410,25 @@ PYTHON_LOCAL_MODULES = frozenset(["json.tool", "tokenize", "ast", "dis", "py_com
 PYTHON_DENIED = frozenset("""socket ssl http urllib ftplib smtplib imaplib poplib xmlrpc asyncio subprocess
     multiprocessing ctypes pty telnetlib nntplib socketserver wsgiref smtpd webbrowser antigravity runpy code codeop
     pdb pydoc timeit cProfile profile trace doctest unittest importlib pkgutil zipimport builtins posix nt pickle
-    marshal shelve operator ensurepip venv""".split()) | {"logging.handlers", "logging.config"}
-PYTHON_DENIED_CALLS = frozenset(["__import__", "exec", "eval", "compile", "getattr", "globals", "vars", "breakpoint",
-                                 "__builtins__"])
+    marshal shelve ensurepip venv""".split()) | {"logging.handlers", "logging.config"}
+PYTHON_DENIED_CALLS = frozenset(["__import__", "exec", "eval", "compile", "globals", "breakpoint", "__builtins__",
+                                 "attrgetter", "methodcaller"])
+# Attributes that reach other modules' code or the builtins from any object.
+PYTHON_DUNDERS = frozenset("""__subclasses__ __globals__ __builtins__ __code__ __bases__ __mro__ __loader__ __spec__
+    __import__""".split())
 PYTHON_OS_RUN = re.compile(r"system|popen|exec\w*|spawn\w*|posix_spawn\w*|fork\w*|startfile")
 NODE_BUILTINS = frozenset("""assert assert/strict buffer console constants crypto diagnostics_channel events fs
     fs/promises os path path/posix path/win32 perf_hooks process punycode querystring readline readline/promises
     stream stream/promises string_decoder timers timers/promises tty url util util/types zlib""".split())
-NODE_CODE_RISK = re.compile(r"\bfetch\b|\beval\b|\bFunction\b|\bconstructor\b|\bWebSocket\b|\bXMLHttpRequest\b"
+NODE_CODE_RISK = re.compile(r"\bfetch\s*\(|\beval\s*\(|\bFunction\s*\(|\bnew\s+Function\b"
+                            r"|\bconstructor\s*(\(|\[|\.\s*constructor)|\bWebSocket\b|\bXMLHttpRequest\b"
                             r"|\bEventSource\b|process\s*\.\s*(binding|_linkedBinding|dlopen|mainModule)"
-                            r"|\brequire\b(?!\s*\(\s*['\"])|\bimport\s*\((?!\s*['\"])")
+                            r"|\brequire\b(?!\s*\(\s*['\"])|\bimport\s*\((?!\s*['\"])"
+                            r"|\bgetBuiltinModule\b(?!\s*\(\s*['\"])")
+NODE_MODULES = re.compile(r"\brequire\s*\(\s*['\"]([^'\"]*)['\"]|\bimport\s*\(\s*['\"]([^'\"]*)['\"]"
+                          r"|\bgetBuiltinModule\s*\(\s*['\"]([^'\"]*)['\"]"
+                          r"|(?:^|[;{}\n])\s*import\s+(?:[\w$*{}\s,]+?\s+from\s*)?['\"]([^'\"]*)['\"]"
+                          r"|(?:^|[;{}\n])\s*export\s+[^;'\"]*?\bfrom\s*['\"]([^'\"]*)['\"]")
 NODE_SAFE_FLAGS = frozenset(["--no-warnings", "--no-deprecation", "--trace-warnings", "--enable-source-maps",
                              "--input-type=module", "--input-type=commonjs"])
 # A Ruby, Perl or PHP program that only prints a literal (or each input line).
@@ -1442,6 +1453,9 @@ WRAPPERS = {  # options that take a value, then the command (timeout: also its d
               "--max-lines", "--delimiter", "--arg-file", "--eof", "--replace", "--max-chars"},
 }
 XARGS_REPLACE = frozenset(["-I", "-J", "--replace", "-i"])
+FD_EXEC = frozenset(["-x", "--exec", "-X", "--exec-batch"])
+# Options of local tools that run a program of the caller's choosing.
+PROGRAM_OPTIONS = {"rg": ("--pre",), "split": ("--filter",), "sort": ("--compress-program",)}
 
 
 def _worst(decisions, reason):
@@ -1538,46 +1552,264 @@ def _python_code(code):
         tree = ast.parse(code)
     except (SyntaxError, ValueError):
         return "Python code that does not parse here"
-    os_names = set()
+    modules, os_names = {"__builtins__", "builtins"}, set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             if isinstance(node, ast.ImportFrom):
                 if node.level or not node.module:
                     return "a relative import"
-                mods = [node.module]
                 if node.module in ("os", "posix") and any(PYTHON_OS_RUN.fullmatch(a.name) or a.name == "*"
                                                          for a in node.names):
                     return f"from {node.module} import a function that runs programs"
+                mods = [node.module] + [f"{node.module}.{a.name}" for a in node.names]  # a member may be a module
             else:
                 mods = [a.name for a in node.names]
-                os_names |= {a.asname or a.name for a in node.names if a.name == "os"}
+                modules |= {a.asname or a.name.partition(".")[0] for a in node.names}
+                os_names |= {a.asname or a.name for a in node.names if a.name in ("os", "posix")}
             for mod in mods:
                 top = mod.partition(".")[0]
-                if mod == "__future__":
+                if mod == "__future__" or top == "__future__":
                     continue
                 if top not in sys.stdlib_module_names or top.startswith("_") or top in PYTHON_DENIED or \
                         any(mod == d or mod.startswith(d + ".") for d in PYTHON_DENIED):
                     return f"imports {mod}"
         elif isinstance(node, ast.Name) and node.id in PYTHON_DENIED_CALLS:
             return f"uses {node.id}"
-        elif isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
+        elif isinstance(node, ast.Attribute) and (node.attr in PYTHON_DUNDERS or node.attr in PYTHON_DENIED_CALLS):
             return f"uses .{node.attr}"
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in os_names and \
-                PYTHON_OS_RUN.fullmatch(node.attr):
-            return f"uses os.{node.attr}"
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in modules and \
+                (PYTHON_OS_RUN.fullmatch(node.attr) and node.value.id in os_names or
+                 node.attr == "modules" or node.value.id in ("__builtins__", "builtins")):
+            return f"uses {node.value.id}.{node.attr}"
+        # getattr reaches any member of a module by a name the code builds
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr" and \
+                node.args and isinstance(node.args[0], ast.Name) and node.args[0].id in modules:
+            return f"uses getattr on {node.args[0].id}"
     return None
 
 
 def _node_code(code):
     if NODE_CODE_RISK.search(code):
         return f"uses {NODE_CODE_RISK.search(code).group(0)}"
-    for m in re.finditer(r"\brequire\s*\(\s*['\"]([^'\"]*)['\"]|\bimport\s*\(\s*['\"]([^'\"]*)['\"]"
-                         r"|\bimport\b[^'\"`;]*?['\"]([^'\"]*)['\"]", code):
+    for m in NODE_MODULES.finditer(code):
         mod = next(g for g in m.groups() if g is not None)
         mod = mod[5:] if mod.startswith("node:") else mod
-        if mod not in NODE_BUILTINS:
+        if mod not in NODE_BUILTINS and not re.fullmatch(r"\.\.?/[^'\"]*\.json", mod):  # JSON data runs no code
             return f"loads {mod}"
+    return None
+
+
+def _sed_scripts(args):
+    """sed's scripts (every -e, else the first operand), or None when a script comes from a file."""
+    scripts, k, given = [], 0, False
+    while k < len(args):
+        a = args[k]
+        nxt = args[k + 1] if k + 1 < len(args) else ""
+        if a == "--":
+            k += 1
+            break
+        if not a.startswith("-") or a == "-":
+            break
+        if a.startswith("--"):
+            flag, eq, val = a.partition("=")
+            if len(flag) > 3 and "--file".startswith(flag):
+                return None
+            if len(flag) > 3 and "--expression".startswith(flag):
+                scripts.append(val if eq else nxt)
+                given, k = True, k + (1 if eq else 2)
+            elif len(flag) > 3 and "--line-length".startswith(flag):
+                k += 1 if eq else 2
+            else:
+                k += 1
+            continue
+        body, k = a[1:], k + 1
+        for j, ch in enumerate(body):
+            rest = body[j + 1:]
+            if ch == "f":
+                return None
+            if ch == "e":
+                scripts.append(rest or nxt)
+                given, k = True, k + (0 if rest else 1)
+                break
+            if ch == "l":
+                k += 0 if rest else 1
+                break
+            if ch == "i":
+                # BSD -i takes its suffix as the next word ('' or .bak); GNU -i only attached
+                if not rest and (nxt == "" or nxt.startswith(".")) and k < len(args):
+                    k += 1
+                break
+    if not given and k < len(args):
+        scripts.append(args[k])
+    return scripts
+
+
+def _sed_why(script):
+    """Why a sed script runs a command or writes a file, or None; a script that does not parse asks."""
+    s, i, n = script, 0, len(script)
+
+    def regex_end(i, d):
+        while i < n and s[i] != d:
+            i += 2 if s[i] == "\\" else 1
+        if i >= n:
+            raise ValueError
+        return i + 1
+
+    def skip(i, stop):
+        while i < n and s[i] not in stop:
+            i += 2 if s[i] == "\\" else 1
+        return i
+
+    try:
+        while i < n:
+            if s[i] in " \t\n;{}":
+                i += 1
+                continue
+            if s[i] == "#":
+                i = skip(i, "\n")
+                continue
+            for part in (0, 1):
+                if s[i].isdigit():
+                    while i < n and (s[i].isdigit() or s[i] == "~"):
+                        i += 1
+                elif s[i] == "$":
+                    i += 1
+                elif s[i] == "/" or (s[i] == "\\" and i + 1 < n):
+                    i = regex_end(i + 1, "/") if s[i] == "/" else regex_end(i + 2, s[i + 1])
+                    while i < n and s[i] in "IM":
+                        i += 1
+                elif part and s[i] in "+~":
+                    i += 1
+                    while i < n and s[i].isdigit():
+                        i += 1
+                elif part:
+                    raise ValueError
+                while i < n and s[i] in " \t":
+                    i += 1
+                if part or i >= n or s[i] != ",":
+                    break
+                i += 1
+                while i < n and s[i] in " \t":
+                    i += 1
+                if i >= n:
+                    raise ValueError
+            while i < n and s[i] in " \t!":
+                i += 1
+            if i >= n:
+                raise ValueError
+            c, i = s[i], i + 1
+            if c == "e":
+                return "runs a command"
+            if c in "wW":
+                return "writes a file"
+            if c in "{}" or c in "=dDgGhHnNpPxzF":
+                continue
+            if c in "rRaic":
+                i = skip(i, "\n")
+            elif c in ":btTv":
+                i = skip(i, "\n;")
+            elif c in "qQlL":
+                while i < n and (s[i].isdigit() or s[i] in " \t"):
+                    i += 1
+            elif c in "sy":
+                if i >= n or s[i] in "\\\n":
+                    raise ValueError
+                d = s[i]
+                i = regex_end(regex_end(i + 1, d), d)
+                while c == "s" and i < n and s[i] not in ";\n}":
+                    if s[i] == "e":
+                        return "runs a command"
+                    if s[i] == "w":
+                        return "writes a file"
+                    if not (s[i].isalnum() or s[i] in " \t"):
+                        raise ValueError
+                    i += 1
+            else:
+                raise ValueError
+    except ValueError:
+        return "a sed script that does not parse here"
+    return None
+
+
+def _awk_programs(args):
+    """awk's programs (every -e/--source, else the first operand), or None when one comes from a file."""
+    progs, k, given = [], 0, False
+    while k < len(args):
+        a = args[k]
+        nxt = args[k + 1] if k + 1 < len(args) else ""
+        if a == "--":
+            k += 1
+            break
+        if not a.startswith("-") or a == "-":
+            break
+        if a.startswith("--"):
+            flag, eq, val = a.partition("=")
+            if flag in ("--file", "--exec", "--include", "--load"):
+                return None
+            if flag == "--source":
+                progs.append(val if eq else nxt)
+                given = True
+            k += 1 if eq or flag not in ("--source", "--field-separator", "--assign") else 2
+            continue
+        ch, rest = a[1], a[2:]
+        if ch in "fEil":
+            return None
+        if ch == "e":
+            progs.append(rest or nxt)
+            given = True
+        k += 1 if rest or ch not in "eFvW" else 2
+    if not given and k < len(args):
+        progs.append(args[k])
+    return progs
+
+
+def _awk_why(prog):
+    """Why an awk program runs a command or writes a file, or None."""
+    out, i, n = [], 0, len(prog)
+    while i < n:
+        c = prog[i]
+        if c == '"':
+            j = i + 1
+            while j < n and prog[j] != '"':
+                j += 2 if prog[j] == "\\" else 1
+            out.append('"' + re.sub(r"[|>;{}()#\n]", "_", prog[i + 1:j]) + '"')
+            i = j + 1
+            continue
+        if c == "#":
+            while i < n and prog[i] != "\n":
+                i += 1
+            continue
+        last = "".join(out).rstrip()[-1:]
+        if c == "/" and (not last or last in "(,;{}!~&|=<>?:+-*%^\n"):
+            j, cls = i + 1, False
+            while j < n and (prog[j] != "/" or cls):
+                if prog[j] == "\\":
+                    j += 1
+                elif prog[j] == "[":
+                    cls = True
+                elif prog[j] == "]":
+                    cls = False
+                j += 1
+            out.append("R")
+            i = j + 1
+            continue
+        out.append(c)
+        i += 1
+    t = "".join(out)
+    if re.search(r"@\s*load\b", t):
+        return "loads an extension"
+    if re.search(r"\bsystem\s*\(", t):
+        return "runs a command"
+    if re.search(r"(?<!\|)\|(?!\|)", t):
+        return "pipes to or from a command"
+    for m in re.finditer(r"\bprintf?\b", t):
+        depth, j = 0, m.end()
+        while j < len(t) and (depth or t[j] not in ";}\n"):
+            depth += t[j] in "([" or -(t[j] in ")]")
+            if t[j] == ">" and not depth and not re.match(r">>?\s*\"/dev/(stdout|stderr)\"", t[j:]):
+                return "writes a file"
+            j += 1
     return None
 
 
@@ -1648,6 +1880,11 @@ KUBECTL_FLAGS = {v: _pflag(f"{spec} {KUBECTL_GLOBALS}") for v, spec in KUBECTL_R
 KUBECTL_CALLER = _pflag(KUBECTL_GLOBALS_CALLER)
 HELM_FLAGS = _pflag(f"{HELM_READ_FLAGS} {HELM_GLOBALS}")
 HELM_CALLER = _pflag(HELM_GLOBALS_CALLER)
+
+
+def _submitted(seg):
+    """A segment's normalised words under the name it was run by (`tofu`, not the table it is decided by)."""
+    return [seg.argv[0].rsplit("/", 1)[-1].casefold(), *seg.norm[1:]]
 
 
 def _caller_option(args, caller):
@@ -2342,7 +2579,7 @@ class Policy:
         return chk
 
     def _allow_match(self, seg):
-        norm = seg.norm
+        norm = _submitted(seg)
         return any(norm[:len(r)] == r for r in self.allow_rules)
 
     # -- predicates (plan §4)
@@ -2449,7 +2686,7 @@ class Policy:
             cmds = []
         for rule in (self.deny_shell if rules is None else rules):
             tokens = rule_tokens(rule)
-            if tokens and (any([w.casefold() for w in s.norm[:len(tokens)]] == tokens for s in cmds) or
+            if tokens and (any([w.casefold() for w in _submitted(s)[:len(tokens)]] == tokens for s in cmds) or
                            raw_hit(text, tokens)):
                 return rule
         return None
@@ -2498,8 +2735,10 @@ class Policy:
         seg = cls._plain_seg(argv)
         seg.name = "terraform" if seg.name == "tofu" else seg.name  # a case-insensitive volume runs GIT as git
         seg.qualified = "/" in argv[0]
-        if seg.name in SKIP and seg.name != "git" and _tool_head(seg):
-            return None
+        if seg.name in SKIP and _tool_head(seg):
+            if seg.name != "git":
+                return None
+            seg.sub, seg.args = [], list(argv[1:])  # git's own parse decides; rules match the argv as written
         return seg
 
     def _read_cmd(self, cmd, depth):
@@ -2519,11 +2758,15 @@ class Policy:
         if any(w.startswith(("/dev/tcp/", "/dev/udp/")) for w in argv + cmd.targets):
             return Decision("caller", "a /dev/tcp or /dev/udp path reaches the network")
         name, args, seg = argv[0].rsplit("/", 1)[-1].casefold(), argv[1:], self._read_seg(argv)
-        why = self._read_remote_write(name, seg, args)
+        # an expanded word counts as GET: a write that holds whatever it expands to is denied, one that depends
+        # on it asks below
+        known = [argv[0], *("GET" if d else w for w, d in zip(args, dyn[1:]))] if any(dyn[1:]) else argv
+        why = self._read_remote_write(name, self._read_seg(known) if known is not argv else seg, known[1:])
         if why:
             return Decision("deny", f"{why} is a remote write; leave it to the caller")
-        if name in TABLE_TOOLS and any(dyn[1:]):
-            return Decision("caller", f"{name} with arguments assembled at run time")
+        why = self._dynamic_why(name, seg, args, dyn[1:])
+        if why:
+            return Decision("caller", why)
         why = self._secret_op(self._kubectl_seg(args) if name == "kubectl" else seg) if seg or name == "kubectl" \
             else None
         if why:
@@ -2531,8 +2774,14 @@ class Policy:
         if "/" in argv[0] and not (argv[0].startswith("/") and self._which_real(name) == os.path.realpath(argv[0])):
             return Decision("caller", f"{argv[0]} runs a script")
         if name in ASSIGNING:
-            for a in args:
-                why = _risky_assignment(*a.partition("=")[::2]) if not a.startswith("-") else None
+            # printf assigns its -v name, and with a %n conversion (zsh) the words after the format; else they
+            # are text
+            words = [a for a in args if not a.startswith("-")]
+            names = words if name != "printf" or re.search(r"(?<!%)(%%)*%[^%a-zA-Z]*[hlLqjzt]*n", " ".join(words)) \
+                else [args[j + 1] for j in range(len(args) - 1) if args[j] == "-v"] + \
+                [a[2:] for a in args if a.startswith("-v") and len(a) > 2]
+            for a in names:
+                why = _risky_assignment(*a.partition("=")[::2])
                 if why:
                     return Decision("caller", why)
         # what a wrapper runs is decided on its own: an allow rule for `time` is not one for `time git push`
@@ -2542,6 +2791,33 @@ class Policy:
         if seg is not None and self._allow_match(seg):
             return Decision("approve", "matches --allow-shell")
         return self._read_tool(name, seg, args, cmd, depth)
+
+    @staticmethod
+    def _dynamic_why(name, seg, args, dyn):
+        """Why a word assembled at run time asks: it stands at or before the subcommand, may be a config value or
+        a write option, or follows a subcommand that is not a known local read. None otherwise."""
+        if name not in TABLE_TOOLS or not any(dyn):
+            return None
+        first = dyn.index(True)
+        why = f"{name} with an argument assembled at run time"
+        if name == "git":
+            sub, rest, _, _ = _git_head(args)
+            head = len(args) - len(rest) - 1
+            # a directory option's value cannot become the subcommand; the sandbox bounds what it reads
+            dirs = {j + 1 for j in range(head) if args[j] in ("-C", "--git-dir", "--work-tree")} | \
+                {j for j in range(head) if args[j].startswith(("--git-dir=", "--work-tree="))}
+            if sub is None or sub not in GIT_LOCAL or sub in GIT_DYNAMIC_ASK or \
+                    any(d and (j == head or (j < head and j not in dirs)) for j, d in enumerate(dyn)):
+                return why
+            return None
+        if name == "aws" or (name == "gh" and args[:1] == ["api"]) or seg is None and name not in ("kubectl", "helm"):
+            return why
+        if name in ("kubectl", "helm"):
+            verb, rest, _ = _tool_verb(args, KUBECTL_GLOBAL_VALUES if name == "kubectl" else HELM_GLOBAL_VALUES)
+            used = len(args) - len(rest)
+        else:
+            used = len(args) - len(seg.args) if name in SKIP else 1
+        return why if first < used else None
 
     def _read_remote_write(self, name, seg, args):
         if name == "git":
@@ -2558,7 +2834,13 @@ class Policy:
             verb, rest, _ = _tool_verb(args, KUBECTL_GLOBAL_VALUES)
             if verb in KUBECTL_WRITES:
                 return f"kubectl {verb}"
-            ops = [a for a in rest if not a.startswith("-")]
+            ops, j = [], 0
+            while j < len(rest):  # flags may stand between rollout and its action
+                if rest[j].startswith("-"):
+                    j += 2 if rest[j] in KUBECTL_GLOBAL_VALUES else 1
+                    continue
+                ops.append(rest[j])
+                j += 1
             if verb == "rollout" and ops[:1] and ops[0] in KUBECTL_ROLLOUT_WRITES:
                 return f"kubectl rollout {ops[0]}"
             return None
@@ -2571,8 +2853,11 @@ class Policy:
             return Decision("approve", "command -v")
         if name == "env":
             k = 0
-            while k < len(args) and args[k].startswith("-") and args[k] not in ("-", "--"):
+            while k < len(args) and args[k].startswith("-") and args[k] != "--":
                 a = args[k]
+                if a == "-":  # POSIX for -i
+                    k += 1
+                    continue
                 if a.startswith("--"):
                     if "--split-string".startswith(a.partition("=")[0]) and len(a.partition("=")[0]) > 3:
                         return Decision("caller", "env -S splits a string into a command")
@@ -2624,6 +2909,20 @@ class Policy:
                     k = j
                 k += 1
             return _worst(out, "find")
+        if name == "fd":
+            out, k = [], 0
+            while k < len(args):
+                if args[k] in FD_EXEC:
+                    j = k + 1
+                    while j < len(args) and args[j] != ";":
+                        j += 1
+                    words = args[k + 1:j]
+                    if words:
+                        out.append(self._read_cmd(Cmd(words, [d or ("{" in w and "}" in w)
+                                                              for w, d in zip(words, dyn[k + 1:j])]), depth + 1))
+                    k = j
+                k += 1
+            return _worst(out, "fd") if out else None
         if name in ("eval", "watch"):
             k = _after_options(args, {"-n", "--interval"}) if name == "watch" else 0
             if any(dyn[k:]):
@@ -2638,7 +2937,7 @@ class Policy:
                 return Decision("approve", "trap without an action")
             return self._read_text(args[k], depth + 1)
         if name in SHELLS:
-            k, script = 0, False
+            k, script, stdin = 0, False, False
             while k < len(args):
                 a = args[k]
                 if a == "--":
@@ -2650,7 +2949,8 @@ class Policy:
                     k += 1
                 elif a.startswith(("-", "+")) and len(a) > 1:
                     script = script or (a[0] == "-" and "c" in a[1:])
-                    k += 2 if ("o" in a[1:] or "O" in a[1:]) else 1
+                    stdin = stdin or (a[0] == "-" and "s" in a[1:])
+                    k += 2 if a[-1] in "oO" else 1
                 else:
                     break
             if script:
@@ -2659,7 +2959,7 @@ class Policy:
                 if dyn[k]:
                     return Decision("caller", f"{name} -c with a script assembled at run time")
                 return self._read_text(args[k], depth + 1)
-            if k < len(args):
+            if k < len(args) and not stdin:  # after -s, the words are the script's arguments
                 return Decision("caller", f"{name} runs the script {args[k]}")
             return self._read_stdin(name, "shell", cmd, depth)
         return None
@@ -2683,7 +2983,10 @@ class Policy:
         while k < len(args):
             a = args[k]
             nxt = (args[k + 1], dyn[k + 1]) if k + 1 < len(args) else ("", False)
-            if a == "--" or a == "-" or not a.startswith("-"):
+            if a == "--":
+                k += 1
+                break
+            if a == "-" or not a.startswith("-"):
                 break
             if a in VERSION_FLAGS[kind]:
                 version, k = True, k + 1
@@ -2699,6 +3002,12 @@ class Policy:
                     return Decision("caller", f"{name} option {flag}")
                 continue
             body, j = a[1:], 0
+            if kind == "node":  # node takes no attached code: -pe, -ep, -e and -p all read the next word
+                if set(body) <= {"p", "e"}:
+                    codes.append(nxt)
+                    k += 2
+                    continue
+                return Decision("caller", f"{name} option {a}")
             while j < len(body):
                 ch, rest = body[j], body[j + 1:]
                 if ch in letters:
@@ -2725,7 +3034,7 @@ class Policy:
                 return Decision("caller", f"{name} inline code assembled at run time")
             whys = [w for w in (_code_check(kind, c) for c, _ in codes) if w]
             return Decision("caller", whys[0]) if whys else Decision("approve", f"{kind} code that stays local")
-        if k < len(args) and args[k] != "-" and args[k] != "--":
+        if k < len(args) and args[k] != "-":
             return Decision("caller", f"{name} runs the script {args[k]}")
         if version:
             return Decision("approve", f"{name} version or help")
@@ -2739,6 +3048,8 @@ class Policy:
         if name == "git":
             return self._read_git(args)
         if name in PACKAGE_LOCAL:
+            if args[:1] and args[0].startswith("-") and args[0] in PACKAGE_LOCAL[name]:
+                return Decision("approve", f"{name} {args[0]}")
             if name in SKIP and seg is None:
                 return Decision("caller", f"{name}: an option before its subcommand is not known")
             sub = (seg.sub if name in SKIP else args)[:1]
@@ -2757,13 +3068,22 @@ class Policy:
                 return Decision("approve", "known remote read")
             return Decision("caller", (chk or {}).get("why") or f"{' '.join(seg.norm[:3])} is not a known read")
         if name in ("awk", "gawk", "mawk", "nawk"):
-            prog = [a for a in args if not a.startswith("-")][:1]
-            if any(a.startswith("-f") or a.startswith("--file") for a in args) or not prog or \
-                    re.search(r"system|getline|\||\bprint[f]?\b[^;}]*>", prog[0]):
-                return Decision("caller", f"{name} program that may run a command or write a file")
-        if name == "sed" and any(re.search(r"(^|[;{}\n])\s*([0-9$,/]\S*)?\s*e\b|/[gpIiMm0-9]*e[gpIiMm0-9w]*\s*($|[;}])",
-                                           a) for a in args):
-            return Decision("caller", "sed command that runs a command")
+            progs = _awk_programs(args)
+            why = "reads its program from a file" if progs is None else \
+                next((w for w in map(_awk_why, progs) if w), None)
+            if why:
+                return Decision("caller", f"{name} program that {why}")
+        if name == "sed":
+            scripts = _sed_scripts(args)
+            why = "a script from a file" if scripts is None else next((w for w in map(_sed_why, scripts) if w), None)
+            if why:
+                return Decision("caller", f"sed: {why}")
+        for a in args if name in PROGRAM_OPTIONS else ():
+            if a == "--":
+                break
+            flag = a.partition("=")[0]
+            if any(o == flag or (name != "rg" and len(flag) > 3 and o.startswith(flag)) for o in PROGRAM_OPTIONS[name]):
+                return Decision("caller", f"{name} {flag} runs a program")
         if name in LOCAL_TOOLS:
             return Decision("approve", "local command")
         return Decision("caller", f"{name} is not on the local command list")
@@ -2822,7 +3142,7 @@ class Policy:
         if d:
             return d
         try:
-            cds = sum(c.argv[0] in CD_NAMES for c in extract(text, self.home) if c.argv)
+            cds = sum(c.argv[0].rsplit("/", 1)[-1] in CD_NAMES for c in extract(text, self.home) if c.argv)
         except Undecidable:
             cds = 0
         if cds > sum(s.tracked_cd for s in p.segments):

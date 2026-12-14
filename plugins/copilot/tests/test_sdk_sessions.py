@@ -123,6 +123,38 @@ class SdkSessions(SdkConversationEnv):
         self.assertEqual(self.meta(t3)["options"]["tools"], "read")
         self.assertEqual(cd.read_json(sess)["last_tools"], "read")
 
+    def test_an_inherited_level_is_checked_after_the_brief(self):
+        code, t1 = self.session_turn("lv", "--tools", "all")
+        self.assertEqual((code, t1["state"]), (0, "done"), t1)
+        code, e = self.session_turn("lv", "--allow-shell", "cat")  # all takes no --allow-shell
+        self.assertEqual((code, e["kind"]), (3, "usage"), e)
+        real, other = cd.read_brief, []
+
+        def slow_stdin(args):
+            with mock.patch.object(cd, "read_brief", real):
+                other.append(self.session_turn("lv", "--tools", "read"))
+            return real(args)
+        with mock.patch.object(cd, "read_brief", slow_stdin):
+            code, t3 = self.session_turn("lv", "--allow-shell", "cat")
+        self.assertEqual([(c, t["state"]) for c, t in other], [(0, "done")], other)
+        self.assertEqual((code, t3["state"], self.meta(t3)["options"]["tools"]), (0, "done", "read"), t3)
+
+    def test_a_turn_that_fails_to_launch_leaves_the_session_as_it_was(self):
+        code, t1 = self.session_turn("lv", "--tools", "read")
+        self.assertEqual((code, t1["state"]), (0, "done"), t1)
+        sess = os.path.join(self.state, "sessions", "lv", "session.json")
+        before = cd.read_json(sess)
+        with mock.patch.object(cd, "prepare_sdk_run", side_effect=RuntimeError("launch failed")):
+            code, _ = self.session_turn("lv", "--tools", "all")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(cd.read_json(sess), before)
+        code, t3 = self.session_turn("lv")
+        self.assertEqual((code, t3["state"], self.meta(t3)["options"]["tools"]), (0, "done", "read"), t3)
+        with mock.patch.object(cd, "prepare_sdk_run", side_effect=RuntimeError("launch failed")):
+            code, _ = self.session_turn("fresh", "--tools", "all")
+        self.assertNotEqual(code, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "sessions", "fresh", "session.json")))
+
     def test_the_turns_options_are_re_supplied(self):
         # R5-14: context_tier only with --long-context; each turn takes its own options.
         self.session_turn("s1", "--tools", "all")

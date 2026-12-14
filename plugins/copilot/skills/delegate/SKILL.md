@@ -92,7 +92,7 @@ Copilot cannot drive its own run (`copilot-delegate approve` etc. are refused at
   machine's logins: pass `--env AWS_PROFILE`, run `aws sso login` first) run at once; known remote writes
   (`git push`, `gh pr comment`, `curl -X POST`, `aws … delete-*`, …) are denied; **every other command comes to you**
   (`waiting_approval`): `curl`, `ssh`, `git fetch`, `git commit`, deploy CLIs, `aws-vault exec`, secret reads,
-  package installs, `make`, `npm run`, scripts, arguments built at run time (`git "$op"`). Add `--allow-shell CMD`
+  package installs, `make`, `npm run`, scripts, a subcommand built at run time (`git "$op"`). Add `--allow-shell CMD`
   for a command of yours that should run without asking. Bare `--tools read` offers no shell.
   Web fetches are not reviewed. With a shell, the brief starts with a line telling Copilot not to change anything
   remote. Extra read-only paths for the sandbox (default `~/.config/gh`, `~/.aws`) are

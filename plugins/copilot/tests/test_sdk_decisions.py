@@ -528,6 +528,21 @@ class Supervising(DecisionEnv):
         code, w = self.cli("wait", "--any", done["run_id"], a["run_id"], "60")
         self.assertEqual((code, w["run_id"], w["state"]), (0, done["run_id"], "done"), w)
 
+    def test_waits_on_several_runs_that_fail_or_time_out(self):
+        error = {"event": {"type": "session.error", "data": {"errorType": "model", "message": "model failed"}}}
+        self.save_scenario(turn=[error, {"exit": 3}])  # each run reads the scenario as it starts: one at a time
+        bad = self.run_sdk("--tools", "read", wait=60)[1]["run_id"]
+        self.save_scenario(turn=[{"wait": 30}, {"message": "late"}])
+        slow, other = (self.run_sdk("--tools", "read", wait=0)[1]["run_id"] for _ in range(2))
+        code, w = self.cli("wait", "--any", slow, other, "0.5")
+        self.assertEqual((code, w["state"], {r["run_id"]: r["state"] for r in w["runs"]}),
+                         (124, "running", {slow: "running", other: "running"}), w)
+        code, w = self.cli("wait", "--any", slow, bad, "60")
+        self.assertEqual((code, w["run_id"], w["state"], {r["run_id"]: r["state"] for r in w["runs"]}),
+                         (2, bad, "failed", {slow: "running", bad: "failed"}), w)
+        self.cli("stop", slow)
+        self.cli("stop", other)
+
     def test_wait_timeout_prints_the_state(self):
         self.save_scenario(turn=[{"wait": 30}, {"message": "late"}])
         code, out = self.run_sdk("--tools", "read", wait=1)

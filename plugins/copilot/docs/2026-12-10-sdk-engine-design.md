@@ -67,7 +67,7 @@ One lexer reads shell text for every level. At `read`, a permissive extractor bu
 command: through pipelines, lists, subshells, groups, loops, `if`/`case` (a case pattern's `)` inside `$(…)` closes
 nothing), functions, `VAR=val` prefixes, redirections, `$(…)`, backticks, `<(…)`, heredocs, and what `sh -c` (after
 its options), `eval`, `trap`, `env` (`-S` asks), `timeout`, `arch`, `xargs` (stdin's words count as arguments
-assembled at run time), `find -exec` and the other wrappers run. Each command is classified, and the text takes the
+assembled at run time), `find -exec`, `fd -x` and the other wrappers run. Each command is classified, and the text takes the
 worst verdict:
 
 - deny: a known remote mutation (`git push`, `gh pr merge`, `gh api -X POST` or with fields, `gh api graphql` with
@@ -85,10 +85,12 @@ worst verdict:
 - caller: every other name (deploy and forge CLIs, environment runners such as `aws-vault exec` or `mise exec`,
   network, database and container tools, task runners, scripts); a secret read; any other use of a table tool; a
   git subcommand that reaches a remote, runs hooks, an editor or a command of its own (`commit`, `rebase`, aliases,
-  …), or a `-c` key outside the output and identity settings; an argument of a table tool assembled at run time
-  (`git "$op"`, globs included); a program fed to a shell or interpreter on stdin that contains an expansion; an
+  …), or a `-c` key outside the output and identity settings; a table tool's word assembled at run time where it
+  could change the subcommand, a config value or a write option (`git "$op"`, `git -c "$c"`, any in `aws` and `gh api`;
+  not `git show "$sha"`); a program fed to a shell or interpreter on stdin that contains an expansion; an
   assignment to a variable that makes a command load code or run a program (`GIT_*`, `PATH`, a pager other than
-  `cat`, `LD_*`, …); `awk` or `sed` programs that run commands; a command name assembled at run time; `/dev/tcp`;
+  `cat`, `LD_*`, …); `awk` or `sed` programs that run commands or write files (their
+  scripts parsed, filenames never), `rg --pre`, `split --filter`, `sort --compress-program`; a command name assembled at run time; `/dev/tcp`;
   text that is not shell.
 
 At `auto`, only commands in a closed grammar (simple commands joined by separators, plain words, plain redirections)

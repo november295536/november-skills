@@ -13,8 +13,9 @@ Fixes from a real multi-run review batch, where several runs were hard to superv
   `curl`/`wget` with a body or a write method in any `--next` transfer, `gh api graphql -X POST`, `git send-email`,
   `helm upgrade`, `kubectl` and `helm` writes after global options, …) are denied wherever they appear (inside
   `sh -c`, `$(…)`, `xargs`, loops); known remote reads (`gh`, `aws`, `terraform`, `kubectl`, `helm` tables) run;
-  every command not on the local list comes to you, as do arguments of those tools built at run time, programs fed
-  to a shell on stdin with an expansion, and `awk`/`sed` programs that run commands.
+  every command not on the local list comes to you, as do words of those tools built at run time where they could
+  change the subcommand (`git "$op"`; `git show "$sha"` runs), programs fed to a shell on stdin with an expansion,
+  `awk`/`sed` programs that run commands or write files, and `fd -x`/`rg --pre` commands that are not local.
 - The default level is now `auto` (it was `all`): a run without `--tools` or a policy level gets the judge and your
   approvals instead of every permission. A `--session` turn without `--tools` keeps its last turn's level (only the
   level: repeat `--policy read-shell` for the shell), resolved under the session lock; `resume`
@@ -23,6 +24,7 @@ Fixes from a real multi-run review batch, where several runs were hard to superv
 - `wait RUN_ID RUN_ID… [SECONDS]` (`--any` may be added anywhere, more than once) returns as soon as any of the runs
   ends or waits for you, a waiting run before an ended one, and adds `runs: [{run_id, state}]`. A number among the
   words is the timeout (negative or non-finite is a usage error); the single-run form is unchanged.
+- A session turn that fails before its run starts leaves the session's level and last turn as they were.
 - `pending` prints every open question and approval across active runs; `status` and `pending` skip stray files in
   the state directory and runs removed while they list.
 - `status` and `result` of an active run show `model` and `effort`.

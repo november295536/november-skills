@@ -292,18 +292,27 @@ def resolve_options(args, engine="sdk", resolved=None):
             opts[key] = list(opts[key]) + list(value or [])
         elif value is not None:
             opts[key] = value
+    inherited = opts["tools"] is None and bool(opts["session"]) and resolved is not None
     if opts["tools"] is None:
-        opts["tools"] = default_level(opts["session"], engine)
-        if resolved is not None and opts["session"]:
+        try:
+            opts["tools"] = default_level(opts["session"], engine)
+        except UsageError:
+            if not inherited:
+                raise
+            opts["tools"] = "auto"
+        if inherited:
             resolved["inherited"] = True
     if not opts["model"]:
         raise UsageError("--model is required")
     opts["system_append"] = None  # recorded on every engine, so a resumed run records the same options
+    try:
+        (check_sdk_options if engine == "sdk" else check_cli_options)(opts)
+    except UsageError:
+        # an inherited level is resolved and checked again under the session lock, after the brief is read
+        if not inherited:
+            raise
     if engine == "sdk":
-        check_sdk_options(opts)
         resolve_context(opts)
-    else:
-        check_cli_options(opts)
     check_env_names(opts["env"])
     opts["cwd"] = os.path.realpath(opts["cwd"] or os.getcwd())
     if not os.path.isdir(opts["cwd"]):
@@ -1673,7 +1682,7 @@ def start_run(opts, brief, wait, resume=None, held=None, sdk=None, inherit=False
     lease = flock(os.path.join(run_dir, "lock"))
     created = time.time()
     lock_fd = in_use = None
-    launched = False
+    launched, undo = False, {}
     try:
         write_json_atomic(os.path.join(run_dir, "run.json"), {"run_id": run_id, "created": created,
                                                               "format_version": FORMAT_VERSION,
@@ -1682,7 +1691,7 @@ def start_run(opts, brief, wait, resume=None, held=None, sdk=None, inherit=False
             lock_fd = flock(session_lock_path(opts["session"]), blocking=False)
             if lock_fd is None:
                 raise UsageError(f"session {opts['session']} is busy (a turn is running)")
-        meta = prepare_run(opts, brief, run_id, run_dir, created, resume, sdk, inherit)
+        meta = prepare_run(opts, brief, run_id, run_dir, created, resume, sdk, inherit, undo)
         log = open(os.path.join(run_dir, "supervisor.log"), "w")
         fds = (lease,) if lock_fd is None else (lease, lock_fd)
         python, env = [sys.executable], None
@@ -1710,6 +1719,12 @@ def start_run(opts, brief, wait, resume=None, held=None, sdk=None, inherit=False
             open(os.path.join(run_dir, "stop-requested"), "w").close()
         else:
             shutil.rmtree(run_dir, ignore_errors=True)
+            if "session" in undo:  # still under the session lock
+                path = os.path.join(session_dir(opts["session"]), "session.json")
+                if undo["session"] is None:
+                    os.unlink(path)
+                else:
+                    write_json_atomic(path, undo["session"])
         raise
     finally:
         for fd in (lock_fd, lease, in_use):
@@ -1734,7 +1749,7 @@ def supervisor_env(tmpdir):
     return env
 
 
-def prepare_run(opts, brief, run_id, run_dir, created, resume=None, sdk=None, inherit=False):
+def prepare_run(opts, brief, run_id, run_dir, created, resume=None, sdk=None, inherit=False, undo=None):
     """Everything before the supervisor starts: session state, clone, home, argv. Writes and returns run.json.
     `brief`: None without --prompt-file: the run continues its conversation with RESUME_PROMPT (a session turn is
     refused when the session has none). `resume`: the conversation a `resume` continues (resume_source)."""
@@ -1775,12 +1790,10 @@ def prepare_run(opts, brief, run_id, run_dir, created, resume=None, sdk=None, in
             sess = read_json(sess_path, {})
         if inherit:
             # under the session lock: from the turn this one continues, not one that ended meanwhile
-            level = default_level(opts["session"], "sdk" if sdk else "cli", sess)
-            if level != opts["tools"]:
-                opts["tools"] = level
-                (check_sdk_options if sdk else check_cli_options)(opts)
-                if sdk and level == "read" and "read_paths" not in sdk:
-                    sdk["read_paths"] = effective_read_paths()
+            opts["tools"] = default_level(opts["session"], "sdk" if sdk else "cli", sess)
+            (check_sdk_options if sdk else check_cli_options)(opts)
+            if sdk and opts["tools"] == "read" and "read_paths" not in sdk:
+                sdk["read_paths"] = effective_read_paths()
         home = os.path.join(sdir, "home")
         # Only now, with the previous turn settled, is uuid final.
         if sess.get("uuid"):
@@ -1813,9 +1826,11 @@ def prepare_run(opts, brief, run_id, run_dir, created, resume=None, sdk=None, in
         warnings.append("changes inside submodules are not tracked; run with --cwd inside the submodule to track them")
 
     if sess is not None:
+        if undo is not None:  # a launch that fails before the supervisor starts puts the record back
+            undo["session"] = read_json(sess_path)
         sess.update(pinned={k: opts[k] for k in ("cwd", "isolate", "sandbox")}, attempted=True, current_run=run_id,
                     last_tools=opts["tools"])
-        write_json_atomic(os.path.join(session_dir(opts["session"]), "session.json"), stamped(sess))
+        write_json_atomic(sess_path, stamped(sess))
 
     # A denied path in the caller's checkout is denied in the clone too; run.json keeps the options as given.
     sandbox_opts = dict(opts, deny_paths=clone_deny_paths(opts["deny_paths"], isolate_source, snapshot_root)) \
@@ -1964,7 +1979,7 @@ def exit_for(summary):
 
 def cmd_wait(args):
     """`wait RUN_ID… [SECONDS]`: the last word that is a number and not a run id, in either list, is the timeout."""
-    words, seconds = list(args.runs) + list(args.any or []), 100.0
+    words, seconds = list(getattr(args, "ordered", None) or list(args.runs) + list(args.any or [])), 100.0
     for k in range(len(words) - 1, -1, -1):
         if RUN_ID.fullmatch(words[k]):
             continue
@@ -3597,6 +3612,14 @@ def add_run_options(p):
     p.add_argument("--instructions-dir", dest="instructions_dirs", action="append")
 
 
+class _InOrder(argparse.Action):
+    """Extends its list and `ordered`, so wait sees the run ids in the order given across `--any` and `--`."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, list(getattr(namespace, self.dest, None) or []) + list(values))
+        namespace.ordered = list(getattr(namespace, "ordered", None) or []) + list(values)
+
+
 def make_parser():
     parser = Parser(prog="copilot-delegate", description="Run one headless Copilot CLI session per task.")
     sub = parser.add_subparsers(dest="command", parser_class=Parser)
@@ -3607,8 +3630,8 @@ def make_parser():
     p.add_argument("--no-followup", dest="followup", action="store_const", const=False)
     p.add_argument("--tools", choices=["read", "auto", "edit", "all"])
     # --any marks waiting on several runs (the only mode); it takes words too, so it may stand anywhere among them
-    p = sub.add_parser("wait"); p.add_argument("runs", nargs="*", metavar="RUN_ID")
-    p.add_argument("--any", nargs="*", action="extend", metavar="RUN_ID")
+    p = sub.add_parser("wait"); p.add_argument("runs", nargs="*", metavar="RUN_ID", action=_InOrder)
+    p.add_argument("--any", nargs="*", action=_InOrder, metavar="RUN_ID")
     sub.add_parser("pending")
     p = sub.add_parser("result"); p.add_argument("run")
     p = sub.add_parser("status"); p.add_argument("run", nargs="?")
