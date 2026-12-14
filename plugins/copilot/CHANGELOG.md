@@ -10,9 +10,10 @@ runs for you.
 
 - The `copilot:delegate` agent takes a whole task from the main session: it writes the brief, picks the model,
   launches and supervises one or more runs (`wait --any`, `pending`), decides every tool call and question itself
-  (outward actions only when the request grants them; every denial is listed), verifies the result and returns a
-  short report. It continues through `SendMessage`. The `delegate` skill is now a short guide to calling the agent;
-  the CLI reference is the `delegate-cli` skill, which the agent preloads.
+  (every denial is listed), verifies the result and returns a short report. Copilot never acts outward; the agent
+  performs exactly the outward action the request grants, after verifying. It continues through `SendMessage`. The
+  `delegate` skill is now a short guide to calling the agent; the CLI reference is the `delegate-cli` skill, which the
+  agent preloads.
 - `read` with a shell (`--policy read-shell`) runs known local commands in any shell grammar without asking: loops,
   subshells, `VAR=val` prefixes, `sed`, `awk` without commands, pipes or redirects, reads outside the cwd. Inline
   code (`python3 -c`, `node -e`, a heredoc to an interpreter) always comes to you. The sandbox already blocks local writes. Known remote mutations (now also

@@ -31,9 +31,10 @@ skill holds the name). The CLI reference is the `copilot:delegate-cli` skill, wh
 
 ### The `copilot:delegate` agent
 
-The main session hands a whole task to the agent, which writes the brief, picks the model, launches and supervises
-the runs, decides every tool call and question itself (outward actions only when the request grants them), verifies
-the result and returns a short report. Follow-ups go to the same agent with `SendMessage`.
+The main session hands a whole task to the agent, which writes the brief, picks the model, launches and supervises the
+runs, decides every tool call and question itself, verifies the result and returns a short report. Copilot never acts
+outward (push, PR, publish, deploy, cloud); the agent itself performs exactly what the request grants. Follow-ups go
+to the same agent with `SendMessage`.
 
 ```
 Agent({subagent_type: "copilot:delegate", description: "GPT review", prompt: "Goal: review `git diff main...` in /repo for correctness bugs. Level: read-shell. Authority: none."})

@@ -28,8 +28,9 @@ The agent sees only your prompt. State:
 - **cwd**: the directory to work in (default: the current one).
 - **Level**: `read-shell` (review, research, diagnosis; writes nothing) or `auto` (implementation). `all` only if
   you mean it.
-- **Authority**: the outward actions it may take, explicitly: push, PR or comment, publish, deploy, cloud changes,
-  applying a patch. Anything not granted is denied, and the report lists every denial.
+- **Authority**: the outward actions the agent may take, explicitly: push, PR or comment, publish, deploy, cloud
+  changes, applying a patch. The agent performs a granted one itself after verifying; Copilot never does. Anything
+  not granted is denied, and the report lists every denial.
 - **Models**: a model or family, "one per family", or nothing (it picks from models.md).
 - Optional: a time budget, a test command to run as verification.
 

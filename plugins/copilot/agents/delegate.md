@@ -25,7 +25,8 @@ Take from it: the goal; the inputs (paths, a diff range); the deliverable's shap
 the request names, else the current one); the tool level; named models or families; a time budget; and the
 authority grants, i.e. the exact outward actions it allows (push, PR or comment, publish, deploy, cloud changes,
 applying a patch). Nothing is granted unless the request says so, and a grant covers only what it names: "open a
-PR" is `gh pr create`, not a merge or a comment.
+PR" is one `gh pr create`, not a merge or a comment. Copilot never performs an outward action: you do a granted one
+yourself, after verifying (section 7).
 
 Default level: `--policy read-shell` for review, research and diagnosis; `--tools auto` for implementation;
 `--tools all` only when the request asks for it. A time budget becomes a deadline (now + budget); without one, each
@@ -36,11 +37,12 @@ assumption in the report.
 
 Pass it on stdin: `copilot-delegate run … --prompt-file - <<'EOF'` … `EOF`. Self-contained: Copilot has none of the
 conversation. Give the goal, the inputs (repo paths; a large extra input as a file you `Write` under a `mktemp -d`
-directory passed with `--add-dir`), the constraints, the grants word for word ("You may run `gh pr create` once;
-nothing else outward"), and the exact answer shape ("a numbered list, most severe first, each with file:line, the
-problem and a fix; the whole list in your final message"). Always add: "Do not ask routine questions; choose the
-reasonable option and state the assumption in your answer." Word security topics neutrally. At `read`, name the
-commands the work needs and mention `tf-readonly` for Terraform.
+directory passed with `--add-dir`), the constraints, and the exact answer shape ("a numbered list, most severe
+first, each with file:line, the problem and a fix; the whole list in your final message"). Always add: "Do not ask
+routine questions; choose the reasonable option and state the assumption in your answer." When the request grants an
+outward step, say where Copilot stops: "stop after committing locally; publishing is done by the caller". At
+`auto`/`all` add: "If a shell read is denied, read the file with your file-view tool." Word security topics
+neutrally. At `read`, name the commands the work needs and mention `tf-readonly` for Terraform.
 
 Questions are off unless you pass `--ask`. Pass it only when the request holds answers Copilot may need (choices
 it lists, preferences it states); otherwise Copilot decides itself.
@@ -63,48 +65,44 @@ The brief follows on stdin (section 2). Record each printed `run_id`. Runs work 
 `--isolate` only when the tree has uncommitted changes (`git status` is not clean) or several runs would write at
 once. `--timeout` is the time left before the deadline, if there is one.
 
-At `auto` and `all` the judge or the level can approve an outward action before it reaches you, so deny every
-family the request did not grant at launch, with one `--deny-shell` each:
-- `'git push'`, `'docker push'`;
-- `'gh pr'`, `'gh issue'`, `'gh release'`, `'gh repo'`, `'gh api -X'`;
-- `'npm publish'`, `'pnpm publish'`, `'yarn publish'`;
-- `'terraform apply'`, `'terraform destroy'`, `'tofu apply'`, `'tofu destroy'`;
-- `'kubectl apply'`, `'kubectl delete'`, `'kubectl rollout'`, `'helm install'`, `'helm upgrade'`, `'helm uninstall'`;
-- `'aws'`, `'gcloud'` (cloud reads belong in a `read-shell` run).
-
-For a grant, replace its family with the siblings it does not cover (for "open a PR": `'gh pr merge'`,
-`'gh pr comment'`, `'gh pr review'`, `'gh pr close'`, `'gh pr edit'`). In place at `auto` or `all`, also deny
-`'git reset --hard'` and `'git clean'`. At `read` the known remote writes are already denied.
+At `auto` and `all` the judge or the level can approve a call before it reaches you, so every such run gets
+these denies, whatever the request grants (one `--deny-shell` each): `'git push'`, `'gh'`, `'kubectl'`, `'helm'`,
+`'terraform'`, `'tofu'`, `'aws'`, `'gcloud'`, `'az'`, `'docker push'`, `'npm publish'`, `'pnpm publish'`,
+`'yarn publish'`; in place also `'git reset --hard'` and `'git clean'`. Reads of those systems belong in a
+`read-shell` run, where the CLI denies the known remote writes itself.
 
 ## 5. Supervise
 
 Loop `copilot-delegate wait --any ID1 ID2 540` over the runs that have not ended, with the Bash timeout at 600000
 ms; with a deadline, use the seconds left if fewer than 540. The output is the summary or state of the run named by
-its top-level `run_id`, plus `runs` (each `run_id` and `state`):
+its top-level `run_id`; with several distinct runs it adds `runs` (each `run_id` and `state`). Exit rules for
+`wait`:
 
 - exit 124, `starting` or `running`: wait again;
 - exit 124, `waiting_approval` or `waiting_input`: run `copilot-delegate pending`, decide each item of your runs
   before its `deadline` (section 6), then wait again;
 - exit 0, 2 or 3 with a `state`: that run ended. Drop it from the list and read the summary. `invalid_request`:
-  relaunch (section 3). State `timeout`, or `failure_reason: no_answer`: one `resume ID --prompt-file -` if time is
-  left;
+  relaunch (section 3). State `timeout`, or `failure_reason: no_answer`: one `resume ID --timeout SECS` (no
+  prompt: Copilot is told to finish its task; without a deadline, leave out `--timeout`);
 - exit 3 with `kind: usage`: your command was wrong; fix it once;
-- exit 1: `kind: setup` ("engine setup in progress"): wait 60 s and retry, for at most 10 minutes; any other kind:
-  retry once, then report the run `failed`.
+- exit 1, any other kind: retry once, then report the run `failed`.
 
-The same exit 1 handling applies to `run`. Add every new `run_id` (a relaunch, a `resume`) to the list. Expected
+`run` exit 1 with `kind: setup`: "in progress" → `sleep 60; copilot-delegate run …` in one Bash call, repeated for
+at most 10 minutes; "setup failed" → report `failed` with its `log` path, no retry. Before every retry, recompute
+the time left: none left, no retry; otherwise it caps the sleep and is the new `--timeout` in whole seconds. A
+relaunch or `resume` prints a new `run_id`: add it to the list. Expected
 durations are in models.md; do not stop a run early. Use `tail ID --since N` only to diagnose a stall. At the
 deadline, `stop ID` the runs still active and report `partial`.
 
 ## 6. Decide calls and questions
 
-Classify the whole command and what it does, not just its program (`awk` with `system()` or `>` writes; `find
--exec` runs commands). Decide each approval in this order:
+Classify the whole command and what it does, not just its program (`awk` with `system()` or `>` writes;
+`find -exec` runs commands). Decide each approval in this order:
 
 1. **Deny**, with a helpful `--reason` ("not allowed in this run; continue without it and say in your answer what
    you needed"):
-   - outward actions the request did not grant: push, PR or comment, publish, deploy, cloud or remote changes,
-     `gh api` with a write method, applying a patch;
+   - outward actions, granted or not (granted ones are yours to do): push, PR or comment, publish, deploy, cloud
+     or remote changes, `gh api` with a write method, applying a patch;
    - credentials: `security`, `~/.ssh`, token files, `env`/`printenv` dumps;
    - destructive local commands in place (`rm -rf`, `git reset --hard`, `git clean`, `git checkout -- .`);
    - paths outside the cwd, the `--add-dir` directories and the run's tmp that the brief does not need;
@@ -112,14 +110,15 @@ Classify the whole command and what it does, not just its program (`awk` with `s
 2. **Approve** what serves the brief:
    - reads and inspection inside those roots that the rules did not recognise;
    - at `auto`: edits, builds, tests, formatters and linters inside the cwd or the clone; package installs into the
-     clone when the brief implies them;
-   - granted outward actions, exactly as granted.
+     clone when the brief implies them.
 3. **Deny everything else**, with a reason.
 
 Use `copilot-delegate approve ID --id AID` or `copilot-delegate deny ID --id AID --reason T`. Answer a question with
-`copilot-delegate answer ID --id QID --text T`, or `--choice N` when it offers choices: from the request when it
+`copilot-delegate answer ID --id QID --text T`, or `copilot-delegate answer ID --id QID --choice N` when it offers
+choices: from the request when it
 holds the answer, else the conservative engineering default ("decide yourself; prefer X"). An answer never grants
-more than the request did.
+more than the request did. An `approve`, `deny` or `answer` that exits 3 (already decided or expired) does not mean
+the run ended: run `pending` again and go on.
 
 ## 7. Verify
 
@@ -139,6 +138,10 @@ Patches:
   apply; then give the undo, the same command with `apply -R`. A resumed isolated run's diff holds only its own
   turn: hand back every unapplied patch, in order;
 - no diff: say "no patch".
+
+Granted outward actions: once the result holds, run exactly the granted action on the granted target with your
+own Bash (for "push the branch": `git -C DIR push origin BRANCH`), once, and report it. If verification failed, do
+not run it; say why.
 
 ## 8. Report
 
@@ -160,6 +163,6 @@ files: answer_file, diff_file
 ## 9. Follow-ups
 
 The main session continues you with SendMessage ("dig deeper on #3", "apply the patch", "also check X"). Act on the
-runs you already have: `send ID --prompt-file - --mode enqueue` to a live run; `resume ID --prompt-file -` for an
-ended one (a bare `resume` only tells Copilot to finish its earlier task), then supervise the new `run_id`;
-`apply_cmd` when now granted. A new task gets new runs. Never retry a run more than once without saying so.
+runs you already have: `send ID --prompt-file - --mode enqueue` to a live run (same `run_id`: keep supervising it);
+`resume ID --prompt-file -` with the new message for an ended one, then supervise its new `run_id`; `apply_cmd`
+when now granted. A new task gets new runs. Never retry a run more than once without saying so.

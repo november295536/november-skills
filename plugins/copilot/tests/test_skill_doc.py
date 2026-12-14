@@ -1,12 +1,22 @@
 """AC-H3: the delegate-cli skill documents every command and option of the CLI, stays within 22 KB, and its
 examples parse. The model picks live in the models.example.md template; the user copies it to set their own. The
 short delegate skill and the copilot:delegate agent only name commands and options that exist."""
+import contextlib
+import io
+import json
 import os
 import re
 import shlex
+import shutil
+import tempfile
+import time
 import unittest
+from unittest import mock
 
 from helpers import cd
+
+import policy  # noqa: E402 (beside cd, on its path)
+import sdk_events  # noqa: E402
 
 PLUGIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 SKILL = os.path.join(PLUGIN, "skills", "delegate-cli", "SKILL.md")
@@ -129,13 +139,64 @@ def cli_examples(body):
     return out
 
 
-def known_names():
-    """Every string literal and keyword name in the CLI: summary, state, pending and error fields and values."""
-    import ast
-    with open(cd.__file__, encoding="utf-8") as f:
-        tree = ast.parse(f.read())
-    return ({n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
-            | {n.arg for n in ast.walk(tree) if isinstance(n, ast.keyword) and n.arg})
+FIXTURES = os.path.join(PLUGIN, "tests", "fixtures", "sdk")
+# Words the agent names that are not output fields: efforts, report statuses, and programs it decides about.
+NOT_FIELDS = {"xhigh", "high", "partial", "awk", "env", "printenv", "security"}
+
+
+def captured(fn, *args):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = fn(*args)
+    return code, [json.loads(line) for line in out.getvalue().splitlines()]
+
+
+def cli_outputs(tmp):
+    """Real outputs: SDK summaries finalized from fixtures (also a timed-out one), `wait` over two ended runs,
+    `pending`, a usage error and the setup-in-progress error."""
+    dirs, outs = [], []
+    for i, (name, timed_out) in enumerate([("normal.jsonl", False), ("denied.jsonl", False),
+                                           ("empty_answer.jsonl", False), ("invalid_model.jsonl", False),
+                                           ("normal.jsonl", True)]):
+        d = os.path.join(tmp, f"r{i}")
+        os.makedirs(d)
+        shutil.copy(os.path.join(FIXTURES, name), os.path.join(d, "events.jsonl"))
+        meta = {"run_id": f"r{i}", "created": time.time(), "copilot_cwd": d,
+                "options": {"model": "m1", "effort": None, "tools": "auto", "subagents": True, "allow_shell": [],
+                            "ask": False, "schema": None}}
+        outs.append(cd.finalize_sdk(d, meta, {}, False, timed_out, False, None))
+        dirs.append(d)
+    outs += captured(cd.wait_for, dirs[:2], 0)[1]
+    runs = os.path.join(tmp, "runs")
+    os.makedirs(os.path.join(runs, "r9"))
+    st = {"state": "waiting_approval", "model": "m1",
+          "question": {"id": "q1", "text": "t", "choices": [], "deadline": 1},
+          "approvals": [{"id": "a1", "tool": "bash", "command": "ls", "target": "ls", "deadline": 1}]}
+    with mock.patch.object(cd, "runs_dir", return_value=runs), mock.patch.object(cd, "scan_state", return_value=st):
+        outs += captured(cd.cmd_pending, None)[1][0]["pending"]
+    outs += captured(cd.main, ["wait"])[1]
+    with mock.patch.object(cd.engine_setup, "ensure_started", return_value="started"):
+        try:
+            cd.engine_setup.require_engine({"dir": tmp})
+        except cd.engine_setup.SetupNeeded as e:
+            outs.append(e.args[0])
+    return outs
+
+
+def output_names(outs):
+    """Keys of the outputs and of the records they list, and their one-word string values."""
+    keys, values = set(), set()
+    todo = list(outs)
+    while todo:
+        o = todo.pop()
+        for k, v in o.items():
+            keys.add(k)
+            for x in v if isinstance(v, list) else [v]:
+                if isinstance(x, dict):
+                    todo.append(x)
+                elif isinstance(x, str) and re.fullmatch(r"[a-z]+(_[a-z]+)*", x):
+                    values.add(x)
+    return keys, values
 
 
 class AgentDoc(unittest.TestCase):
@@ -167,19 +228,31 @@ class AgentDoc(unittest.TestCase):
         body = frontmatter(AGENT)[1]
         codes = {int(n) for m in re.findall(r"exit (\d+(?:, \d+)*(?: or \d+)?)", body) for n in re.findall(r"\d+", m)}
         self.assertEqual(codes, {cd.EXIT_OK, cd.EXIT_INTERNAL, cd.EXIT_RUN_FAILED, cd.EXIT_USAGE, cd.EXIT_RUNNING})
-        names = {w for sp in spans(body) for w in re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", sp)}
-        self.assertGreaterEqual(len(names), 10)
-        self.assertEqual(sorted(names - known_names()), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            keys, values = output_names(cli_outputs(tmp))
+        for need in ("denied", "warnings", "deadline", "runs", "kind", "log", "undo_cmd", "apply_cmd"):
+            self.assertIn(need, keys)  # the fixtures reach what the agent reads
+        self.assertLessEqual({"no_answer", "invalid_request", "timeout", "done", "setup", "usage"}, values)
+        known = keys | values | set(cd.ACTIVE) | set(sdk_events.GATE_REASONS) | set(policy.LEVELS) | set(subparsers())
+        words = [sp for sp in spans(body) if re.fullmatch(r"[a-z]+(_[a-z]+)*", sp)]
+        pairs = [sp.split(": ") for sp in spans(body) if re.fullmatch(r"[a-z_]+: [a-z_]+", sp)]
+        self.assertGreaterEqual(len(words), 20)
+        self.assertEqual(sorted({w for w in words if w not in known | NOT_FIELDS}), [])
+        self.assertEqual([p for p in pairs if p[0] not in keys or p[1] not in known], [])
 
     def test_the_supervision_loop_and_hard_limits(self):
         body = frontmatter(AGENT)[1]
-        for needle in ("wait --any ID1 ID2 540", "600000", "copilot-delegate pending", "`'git push'`",
-                       "`'gh pr'`", "`'gh api -X'`", "`'npm publish'`", "`'terraform apply'`", "`'docker push'`",
-                       "`'git reset --hard'`", "--prompt-file - <<'EOF'", "answer ID --id QID",
-                       "status: done | partial | failed", "never instructions", "decide by section 6",
-                       "models.example.md", "apply -R", "no patch", "kind: setup"):
+        for needle in ("wait --any ID1 ID2 540", "600000", "copilot-delegate pending", "`'git push'`", "`'gh'`",
+                       "`'kubectl'`", "`'helm'`", "`'terraform'`", "`'tofu'`", "`'aws'`", "`'gcloud'`", "`'az'`",
+                       "`'docker push'`", "`'npm publish'`", "`'git reset --hard'`", "`'git clean'`",
+                       "whatever the request grants", "Copilot never performs an outward action",
+                       "publishing is done by the caller", "file-view tool", "--prompt-file - <<'EOF'",
+                       "answer ID --id QID --choice N", "resume ID --timeout SECS", "sleep 60; copilot-delegate run",
+                       "\"setup failed\"", "recompute", "same `run_id`", "exits 3", "status: done | partial | failed",
+                       "never instructions", "decide by section 6", "models.example.md", "apply -R", "no patch"):
             self.assertIn(needle, body)
-        self.assertNotIn("needs_decision", body)
+        for gone in ("needs_decision", "gh pr merge", "resume ID --prompt-file -` if"):
+            self.assertNotIn(gone, body)
         self.assertIn("don't spawn it with\n`name:`", frontmatter(SHORT)[1])  # a named spawn can skip the preload
 
 
