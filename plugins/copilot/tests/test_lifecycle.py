@@ -240,7 +240,7 @@ class Runs(Env):
             return real_sleep(10 ** 6)
         self.addCleanup(faulthandler.cancel_dump_traceback_later)
         with mock.patch.object(cd.time, "sleep", sleep):
-            cd.start_watchdog(run_dir)  # arms the real faulthandler too, whose thread must inherit the block
+            cd.start_watchdog(run_dir)  # arms the real faulthandler too; its native thread's mask is not visible here
             deadline = time.time() + 10
             while not seen and time.time() < deadline:
                 real_sleep(0.01)

@@ -25,8 +25,22 @@ mkdir -p -m 700 ~/.config/copilot-delegate
 
 Plugin updates replace the plugin directory but never touch `~/.config/copilot-delegate/models.md`.
 
-While the plugin is enabled, `copilot-delegate` and `tf-readonly` are on the PATH of Claude's Bash tool, and the
-skill loads as `/delegate` (or `/copilot:delegate` when another skill holds the name).
+While the plugin is enabled, `copilot-delegate` and `tf-readonly` are on the PATH of Claude's Bash tool, the
+`copilot:delegate` agent is available, and the skill loads as `/delegate` (or `/copilot:delegate` when another skill
+holds the name). The CLI reference is the `delegate-cli` skill, which Claude loads itself.
+
+### The `copilot:delegate` agent
+
+The main session hands a whole task to the agent, which writes the brief, picks the model, launches and supervises
+the runs, decides every tool call and question itself (outward actions only when the request grants them), verifies
+the result and returns a short report. Follow-ups go to the same agent with `SendMessage`.
+
+```
+Agent({subagent_type: "copilot:delegate", description: "GPT review", prompt: "Goal: review `git diff main...` in /repo for correctness bugs. Level: read-shell. Authority: none."})
+```
+
+In the default permission mode, add the allow rule `Bash(copilot-delegate:*)` (in `permissions.allow` of your
+Claude Code settings) so the agent's calls do not prompt you; auto mode does not need it.
 
 Updates: `claude plugin marketplace update november-skills` and `claude plugin update copilot@november-skills`. To
 receive them automatically, set `extraKnownMarketplaces.november-skills.autoUpdate: true` in your Claude Code
