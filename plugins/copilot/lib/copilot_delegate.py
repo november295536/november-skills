@@ -1714,7 +1714,8 @@ def start_run(opts, brief, wait, resume=None, held=None, sdk=None, inherit=False
         if launched:  # a supervisor that starts late honours the stop and never starts Copilot
             open(os.path.join(run_dir, "stop-requested"), "w").close()
             if "session" in undo:
-                abandon_turn(run_dir, opts["session"], undo["session"], lock_fd)
+                fd, lock_fd = lock_fd, None  # abandon_turn closes it
+                abandon_turn(run_dir, opts["session"], undo["session"], fd)
         else:
             shutil.rmtree(run_dir, ignore_errors=True)
             if "session" in undo:  # still under the session lock
@@ -3348,19 +3349,20 @@ def publish_turn(meta):
 
 
 def abandon_turn(run_dir, session, before, lock_fd):
-    """A turn whose launcher gave up after starting its supervisor, which may have published it: once that
-    supervisor has ended, the session gets its previous turn and level back. `lock_fd`: the launcher's session
-    lock, the descriptor it shares with the supervisor."""
-    summary = os.path.join(run_dir, "summary.json")
-    if os.path.exists(os.path.join(run_dir, "supervisor.json")):
-        deadline = time.time() + LAUNCH_TIMEOUT
-        while not os.path.exists(summary) and time.time() < deadline:
-            time.sleep(0.05)
-    try:  # a no-op while the supervisor still holds it; taken again once the supervisor has let it go
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:  # a later turn holds it and publishes its own
-        return
-    set_turn(session, {k: (before or {}).get(k) for k in TURN_FIELDS}, only_if=os.path.basename(run_dir))
+    """A turn whose launcher gave up after starting its supervisor, which may have published it: the session gets its
+    previous turn and level back, under a session lock of its own once the supervisor lets go. `lock_fd`: the
+    launcher's session lock, closed here (the supervisor shares it, so it cannot keep a later turn out)."""
+    os.close(lock_fd)
+    run, path = os.path.basename(run_dir), os.path.join(session_dir(session), "session.json")
+    deadline = time.time() + LAUNCH_TIMEOUT
+    while (fd := flock(session_lock_path(session), blocking=False)) is None:
+        if (read_json(path, {}) or {}).get("current_run") != run or time.time() > deadline:
+            return  # a later turn took over, or the supervisor did not end in time
+        time.sleep(0.05)
+    try:
+        set_turn(session, {k: (before or {}).get(k) for k in TURN_FIELDS}, only_if=run)
+    finally:
+        os.close(fd)
 
 
 def mark_ready(run_dir):

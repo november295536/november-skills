@@ -1520,8 +1520,8 @@ def _sed_scripts(args, dyn):
     while k < len(args):
         a = args[k]
         nxt = (args[k + 1], dyn[k + 1]) if k + 1 < len(args) else ("", False)
-        if a.startswith("-") and dyn[k]:
-            return None  # `--"$x"` may be any option
+        if dyn[k] and re.fullmatch(r"--?(=.*)?", a):
+            return None  # `--"$x"`, `-"$o"`: the option itself is built at run time
         if a == "--":
             k, ended = k + 1, True
             break
@@ -1554,7 +1554,7 @@ def _sed_scripts(args, dyn):
                 break
             if ch in "iI":
                 # BSD takes the next word as the backup suffix, GNU does not: both readings are checked below
-                if not rest and k < len(args) and not args[k].startswith("-"):
+                if not attached and k < len(args) and not args[k].startswith("-"):
                     suffix = k
                 break
     ends = [j for j in range(k + 1, len(args)) if args[j] == "--" and not dyn[j]]

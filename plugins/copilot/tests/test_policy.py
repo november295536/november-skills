@@ -678,7 +678,11 @@ class ReadByNameDetails(unittest.TestCase):
             ("sed -i '' -- '1w out' f", "caller"), ("sed -i bak -- '1e git push' f", "caller"),
             ("sed -I '' -- '1w out' f", "caller"), ("sed -i '' -- 's/a/b/' f", "approve"),
             ("opt=expression; sed -n 'p' f --\"$opt\" 'w out'", "caller"),
-            ("opt=file=rules.sed; sed --\"$opt\" -e 'p' f", "caller"),
+            ("opt=file=rules.sed; sed --\"$opt\" -e 'p' f", "caller"), ('sed -"$o" p f', "caller"),
+            # literal option letters with a value built at run time
+            ('sed -ne"$((line+1))p" f', "approve"), ('sed -e"s/$x/y/" f', "approve"),
+            ('sed --expression="s/$a/b/" f', "approve"), ('sed -i"$ext" \'s/a/b/\' f', "approve"),
+            ('sed -i"$ext" \'1e date\' f', "caller"),
             # options after the operand, and BSD's separate -i suffix
             ("sed data.txt -e 'e printf ok'", "caller"), ("sed -i bak -e '/x/w /dev/null' input", "caller"),
             ("sed -I '' '1e date' f", "caller"), ("sed -i 's/a/b/' f", "approve"), ("sed -i -e 's/a/b/' f", "approve"),
