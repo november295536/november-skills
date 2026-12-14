@@ -230,6 +230,24 @@ class SdkSessions(SdkConversationEnv):
             self.assertEqual((code, back["state"]), (0, "done"), back)
             self.assertEqual(cd.read_json(path)["last_tools"], "read")
 
+    def test_a_turn_stopped_before_ready_is_reported_at_once(self):
+        code, t1 = self.session_turn("lv", "--tools", "read")
+        self.assertEqual((code, t1["state"]), (0, "done"), t1)
+        real = subprocess.Popen
+
+        def popen(argv, *a, **kw):  # a stop arrives before the supervisor's handoff
+            if "_supervise" in argv:
+                open(os.path.join(argv[argv.index("_supervise") + 1], "stop-requested"), "w").close()
+            return real(argv, *a, **kw)
+        started = time.time()
+        with mock.patch.object(cd.subprocess, "Popen", popen):
+            code, out = self.session_turn("lv", "--tools", "all")
+        self.assertNotEqual(code, 0)
+        self.assertIn("was stopped before it started", out.get("error", ""), out)
+        self.assertLess(time.time() - started, cd.LAUNCH_TIMEOUT / 2)
+        sess = cd.read_json(os.path.join(self.state, "sessions", "lv", "session.json"))
+        self.assertEqual((sess["current_run"], sess["last_tools"]), (t1["run_id"], "read"))
+
     def test_an_inherited_level_takes_its_read_paths_under_the_lock(self):
         code, t1 = self.session_turn("lv", "--tools", "read")
         self.assertEqual((code, t1["state"]), (0, "done"), t1)

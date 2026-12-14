@@ -1714,7 +1714,12 @@ def start_run(opts, brief, wait, resume=None, held=None, sdk=None, inherit=False
         if launched:  # a supervisor not yet ready puts back the turn it published (end_turn) and honours the stop
             open(os.path.join(run_dir, "abandoned"), "w").close()
             open(os.path.join(run_dir, "stop-requested"), "w").close()
-            if os.path.exists(os.path.join(run_dir, "ready")) and isinstance(e, Exception):
+            # a supervisor sees the markers before its handoff (and ends) or has made ready: wait to tell which
+            ready, deadline = os.path.join(run_dir, "ready"), time.time() + 2
+            while os.path.exists(os.path.join(run_dir, "supervisor.json")) and time.time() < deadline and not (
+                    os.path.exists(ready) or os.path.exists(os.path.join(run_dir, "summary.json"))):
+                time.sleep(0.05)
+            if isinstance(e, Exception) and os.path.exists(ready):
                 raise RuntimeError(f"run {run_id} had already started, so it is stopped and its level stands: "
                                    f"{e}") from e
         else:
@@ -1743,6 +1748,8 @@ def start_run(opts, brief, wait, resume=None, held=None, sdk=None, inherit=False
 def wait_ready(run_dir):
     deadline = time.time() + LAUNCH_TIMEOUT
     while not os.path.exists(os.path.join(run_dir, "ready")):
+        if os.path.exists(os.path.join(run_dir, "summary.json")) and not os.path.exists(os.path.join(run_dir, "ready")):
+            raise RuntimeError(f"run {os.path.basename(run_dir)} was stopped before it started")
         if time.time() > deadline:
             raise RuntimeError(f"supervisor did not start in time, so the run is stopped; see {run_dir}/supervisor.log")
         time.sleep(0.05)
@@ -3306,7 +3313,8 @@ def supervise(run_dir, lease, session_lock=None):
 def end_turn(ctx, session_lock):
     """Give the session lock up. `ready` is the handoff: a turn abandoned before it (or that could not create it)
     first puts back the turn and level it replaced, still under the lock, so no later turn inherits them; a turn
-    that reached it has started and its level stands. A supervisor killed outright (SIGKILL) leaves the turn."""
+    that reached it has started and its level stands. A supervisor killed outright (SIGKILL), or a restore write that
+    fails (a full disk), leaves the abandoned turn."""
     try:
         if "turn" in ctx and ctx.get("abandoned"):
             session, run_id, prev = ctx["turn"]
@@ -3363,7 +3371,11 @@ def publish_turn(meta):
 
 
 def mark_ready(run_dir):
-    open(os.path.join(run_dir, "ready"), "w").close()
+    """Create `ready` by a rename: it is visible complete or not at all, so a failure here never undoes a handoff the
+    launcher saw."""
+    tmp = os.path.join(run_dir, "ready.tmp")
+    open(tmp, "w").close()
+    os.replace(tmp, os.path.join(run_dir, "ready"))
 
 
 def _supervise(run_dir, ctx):
@@ -3379,8 +3391,8 @@ def _supervise(run_dir, ctx):
     prev = publish_turn(meta) if meta.get("session") and not os.path.exists(stop_file) else None
     if prev is not None:
         ctx["turn"] = (meta["session"], meta["run_id"], prev)
-    if os.path.exists(os.path.join(run_dir, "abandoned")) or os.path.exists(stop_file):
-        ctx["abandoned"] = True  # the launcher gave up before the handoff: no ready, and the stop is honoured below
+    if state["stop"] or os.path.exists(os.path.join(run_dir, "abandoned")) or os.path.exists(stop_file):
+        ctx["abandoned"] = True  # given up or stopped before the handoff: no ready, and the stop is honoured below
     else:
         try:
             mark_ready(run_dir)
@@ -3390,7 +3402,7 @@ def _supervise(run_dir, ctx):
     release_lease(ctx)
 
     def stop_wanted():
-        return state["stop"] or os.path.exists(stop_file)
+        return state["stop"] or ctx.get("abandoned") or os.path.exists(stop_file)
 
     top = meta.get("snapshot_root")
     if top:

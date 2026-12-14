@@ -200,6 +200,29 @@ class Runs(Env):
         _, turn = self.handed_over("cleanup", fail=["mark_ready", "finalize_once", "release_lease"])
         self.assertEqual(turn, ("earlier", "read"))
 
+    def test_a_stop_or_a_failed_rename_before_ready_puts_the_turn_back(self):
+        run_dir, turn = self.handed_over("signal", publish=lambda rdir: os.kill(os.getpid(), signal.SIGTERM))
+        self.assertEqual(turn, ("earlier", "read"))
+        self.assertFalse(os.path.exists(os.path.join(run_dir, "ready")))
+        real = os.replace
+
+        def no_ready(src, dst):
+            if dst.endswith(os.sep + "ready"):
+                raise OSError("rename")
+            return real(src, dst)
+        with mock.patch.object(cd.os, "replace", no_ready):
+            run_dir, turn = self.handed_over("rename")
+        self.assertEqual(turn, ("earlier", "read"))
+        self.assertFalse(os.path.exists(os.path.join(run_dir, "ready")))
+
+    def test_an_abandoned_turn_never_starts_copilot(self):
+        def abandoned_only(run_dir):
+            open(os.path.join(run_dir, "abandoned"), "w").close()
+        run_dir, turn = self.handed_over("only", publish=abandoned_only)
+        self.assertEqual(turn, ("earlier", "read"))
+        self.assertFalse(os.path.exists(os.path.join(run_dir, "stdout.raw")))  # Copilot's output, had it run
+        self.assertNotEqual(cd.read_json(os.path.join(run_dir, "summary.json"))["state"], "done")
+
     def test_an_abandoned_turn_keeps_a_turn_that_replaced_it(self):
         def replaced(run_dir):
             cd.set_turn("s1", {"current_run": "later", "last_tools": "auto"})
