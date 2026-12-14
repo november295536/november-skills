@@ -36,6 +36,10 @@ runs, decides every tool call and question itself, verifies the result and retur
 outward (push, PR, publish, deploy, cloud); the agent itself performs exactly what the request grants. Follow-ups go
 to the same agent with `SendMessage`.
 
+The agent's launch denies are text matches, best effort: they catch the common outward commands but cannot see
+inside scripts. The tool level is the real boundary: `read-shell` enforces it, at `auto` Copilot's judge is the last
+check, and `all` has nothing beyond the denies, so the agent uses `all` only when the request asks for it.
+
 ```
 Agent({subagent_type: "copilot:delegate", description: "GPT review", prompt: "Goal: review `git diff main...` in /repo for correctness bugs. Level: read-shell. Authority: none."})
 ```

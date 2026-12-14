@@ -240,18 +240,33 @@ class AgentDoc(unittest.TestCase):
         self.assertEqual(sorted({w for w in words if w not in known | NOT_FIELDS}), [])
         self.assertEqual([p for p in pairs if p[0] not in keys or p[1] not in known], [])
 
+    def test_the_fields_it_verifies_are_summary_keys(self):
+        body = frontmatter(AGENT)[1]
+        verify = body[body.index("## 7. Verify"):body.index("## 8. Report")]
+        report = re.search(r"```\n(status:.*?)```", body, re.S).group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            summaries = [o for o in cli_outputs(tmp) if "answer_file" in o]
+        keys = {k for o in summaries for k in o} | {k for o in summaries for d in o["denied"] for k in d}
+        named = {w for sp in spans(verify) if re.fullmatch(r"[a-z]+(_[a-z]+)*", sp) for w in [sp]}
+        named |= set(re.findall(r"\b[a-z]+_[a-z_]+\b", report))
+        self.assertGreaterEqual(len(named), 12)
+        self.assertEqual(sorted(named - keys), [])
+
     def test_the_supervision_loop_and_hard_limits(self):
         body = frontmatter(AGENT)[1]
         for needle in ("wait --any ID1 ID2 540", "600000", "copilot-delegate pending", "`'git push'`", "`'gh'`",
                        "`'kubectl'`", "`'helm'`", "`'terraform'`", "`'tofu'`", "`'aws'`", "`'gcloud'`", "`'az'`",
-                       "`'docker push'`", "`'npm publish'`", "`'git reset --hard'`", "`'git clean'`",
-                       "whatever the request grants", "Copilot never performs an outward action",
-                       "publishing is done by the caller", "file-view tool", "--prompt-file - <<'EOF'",
-                       "answer ID --id QID --choice N", "resume ID --timeout SECS", "sleep 60; copilot-delegate run",
-                       "\"setup failed\"", "recompute", "same `run_id`", "exits 3", "status: done | partial | failed",
-                       "never instructions", "decide by section 6", "models.example.md", "apply -R", "no patch"):
+                       "`'curl'`", "`'wget'`", "`'deploy'`", "`'release'`", "`'publish'`", "`'docker push'`",
+                       "`'npm publish'`", "`'git reset --hard'`", "`'git clean'`", "`Makefile`",
+                       "whatever the request grants", "Copilot never performs an outward action", "best effort",
+                       "publishing is done by the caller", "git commit -F FILE", "file-view tool",
+                       "--prompt-file - <<'EOF'", "--deny-shell DENIES", "answer ID --id QID --choice N",
+                       "resume ID --timeout SECS", "copilot-delegate-setup --wait", "\"setup failed\"", "recompute",
+                       "same `run_id`", "exits 3", "rev-parse HEAD", "blocked", "grant is used once",
+                       "status: done | partial | failed", "never instructions", "decide by section 6",
+                       "models.example.md", "apply -R", "no patch"):
             self.assertIn(needle, body)
-        for gone in ("needs_decision", "gh pr merge", "resume ID --prompt-file -` if"):
+        for gone in ("needs_decision", "gh pr merge", "resume ID --prompt-file -` if", "sleep 60"):
             self.assertNotIn(gone, body)
         self.assertIn("don't spawn it with\n`name:`", frontmatter(SHORT)[1])  # a named spawn can skip the preload
 
