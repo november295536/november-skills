@@ -1716,7 +1716,8 @@ def start_run(opts, brief, wait, resume=None, held=None, sdk=None, inherit=False
             open(os.path.join(run_dir, "stop-requested"), "w").close()
             # a supervisor sees the markers before its handoff (and ends) or has made ready: wait to tell which
             ready, deadline = os.path.join(run_dir, "ready"), time.time() + 2
-            while os.path.exists(os.path.join(run_dir, "supervisor.json")) and time.time() < deadline and not (
+            while isinstance(e, Exception) and os.path.exists(os.path.join(run_dir, "supervisor.json")) and \
+                    time.time() < deadline and not (
                     os.path.exists(ready) or os.path.exists(os.path.join(run_dir, "summary.json"))):
                 time.sleep(0.05)
             if isinstance(e, Exception) and os.path.exists(ready):
@@ -1749,7 +1750,11 @@ def wait_ready(run_dir):
     deadline = time.time() + LAUNCH_TIMEOUT
     while not os.path.exists(os.path.join(run_dir, "ready")):
         if os.path.exists(os.path.join(run_dir, "summary.json")) and not os.path.exists(os.path.join(run_dir, "ready")):
-            raise RuntimeError(f"run {os.path.basename(run_dir)} was stopped before it started")
+            sup, end = read_json(os.path.join(run_dir, "supervisor.json")) or {}, time.time() + 2
+            while alive(sup.get("pid"), sup.get("start")) and time.time() < end:  # it restores and unlocks first
+                time.sleep(0.05)
+            raise RuntimeError(f"run {os.path.basename(run_dir)} stopped or failed before it started; see "
+                               f"{run_dir}/supervisor.log")
         if time.time() > deadline:
             raise RuntimeError(f"supervisor did not start in time, so the run is stopped; see {run_dir}/supervisor.log")
         time.sleep(0.05)
@@ -3391,14 +3396,19 @@ def _supervise(run_dir, ctx):
     prev = publish_turn(meta) if meta.get("session") and not os.path.exists(stop_file) else None
     if prev is not None:
         ctx["turn"] = (meta["session"], meta["run_id"], prev)
-    if state["stop"] or os.path.exists(os.path.join(run_dir, "abandoned")) or os.path.exists(stop_file):
-        ctx["abandoned"] = True  # given up or stopped before the handoff: no ready, and the stop is honoured below
-    else:
-        try:
-            mark_ready(run_dir)
-        except BaseException:
-            ctx["abandoned"] = True
-            raise
+    # a signal that comes during the check is held until ready exists: the turn has then started and stops
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+    try:
+        if state["stop"] or os.path.exists(os.path.join(run_dir, "abandoned")) or os.path.exists(stop_file):
+            ctx["abandoned"] = True  # given up or stopped before the handoff: no ready, and the stop is honoured below
+        else:
+            try:
+                mark_ready(run_dir)
+            except BaseException:
+                ctx["abandoned"] = True
+                raise
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     release_lease(ctx)
 
     def stop_wanted():

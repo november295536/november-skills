@@ -136,7 +136,7 @@ class Runs(Env):
         with self.assertRaises(OSError):
             os.fstat(lock)
 
-    def handed_over(self, name="s1", publish=None, ready=None, fail=None):
+    def handed_over(self, name="s1", publish=None, ready=None, fail=None, before_ready=None):
         """Supervise a session turn at --tools all, after an earlier turn at read, with the launcher's session lock.
         `publish`/`ready`: run after the supervisor publishes / creates ready; `fail`: functions made to raise.
         Returns session.json, once the session lock is checked free."""
@@ -155,6 +155,8 @@ class Runs(Env):
             return prev
 
         def made_ready(rdir):
+            if before_ready:
+                before_ready(run_dir)
             real_ready(rdir)
             if ready:
                 ready(run_dir)
@@ -214,6 +216,18 @@ class Runs(Env):
             run_dir, turn = self.handed_over("rename")
         self.assertEqual(turn, ("earlier", "read"))
         self.assertFalse(os.path.exists(os.path.join(run_dir, "ready")))
+
+    def test_a_signal_during_the_handoff_comes_after_ready(self):
+        held = []
+
+        def term(run_dir):  # between the check and the rename
+            held.append(signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, []))
+            os.kill(os.getpid(), signal.SIGTERM)
+        run_dir, turn = self.handed_over("held", before_ready=term)
+        self.assertEqual(held, [True])
+        self.assertTrue(os.path.exists(os.path.join(run_dir, "ready")))
+        self.assertEqual(turn, (os.path.basename(run_dir), "all"))  # it had started: its level stands
+        self.assertNotEqual(cd.read_json(os.path.join(run_dir, "summary.json"))["state"], "done")  # and it stopped
 
     def test_an_abandoned_turn_never_starts_copilot(self):
         def abandoned_only(run_dir):

@@ -243,7 +243,7 @@ class SdkSessions(SdkConversationEnv):
         with mock.patch.object(cd.subprocess, "Popen", popen):
             code, out = self.session_turn("lv", "--tools", "all")
         self.assertNotEqual(code, 0)
-        self.assertIn("was stopped before it started", out.get("error", ""), out)
+        self.assertIn("stopped or failed before it started", out.get("error", ""), out)
         self.assertLess(time.time() - started, cd.LAUNCH_TIMEOUT / 2)
         sess = cd.read_json(os.path.join(self.state, "sessions", "lv", "session.json"))
         self.assertEqual((sess["current_run"], sess["last_tools"]), (t1["run_id"], "read"))
