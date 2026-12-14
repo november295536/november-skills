@@ -1710,10 +1710,13 @@ def start_run(opts, brief, wait, resume=None, held=None, sdk=None, inherit=False
         if sup.wait(timeout=LAUNCH_TIMEOUT):  # the launcher forks the real supervisor and exits 0 at once
             raise RuntimeError(f"the supervisor failed to start; see {run_dir}/supervisor.log")
         wait_ready(run_dir)
-    except BaseException:
-        if launched:  # the supervisor puts back the turn it published (end_turn) and honours the stop
+    except BaseException as e:
+        if launched:  # a supervisor not yet ready puts back the turn it published (end_turn) and honours the stop
             open(os.path.join(run_dir, "abandoned"), "w").close()
             open(os.path.join(run_dir, "stop-requested"), "w").close()
+            if os.path.exists(os.path.join(run_dir, "ready")) and isinstance(e, Exception):
+                raise RuntimeError(f"run {run_id} had already started, so it is stopped and its level stands: "
+                                   f"{e}") from e
         else:
             shutil.rmtree(run_dir, ignore_errors=True)
             if "session" in undo:  # still under the session lock
@@ -3277,36 +3280,41 @@ def start_watchdog(run_dir):
 
 def supervise(run_dir, lease, session_lock=None):
     """`session_lock`: the session lock of a session turn, which the launcher handed over."""
-    ctx = {"lease": lease}
+    ctx, ok = {"lease": lease}, False
     try:
-        _supervise(run_dir, ctx)
-    except Exception as e:  # any supervisor failure must still stop Copilot and end in a summary
-        with open(os.path.join(run_dir, "stderr.log"), "a") as f:
-            f.write(f"\ncopilot-delegate supervisor error: {type(e).__name__}: {e}\n")
-        # Also before Copilot was recorded: it carries the marker from its start. Not recorded itself yet, it still
-        # holds the run lock (the lease) and writes the summary under it, so nobody else finds the run lost meanwhile.
-        rid = os.path.basename(run_dir)
-        stop_processes(lambda table: (ctx["collect"](table) if "collect" in ctx else set())
-                       | marked_processes(table, rid))
-        finalize_once(run_dir, held="lease" in ctx, proc_exit=-1)
-        release_lease(ctx)
-        end_turn(run_dir, ctx, session_lock)
-        raise
-    else:
-        end_turn(run_dir, ctx, session_lock)  # the session's next turn may start during the compression
+        try:
+            _supervise(run_dir, ctx)
+            ok = True
+        except Exception as e:  # any supervisor failure must still stop Copilot and end in a summary
+            with open(os.path.join(run_dir, "stderr.log"), "a") as f:
+                f.write(f"\ncopilot-delegate supervisor error: {type(e).__name__}: {e}\n")
+            # Also before Copilot was recorded: it carries the marker from its start. Not recorded itself yet, it
+            # still holds the run lock (the lease) and writes the summary under it, so nobody else finds the run
+            # lost meanwhile.
+            rid = os.path.basename(run_dir)
+            stop_processes(lambda table: (ctx["collect"](table) if "collect" in ctx else set())
+                           | marked_processes(table, rid))
+            finalize_once(run_dir, held="lease" in ctx, proc_exit=-1)
+            release_lease(ctx)
+            raise
+    finally:  # no cleanup error may keep the session locked or an abandoned level in place
+        end_turn(ctx, session_lock)
+    if ok:  # the session's next turn may start during the compression
         compress_ended_stream(run_dir)
 
 
-def end_turn(run_dir, ctx, session_lock):
-    """Give the session lock up. A turn its launcher abandoned (or that could not mark itself ready) first puts back
-    the turn and level it replaced, still under the lock, so no later turn inherits them. A supervisor killed
-    outright (SIGKILL) leaves the abandoned turn as the session's last."""
-    if "turn" in ctx and (ctx.get("abandoned") or os.path.exists(os.path.join(run_dir, "abandoned"))):
-        session, run_id, prev = ctx["turn"]
-        set_turn(session, prev, only_if=run_id)
-    if session_lock is not None:
-        fcntl.flock(session_lock, fcntl.LOCK_UN)
-        os.close(session_lock)
+def end_turn(ctx, session_lock):
+    """Give the session lock up. `ready` is the handoff: a turn abandoned before it (or that could not create it)
+    first puts back the turn and level it replaced, still under the lock, so no later turn inherits them; a turn
+    that reached it has started and its level stands. A supervisor killed outright (SIGKILL) leaves the turn."""
+    try:
+        if "turn" in ctx and ctx.get("abandoned"):
+            session, run_id, prev = ctx["turn"]
+            set_turn(session, prev, only_if=run_id)
+    finally:
+        if session_lock is not None:
+            fcntl.flock(session_lock, fcntl.LOCK_UN)
+            os.close(session_lock)
 
 
 def compress_ended_stream(run_dir):
@@ -3371,11 +3379,14 @@ def _supervise(run_dir, ctx):
     prev = publish_turn(meta) if meta.get("session") and not os.path.exists(stop_file) else None
     if prev is not None:
         ctx["turn"] = (meta["session"], meta["run_id"], prev)
-    try:
-        mark_ready(run_dir)
-    except BaseException:
-        ctx["abandoned"] = True
-        raise
+    if os.path.exists(os.path.join(run_dir, "abandoned")) or os.path.exists(stop_file):
+        ctx["abandoned"] = True  # the launcher gave up before the handoff: no ready, and the stop is honoured below
+    else:
+        try:
+            mark_ready(run_dir)
+        except BaseException:
+            ctx["abandoned"] = True
+            raise
     release_lease(ctx)
 
     def stop_wanted():

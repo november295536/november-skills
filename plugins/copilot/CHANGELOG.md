@@ -26,7 +26,8 @@ Fixes from a real multi-run review batch, where several runs were hard to superv
 - `wait RUN_ID RUN_ID… [SECONDS]` (`--any` may be added anywhere, more than once) returns as soon as any of the runs
   ends or waits for you, a waiting run before an ended one, and adds `runs: [{run_id, state}]`. A number among the
   words is the timeout (negative or non-finite is a usage error); the single-run form is unchanged.
-- A session turn whose supervisor never takes over leaves the session's level and last turn as they were.
+- A session turn whose supervisor never takes over leaves the session's level and last turn as they were; a turn
+  that has started keeps its level, also when `run` then gives up on it (the error says so).
 - `pending` prints every open question and approval across active runs; `status` and `pending` skip stray files in
   the state directory and runs removed while they list.
 - `status` and `result` of an active run show `model` and `effort`.
