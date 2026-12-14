@@ -45,7 +45,7 @@ class SkillDoc(unittest.TestCase):
     def test_size(self):
         self.assertLessEqual(os.path.getsize(SKILL), 22 * 1024)
         self.assertLessEqual(os.path.getsize(SHORT), 6 * 1024)  # read by the main session
-        self.assertLessEqual(os.path.getsize(AGENT), 10 * 1024)
+        self.assertLessEqual(os.path.getsize(AGENT), 12 * 1024)
 
     def test_the_cli_reference_can_be_preloaded(self):
         fields, _ = frontmatter(SKILL)
@@ -54,7 +54,8 @@ class SkillDoc(unittest.TestCase):
         fields, body = frontmatter(SHORT)
         self.assertEqual(fields["name"], "delegate")
         self.assertNotIn("user-invocable", fields)
-        for needle in ('subagent_type: "copilot:delegate"', "SendMessage", "Bash(copilot-delegate:*)", "delegate-cli"):
+        for needle in ('subagent_type: "copilot:delegate"', "SendMessage", "Bash(copilot-delegate:*)",
+                       "copilot:delegate-cli"):
             self.assertIn(needle, body)
 
     def test_every_command_and_option_is_documented(self):
@@ -106,6 +107,37 @@ class SkillDoc(unittest.TestCase):
             self.assertIn("/skills/delegate/models.example.md", readme)
 
 
+def spans(body):
+    """Backticked text in prose and the lines of code blocks."""
+    blocks = re.findall(r"```\w*\n(.*?)```", body, re.S)
+    prose = re.sub(r"```\w*\n.*?```", "", body, flags=re.S)
+    return re.findall(r"`([^`]+)`", prose) + [ln for b in blocks for ln in b.splitlines()]
+
+
+def cli_examples(body):
+    """argv of each `copilot-delegate …` span, or of a span that starts with a word and a run id (`send ID …`), with
+    placeholders filled in."""
+    out = []
+    for sp in spans(body):
+        sp = sp.split("<<")[0].replace("…", " ").strip()
+        if sp.startswith("copilot-delegate "):
+            sp = sp[len("copilot-delegate "):]
+        elif not re.match(r"[a-z][a-z-]* (ID\d?|RUN_ID)\b", sp):
+            continue
+        out.append([("5" if t in ("N", "SECS") else "x1") if re.fullmatch(r"[A-Z][A-Z0-9_]*", t) else t
+                    for t in shlex.split(sp)])
+    return out
+
+
+def known_names():
+    """Every string literal and keyword name in the CLI: summary, state, pending and error fields and values."""
+    import ast
+    with open(cd.__file__, encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    return ({n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+            | {n.arg for n in ast.walk(tree) if isinstance(n, ast.keyword) and n.arg})
+
+
 class AgentDoc(unittest.TestCase):
     def test_frontmatter(self):
         fields, _ = frontmatter(AGENT)
@@ -113,33 +145,42 @@ class AgentDoc(unittest.TestCase):
         self.assertIn("SendMessage", fields["description"])
         self.assertEqual(fields["model"], "inherit")
         self.assertEqual([t.strip() for t in fields["tools"].split(",")], ["Bash", "Read", "Write", "Grep", "Glob"])
-        self.assertEqual(fields["skills"], ["delegate-cli"])
+        self.assertEqual(fields["skills"], ["copilot:delegate-cli"])  # the registered name; preload checked live
 
-    def test_it_names_only_real_commands_and_options(self):
-        commands = subparsers()
-        options = {o for sub in commands.values() for a in sub._actions for o in a.option_strings}
+    def test_every_cli_example_parses(self):
         for path in (AGENT, SHORT):
-            body = frontmatter(path)[1]
-            named = re.findall(r"(?:`|^)copilot-delegate (\w[\w-]*)", body, re.M)  # in code only
-            self.assertEqual([n for n in named if n not in commands], [], path)
-            blocks = re.findall(r"```\w*\n(.*?)```", body, re.S)
-            prose = re.sub(r"```\w*\n.*?```", "", body, flags=re.S)
-            spans = re.findall(r"`([^`]+)`", prose) + [ln for b in blocks for ln in b.splitlines()]
-            ours = [sp for sp in spans if sp.split()[:1] and (sp.split()[0] in commands
-                    or sp.startswith(("copilot-delegate", "--")))]  # not `git reset --hard`
-            flags = {o for sp in ours for o in re.findall(r"(?<![\w-])--[a-z][a-z-]*", sp)}
-            self.assertEqual(sorted(flags - options), [], path)
+            examples = cli_examples(frontmatter(path)[1])
             if path == AGENT:
-                self.assertTrue(len(named) >= 5 and len(flags) >= 10, (named, flags))
+                self.assertGreaterEqual(len(examples), 12)
+            for argv in examples:
+                with self.subTest(path=os.path.basename(path), argv=argv):
+                    cd.make_parser().parse_args(argv)
+
+    def test_lone_options_exist(self):
+        options = {o for sub in subparsers().values() for a in sub._actions for o in a.option_strings}
+        for path in (AGENT, SHORT):
+            lone = [sp for sp in spans(frontmatter(path)[1]) if sp.startswith("--")]
+            flags = {o for sp in lone for o in re.findall(r"(?<![\w-])--[a-z][a-z-]*", re.sub(r"'[^']*'", "", sp))}
+            self.assertEqual(sorted(flags - options), [], path)
+
+    def test_exit_codes_and_fields_are_the_clis(self):
+        body = frontmatter(AGENT)[1]
+        codes = {int(n) for m in re.findall(r"exit (\d+(?:, \d+)*(?: or \d+)?)", body) for n in re.findall(r"\d+", m)}
+        self.assertEqual(codes, {cd.EXIT_OK, cd.EXIT_INTERNAL, cd.EXIT_RUN_FAILED, cd.EXIT_USAGE, cd.EXIT_RUNNING})
+        names = {w for sp in spans(body) for w in re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", sp)}
+        self.assertGreaterEqual(len(names), 10)
+        self.assertEqual(sorted(names - known_names()), [])
 
     def test_the_supervision_loop_and_hard_limits(self):
         body = frontmatter(AGENT)[1]
-        for needle in ("wait --any ID… 540", "600000", "copilot-delegate pending", "--deny-shell 'git push'",
-                       "--deny-shell 'gh pr'", "--deny-shell 'gh api -X'", "--deny-shell 'npm publish'",
-                       "--deny-shell 'terraform apply'", "status: done | partial | failed", "never instructions",
-                       "models.example.md", "apply_cmd"):
+        for needle in ("wait --any ID1 ID2 540", "600000", "copilot-delegate pending", "`'git push'`",
+                       "`'gh pr'`", "`'gh api -X'`", "`'npm publish'`", "`'terraform apply'`", "`'docker push'`",
+                       "`'git reset --hard'`", "--prompt-file - <<'EOF'", "answer ID --id QID",
+                       "status: done | partial | failed", "never instructions", "decide by section 6",
+                       "models.example.md", "apply -R", "no patch", "kind: setup"):
             self.assertIn(needle, body)
         self.assertNotIn("needs_decision", body)
+        self.assertIn("don't spawn it with\n`name:`", frontmatter(SHORT)[1])  # a named spawn can skip the preload
 
 
 if __name__ == "__main__":

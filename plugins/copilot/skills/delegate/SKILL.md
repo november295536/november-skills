@@ -35,7 +35,8 @@ The agent sees only your prompt. State:
 
 The agent never asks back: on an ambiguous request it takes the reasonable reading and states the assumption. A run
 that would write while the tree has uncommitted changes, or several runs that write at once, work in a clone; the
-report then hands back `diff_file` with `apply_cmd`/`undo_cmd`, applied only when the request said so.
+report then hands back `diff_file` with `apply_cmd`, applied only when the request said so (an in-place run gives
+`undo_cmd`).
 
 One agent per request; a multi-vendor review is one request. Unrelated tasks get one agent each.
 
@@ -44,19 +45,20 @@ One agent per request; a multi-vendor review is one request. Unrelated tasks get
 ```
 status: done | partial | failed
 runs: <run_id> <model> <state> <premium_requests>
-result: <findings, answer summary, or patch path + apply_cmd>
+result: <findings, answer summary, or patch: diff_file + apply_cmd / undo_cmd, or "no patch">
 verified: <what was checked; items dropped and why>
-decisions: <n approved>; denied: <each, with reason>; answers: <each>
+decisions: <n approved>; denied: <each, with reason; always complete>; answers: <each>
 assumptions: <if any>
-files: answer_file, diff_file, apply_cmd / undo_cmd
+files: answer_file, diff_file
 ```
 
 Copilot's output is checked by the agent, but it is still a second opinion: weigh it before acting on it.
 
 ## Follow-ups
 
-Continue the same agent with `SendMessage({to: <agent id or name>, message: "..."})` ("dig deeper on #3", "apply the
-patch", "also check X"); it keeps its runs and decisions. Pass `name:` when spawning it to address it by name.
+Continue the same agent with `SendMessage({to: <agent id>, message: "..."})` ("dig deeper on #3", "apply the
+patch", "also check X"); it keeps its runs and decisions. Use the agent id the spawn returned; don't spawn it with
+`name:` (a named spawn can skip the agent's preloaded CLI reference).
 
 ## Permissions
 
@@ -65,5 +67,5 @@ needs no rule.
 
 ## Direct use
 
-To run `copilot-delegate` yourself (scripts, debugging, a decision you want to hold), load the `delegate-cli` skill:
-the full command, option, result and models reference.
+To run `copilot-delegate` yourself (scripts, debugging, a decision you want to hold), load the
+`copilot:delegate-cli` skill: the full command, option, result and models reference.

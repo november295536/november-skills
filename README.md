@@ -26,8 +26,8 @@ mkdir -p -m 700 ~/.config/copilot-delegate
 Plugin updates replace the plugin directory but never touch `~/.config/copilot-delegate/models.md`.
 
 While the plugin is enabled, `copilot-delegate` and `tf-readonly` are on the PATH of Claude's Bash tool, the
-`copilot:delegate` agent is available, and the skill loads as `/delegate` (or `/copilot:delegate` when another skill
-holds the name). The CLI reference is the `delegate-cli` skill, which Claude loads itself.
+`copilot:delegate` agent is available, and the skill loads as `/copilot:delegate` (also `/delegate` when no other
+skill holds the name). The CLI reference is the `copilot:delegate-cli` skill, which Claude loads itself.
 
 ### The `copilot:delegate` agent
 
@@ -57,8 +57,8 @@ the next start.
 Runs and sessions are kept in `~/.cache/copilot-delegate` (override: `COPILOT_DELEGATE_STATE`). A state directory
 that already holds runs from another copy of the tool is refused until it is adopted.
 
-Later releases move to the Copilot SDK. The SDK and the Copilot runtime are then downloaded at setup into
-`~/.cache/copilot-delegate/engine/`; they are not part of this repository and are not redistributed.
+Runs use the Copilot SDK. The SDK and its pinned Copilot runtime install themselves into
+`~/.cache/copilot-delegate/engine/` on first use; they are not part of this repository and are not redistributed.
 
 ## Development
 
