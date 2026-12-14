@@ -3284,10 +3284,14 @@ def start_watchdog(run_dir):
     except Exception as e:
         failed("not armed", e)
         return
+    # the thread inherits SIGTERM/SIGINT blocked: only the main thread takes them, so the handoff mask holds them
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
     try:
         threading.Thread(target=rearm, args=(cutoff,), daemon=True).start()
     except Exception as e:
         failed("armed once, never re-armed", e)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
 def supervise(run_dir, lease, session_lock=None):
@@ -3396,7 +3400,8 @@ def _supervise(run_dir, ctx):
     prev = publish_turn(meta) if meta.get("session") and not os.path.exists(stop_file) else None
     if prev is not None:
         ctx["turn"] = (meta["session"], meta["run_id"], prev)
-    # a signal that comes during the check is held until ready exists: the turn has then started and stops
+    # a signal that comes during the check is held until ready exists (the watchdog's thread blocks them too): the
+    # turn has then started and stops
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
     try:
         if state["stop"] or os.path.exists(os.path.join(run_dir, "abandoned")) or os.path.exists(stop_file):

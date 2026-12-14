@@ -229,6 +229,35 @@ class Runs(Env):
         self.assertEqual(turn, (os.path.basename(run_dir), "all"))  # it had started: its level stands
         self.assertNotEqual(cd.read_json(os.path.join(run_dir, "summary.json"))["state"], "done")  # and it stopped
 
+    def test_the_watchdog_thread_leaves_handoff_signals_to_the_main_thread(self):
+        run_dir, real_sleep, seen = self.prepare_here(), time.sleep, []
+
+        def sleep(seconds):  # the rearm thread's first wait: note its mask, then park it for good
+            if "rearm" not in threading.current_thread().name:
+                return real_sleep(seconds)
+            blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+            seen.append({signal.SIGTERM, signal.SIGINT} <= blocked)
+            return real_sleep(10 ** 6)
+        with mock.patch.object(cd, "arm_watchdog"), mock.patch.object(cd.time, "sleep", sleep):
+            cd.start_watchdog(run_dir)
+            deadline = time.time() + 10
+            while not seen and time.time() < deadline:
+                real_sleep(0.01)
+        self.assertEqual(seen, [True])  # a process signal can then only reach the main thread, which defers it
+        self.assertNotIn(signal.SIGTERM, signal.pthread_sigmask(signal.SIG_BLOCK, []))  # the main thread's mask is back
+        others = [t for t in threading.enumerate() if t is not threading.main_thread() and "rearm" not in t.name]
+        if others:  # a thread of another test could take the signal
+            self.skipTest(f"other threads alive: {others}")
+        pending = []
+
+        def term(rdir):  # in the handoff window, with the watchdog's thread running
+            os.kill(os.getpid(), signal.SIGTERM)
+            real_sleep(0.2)
+            pending.append(signal.SIGTERM in signal.sigpending())
+        run_dir, turn = self.handed_over("watched", before_ready=term)
+        self.assertEqual(pending, [True])  # handled only once ready existed
+        self.assertEqual(turn, (os.path.basename(run_dir), "all"))
+
     def test_an_abandoned_turn_never_starts_copilot(self):
         def abandoned_only(run_dir):
             open(os.path.join(run_dir, "abandoned"), "w").close()
