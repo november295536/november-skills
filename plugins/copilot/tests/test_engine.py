@@ -340,7 +340,7 @@ class Setup(EngineTest):
         mod, eng, info = self.assertComplete(plugin, "pip")
         with open(os.path.join(eng["dir"], "setup.log")) as f:
             log = f.read()
-        self.assertIn(f"$ {sys.executable} -I -m venv {eng['dir']}/venv", log)
+        self.assertIn(f"$ {os.path.realpath(sys.executable)} -I -m venv {eng['dir']}/venv", log)
         self.assertIn(f"$ {info['venv_python']} -I -m pip install --require-hashes --only-binary :all: -r", log)
         self.assertIn(f"{info['venv_python']} -I -m copilot download-runtime", log)
         self.assertEqual(tree(plugin), before)
@@ -372,7 +372,7 @@ class Setup(EngineTest):
         with open(os.environ["FAKE_UV_LOG"]) as f:
             calls = [json.loads(line) for line in f]
         lock = os.path.join(plugin, "requirements.lock")
-        self.assertEqual(calls, [["venv", "--python", sys.executable, os.path.join(eng["dir"], "venv")],
+        self.assertEqual(calls, [["venv", "--python", os.path.realpath(sys.executable), os.path.join(eng["dir"], "venv")],
                                  ["pip", "install", "--python", info["venv_python"], "--require-hashes",
                                   "--only-binary", ":all:", "-r", lock]])
 
@@ -484,6 +484,19 @@ class Setup(EngineTest):
                               text=True, timeout=300, env=dict(os.environ, PATH=self.python_path()))
         self.assertEqual(json.loads(proc.stdout)["status"], "installed", proc.stdout + proc.stderr)
         self.assertFalse(os.path.exists(sentinel))
+
+    def test_venv_home_is_the_real_interpreter_dir(self):
+        """Launched through a symlink in another directory (as `uv python install` leaves in ~/.local/bin), the venv
+        names the real install: a relocatable Python's venv cannot start otherwise."""
+        plugin = self.plugin()
+        proc = subprocess.run([os.path.join(plugin, "bin", "copilot-delegate-setup"), "--wait"], capture_output=True,
+                              text=True, timeout=300, env=dict(os.environ, PATH=self.python_path()))
+        self.assertEqual(json.loads(proc.stdout)["status"], "installed", proc.stdout + proc.stderr)
+        eng = load_engine_setup(plugin).current()
+        with open(os.path.join(eng["dir"], "venv", "pyvenv.cfg")) as f:
+            cfg = dict(line.split(" = ", 1) for line in f.read().splitlines() if " = " in line)
+        # A framework build may name its own stub dir; never the symlink's.
+        self.assertNotEqual(cfg["home"], os.path.join(self.tmp, "python-bin"))
 
     def python_path(self):
         """PATH whose first Python in range is this one, so the launcher's engine hash is the test's."""

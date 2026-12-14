@@ -336,14 +336,17 @@ def build(eng, pin, log, lock_fd=None):
     def step(argv, what, extra=None):
         run_step(argv, log, dict(env, **(extra or {})), what, d, lock_fd)
 
+    # The realpath: a relocatable (non-framework) Python finds its stdlib from the venv's `home`, which is the
+    # directory of the interpreter it was invoked as; via a symlink elsewhere the venv Python cannot start.
+    python = eng["python_realpath"]
     uv = shutil.which("uv", path=env.get("PATH"))
     if uv:
-        step([uv, "venv", "--python", eng["python"], venv], "uv venv")
+        step([uv, "venv", "--python", python, venv], "uv venv")
         step([uv, "pip", "install", "--python", venv_python, "--require-hashes", "--only-binary", ":all:",
               "-r", LOCK_FILE], "uv pip install")
     else:
         # -I: never import from the cwd or PYTHONPATH.
-        step([eng["python"], "-I", "-m", "venv", venv], "python -m venv")
+        step([python, "-I", "-m", "venv", venv], "python -m venv")
         step([venv_python, "-I", "-m", "pip", "install", "--require-hashes", "--only-binary", ":all:",
               "-r", LOCK_FILE], "pip install")
     got = probe(venv_python, env, lock_fd=lock_fd)

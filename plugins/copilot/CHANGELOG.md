@@ -31,6 +31,8 @@ Fixes from a real multi-run review batch, where several runs were hard to superv
 - At `auto`, reads of files inside the run's roots are approved by rule instead of the judge. With `--isolate` the
   cwd is the run's clone under the state directory, and the judge had sent reads of it to you as outside the
   repository. An `--isolate` run started in a subdirectory reads the whole clone this way.
+- Setup builds the engine venv from the interpreter's real path: a relocatable Python reached through a symlink in
+  another directory (`uv python install`'s `~/.local/bin/python3.11`) gave a venv that could not start without uv.
 - Plan: the CLI-engine removal (phase 13) is now 1.4.0.
 
 ## 1.2.1
