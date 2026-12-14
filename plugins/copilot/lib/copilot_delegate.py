@@ -3278,20 +3278,23 @@ def start_watchdog(run_dir):
         except Exception as e:
             failed("no longer re-armed (its last arming stays)", e)
 
+    # every thread made here (faulthandler's and rearm) inherits SIGTERM/SIGINT blocked: only the main thread takes
+    # them, so the handoff mask holds them
+    mask = None
     try:
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
         cutoff = watchdog_cutoff(run_dir)
         arm_watchdog(cutoff)
     except Exception as e:
         failed("not armed", e)
-        return
-    # the thread inherits SIGTERM/SIGINT blocked: only the main thread takes them, so the handoff mask holds them
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
-    try:
-        threading.Thread(target=rearm, args=(cutoff,), daemon=True).start()
-    except Exception as e:
-        failed("armed once, never re-armed", e)
+    else:
+        try:
+            threading.Thread(target=rearm, args=(cutoff,), daemon=True).start()
+        except Exception as e:
+            failed("armed once, never re-armed", e)
     finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        if mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
 def supervise(run_dir, lease, session_lock=None):
