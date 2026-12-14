@@ -263,6 +263,8 @@ class AgentDoc(unittest.TestCase):
                        "--prompt-file - <<'EOF'", "--deny-shell DENIES", "answer ID --id QID --choice N",
                        "resume ID --timeout SECS", "copilot-delegate-setup --wait", "\"setup failed\"", "recompute",
                        "same `run_id`", "exits 3", "rev-parse HEAD", "blocked", "grant is used once",
+                       "SHA:refs/heads/BRANCH", "gh pr create --head BRANCH --base BASE", "git add -A", "`$TMPDIR`",
+                       "action-only follow-up does not", "`run` or `resume` exit 1:",
                        "status: done | partial | failed", "never instructions", "decide by section 6",
                        "models.example.md", "apply -R", "no patch"):
             self.assertIn(needle, body)
