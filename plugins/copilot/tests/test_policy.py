@@ -682,7 +682,7 @@ class ReadByNameDetails(unittest.TestCase):
             # literal option letters with a value built at run time
             ('sed -ne"$((line+1))p" f', "approve"), ('sed -e"s/$x/y/" f', "approve"),
             ('sed --expression="s/$a/b/" f', "approve"), ('sed -i"$ext" \'s/a/b/\' f', "approve"),
-            ('sed -i"$ext" \'1e date\' f', "caller"),
+            ('sed -i"$ext" \'1e date\' f', "caller"), ('sed -n"$o" \'p\' f', "caller"),
             # options after the operand, and BSD's separate -i suffix
             ("sed data.txt -e 'e printf ok'", "caller"), ("sed -i bak -e '/x/w /dev/null' input", "caller"),
             ("sed -I '' '1e date' f", "caller"), ("sed -i 's/a/b/' f", "approve"), ("sed -i -e 's/a/b/' f", "approve"),

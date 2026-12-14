@@ -3356,7 +3356,9 @@ def abandon_turn(run_dir, session, before, lock_fd):
     run, path = os.path.basename(run_dir), os.path.join(session_dir(session), "session.json")
     deadline = time.time() + LAUNCH_TIMEOUT
     while (fd := flock(session_lock_path(session), blocking=False)) is None:
-        if (read_json(path, {}) or {}).get("current_run") != run or time.time() > deadline:
+        # still the previous turn: this run's supervisor may be about to publish it
+        if (read_json(path, {}) or {}).get("current_run") not in (run, (before or {}).get("current_run")) \
+                or time.time() > deadline:
             return  # a later turn took over, or the supervisor did not end in time
         time.sleep(0.05)
     try:

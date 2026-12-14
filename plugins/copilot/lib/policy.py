@@ -1557,6 +1557,9 @@ def _sed_scripts(args, dyn):
                 if not attached and k < len(args) and not args[k].startswith("-"):
                     suffix = k
                 break
+        else:
+            if dyn[k - 1]:
+                return None  # `-n"$o"`: the expansion may add options
     ends = [j for j in range(k + 1, len(args)) if args[j] == "--" and not dyn[j]]
     if not ended and any(a.startswith("-") and a != "-" for a in args[k + 1:ends[0] if ends else len(args)]):
         return None  # GNU reads options after the operands too, up to a --

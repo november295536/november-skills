@@ -166,6 +166,21 @@ class Runs(Env):
         sess = cd.read_json(path)
         self.assertEqual((sess["current_run"], sess["last_tools"]), ("earlier", "read"))
 
+    def test_a_launcher_that_gives_up_before_its_supervisor_publishes_still_restores(self):
+        run_dir, path, lock, before = self.abandoned_turn()
+        cd.write_json_atomic(os.path.join(run_dir, "supervisor.json"), {})
+        supervisor = os.dup(lock)
+
+        def publish_then_end():  # past its stop check, the supervisor publishes after the launcher gave up
+            cd.publish_turn(cd.read_json(os.path.join(run_dir, "run.json")))
+            os.close(supervisor)
+        supervising = threading.Timer(0.15, publish_then_end)
+        supervising.start()
+        cd.abandon_turn(run_dir, "s1", before, lock)
+        supervising.join()
+        sess = cd.read_json(path)
+        self.assertEqual((sess["current_run"], sess["last_tools"]), ("earlier", "read"))
+
     def test_a_launcher_that_gives_up_keeps_a_later_turn(self):
         run_dir, path, lock, before = self.abandoned_turn()
         cd.publish_turn(cd.read_json(os.path.join(run_dir, "run.json")))
