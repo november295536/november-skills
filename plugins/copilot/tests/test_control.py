@@ -3,6 +3,7 @@ receipts, request ids, the close sequence and the receipt re-check after `closed
 from helpers import Env, cd  # noqa: F401 (first: offline guard)
 
 import os
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -122,6 +123,49 @@ class Commands(Env):
 
     def send(self, run_id, *extra, text="Steer."):
         return self.cli("send", run_id, "--prompt-file", self.brief(text), *extra)
+
+    def test_listings_skip_files_and_runs_removed_meanwhile(self):
+        rid, rdir = self.ended_run()
+        with open(os.path.join(cd.runs_dir(), ".DS_Store"), "w") as f:
+            f.write("x")
+        self.assertEqual(self.cli("pending"), (0, {"pending": []}))
+        code, st = self.cli("status")
+        self.assertEqual((code, [r["run_id"] for r in st["runs"]]), (0, [rid]))
+        gone = os.path.join(cd.runs_dir(), "20260101-000000-abcdef")
+        os.makedirs(gone)
+        cd.write_json_atomic(os.path.join(gone, "run.json"), dict(self.meta({"run_dir": rdir}), run_id=os.path.basename(gone)))
+        real = cd.current_state
+
+        def vanishing(d, *a, **kw):  # gc removes the run between the listing and the read
+            if d == gone:
+                shutil.rmtree(gone)
+                raise FileNotFoundError(d)
+            return real(d, *a, **kw)
+        with mock.patch.object(cd, "current_state", vanishing):
+            self.assertEqual(self.cli("pending"), (0, {"pending": []}))
+        os.makedirs(gone)
+        cd.write_json_atomic(os.path.join(gone, "run.json"), dict(self.meta({"run_dir": rdir}), run_id=os.path.basename(gone)))
+        with mock.patch.object(cd, "current_state", vanishing):
+            code, st = self.cli("status")
+        self.assertEqual((code, [r["run_id"] for r in st["runs"]]), (0, [rid]))
+
+        def broken(d, *a, **kw):  # any other error still surfaces
+            raise FileNotFoundError(d)
+        with mock.patch.object(cd, "current_state", broken):
+            self.assertNotEqual(self.cli("status")[0], 0)
+
+    def test_wait_words(self):
+        rid, _ = self.ended_run()
+        for argv in (("wait", rid, "nan"), ("wait", rid, "inf"), ("wait", rid, "-5"), ("wait", "--any", rid, "-1")):
+            with self.subTest(argv=argv):
+                code, e = self.cli(*argv)
+                self.assertEqual((code, e["kind"]), (3, "usage"), e)
+        other, _ = self.ended_run()
+        for argv in (("wait", rid, "30", "--any", other), ("wait", "--any", rid, "--any", other, "5"),
+                     ("wait", rid, "--any", other, "5")):
+            with self.subTest(argv=argv):
+                code, w = self.cli(*argv)
+                self.assertEqual((code, [r["run_id"] for r in w["runs"]]), (0, [rid, other]), w)
 
     def test_usage_errors_exit_3(self):
         code, out = self.run_and_wait()

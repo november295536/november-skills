@@ -94,7 +94,7 @@ OUTWARD_LINE = ("Constraint from the caller: do not push, publish, deploy, or us
 READ_SHELL_LINE = ("You may read with gh, aws and terraform. Do not push, publish, deploy, comment or change anything "
                    "remote; leave that to the caller.")
 TF_READONLY_LINE = ("tf-readonly validate needs a directory where terraform init has run; it cannot initialise one, so "
-                    "skip validation where there is no .terraform.")
+                    "skip validation where there is no .terraform (or no $TF_DATA_DIR when that is set).")
 FOLLOWUP_PROMPT = ("Your previous turn ended without a final answer. Do not start over, make no further changes and "
                    "run no commands: only write your complete final answer now, in your final message, from the work "
                    "you have already done, in the format the original instructions asked for.")
@@ -274,8 +274,9 @@ def check_env_names(names):
         raise UsageError(f"--env may not pass {shell} (they change what the runtime's shell runs)")
 
 
-def resolve_options(args, engine="sdk"):
-    """Merge --policy JSON with flags (flags win, lists merge) and validate for `engine`."""
+def resolve_options(args, engine="sdk", resolved=None):
+    """Merge --policy JSON with flags (flags win, lists merge) and validate for `engine`. `resolved["inherited"]` is
+    set when a session turn's level comes from its last turn: start_run resolves it again under the session lock."""
     opts = dict(DEFAULTS)
     if args.policy:
         try:
@@ -293,6 +294,8 @@ def resolve_options(args, engine="sdk"):
             opts[key] = value
     if opts["tools"] is None:
         opts["tools"] = default_level(opts["session"], engine)
+        if resolved is not None and opts["session"]:
+            resolved["inherited"] = True
     if not opts["model"]:
         raise UsageError("--model is required")
     opts["system_append"] = None  # recorded on every engine, so a resumed run records the same options
@@ -312,17 +315,26 @@ def resolve_options(args, engine="sdk"):
     return opts
 
 
-def default_level(session, engine):
+def default_level(session, engine, sess=None):
     """The level when neither --tools nor --policy names one: a session's next turn keeps its last turn's level (a
-    session started before the default changed stays at its recorded level); otherwise `auto`. The CLI engine has no
-    `auto` and keeps its own default, `all`."""
+    session started before the default changed stays at its recorded level; only the level, not a policy's shell);
+    otherwise `auto`. The CLI engine has no `auto` and keeps its own default, `all`. `sess`: the session record when
+    the caller has read it."""
     if session:
-        sess = read_json(os.path.join(session_dir(session), "session.json"), {}) or {}
-        meta = read_json(os.path.join(runs_dir(), str(sess.get("current_run")), "run.json")) or {} \
-            if isinstance(sess, dict) and sess.get("current_run") else {}
-        level = (meta.get("options") or {}).get("tools") if isinstance(meta, dict) else None
+        if sess is None:
+            sess = read_json(os.path.join(session_dir(session), "session.json"), {}) or {}
+        level = None
+        if isinstance(sess, dict):
+            meta = read_json(os.path.join(runs_dir(), str(sess.get("current_run")), "run.json")) or {} \
+                if sess.get("current_run") else {}
+            level = (meta.get("options") or {}).get("tools") if isinstance(meta, dict) else None
+            level = level or sess.get("last_tools")  # the last turn may have been purged
         if level in ("read", "auto", "all", "edit"):
-            return "auto" if level == "edit" else level
+            level = "auto" if level == "edit" else level
+            if engine == "cli" and level == "auto":
+                raise UsageError(f"session {session}'s last turn ran at --tools auto, which the CLI engine does not "
+                                 "have: pass --tools read or --tools all")
+            return level
     return "auto" if engine == "sdk" else "all"
 
 
@@ -1532,7 +1544,8 @@ def read_brief(args):
 
 def cmd_run(args):
     engine = engine_kind(args)
-    opts = resolve_options(args, engine)
+    resolved = {}
+    opts = resolve_options(args, engine, resolved)
     # Before any lock: stdin may be slow.
     brief = None if args.prompt_file is None and opts["session"] else read_brief(args)
     if opts["session"]:
@@ -1543,8 +1556,8 @@ def cmd_run(args):
             return sdk
         if opts["tools"] == "read":
             sdk["read_paths"] = effective_read_paths()
-        return start_run(opts, brief, args.wait, sdk=sdk)
-    return start_run(opts, brief, args.wait)
+        return start_run(opts, brief, args.wait, sdk=sdk, inherit=bool(resolved))
+    return start_run(opts, brief, args.wait, inherit=bool(resolved))
 
 
 def effective_read_paths(home=None):
@@ -1647,10 +1660,10 @@ def sdk_engine_for_run():
     return {"eng": eng, "info": info, "account": require_account()}
 
 
-def start_run(opts, brief, wait, resume=None, held=None, sdk=None):
+def start_run(opts, brief, wait, resume=None, held=None, sdk=None, inherit=False):
     """`resume`: from resume_source; `held`: the gc lock it was checked under, released once this run is recorded
     and launched, or its setup failed and its directory is gone. `sdk`: the SDK engine's {eng, info, account,
-    read_paths}; None runs the CLI engine."""
+    read_paths}; None runs the CLI engine. `inherit`: the session turn keeps its last turn's level."""
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     run_dir = os.path.join(runs_dir(), run_id)
     os.makedirs(os.path.join(run_dir, "tmp"), mode=0o700)
@@ -1669,7 +1682,7 @@ def start_run(opts, brief, wait, resume=None, held=None, sdk=None):
             lock_fd = flock(session_lock_path(opts["session"]), blocking=False)
             if lock_fd is None:
                 raise UsageError(f"session {opts['session']} is busy (a turn is running)")
-        meta = prepare_run(opts, brief, run_id, run_dir, created, resume, sdk)
+        meta = prepare_run(opts, brief, run_id, run_dir, created, resume, sdk, inherit)
         log = open(os.path.join(run_dir, "supervisor.log"), "w")
         fds = (lease,) if lock_fd is None else (lease, lock_fd)
         python, env = [sys.executable], None
@@ -1721,7 +1734,7 @@ def supervisor_env(tmpdir):
     return env
 
 
-def prepare_run(opts, brief, run_id, run_dir, created, resume=None, sdk=None):
+def prepare_run(opts, brief, run_id, run_dir, created, resume=None, sdk=None, inherit=False):
     """Everything before the supervisor starts: session state, clone, home, argv. Writes and returns run.json.
     `brief`: None without --prompt-file: the run continues its conversation with RESUME_PROMPT (a session turn is
     refused when the session has none). `resume`: the conversation a `resume` continues (resume_source)."""
@@ -1760,6 +1773,14 @@ def prepare_run(opts, brief, run_id, run_dir, created, resume=None, sdk=None):
             if settle(prev, session_locked=True) is None:
                 raise UsageError(f"session {opts['session']} is busy (a turn is running)")
             sess = read_json(sess_path, {})
+        if inherit:
+            # under the session lock: from the turn this one continues, not one that ended meanwhile
+            level = default_level(opts["session"], "sdk" if sdk else "cli", sess)
+            if level != opts["tools"]:
+                opts["tools"] = level
+                (check_sdk_options if sdk else check_cli_options)(opts)
+                if sdk and level == "read" and "read_paths" not in sdk:
+                    sdk["read_paths"] = effective_read_paths()
         home = os.path.join(sdir, "home")
         # Only now, with the previous turn settled, is uuid final.
         if sess.get("uuid"):
@@ -1792,7 +1813,8 @@ def prepare_run(opts, brief, run_id, run_dir, created, resume=None, sdk=None):
         warnings.append("changes inside submodules are not tracked; run with --cwd inside the submodule to track them")
 
     if sess is not None:
-        sess.update(pinned={k: opts[k] for k in ("cwd", "isolate", "sandbox")}, attempted=True, current_run=run_id)
+        sess.update(pinned={k: opts[k] for k in ("cwd", "isolate", "sandbox")}, attempted=True, current_run=run_id,
+                    last_tools=opts["tools"])
         write_json_atomic(os.path.join(session_dir(opts["session"]), "session.json"), stamped(sess))
 
     # A denied path in the caller's checkout is denied in the clone too; run.json keeps the options as given.
@@ -1900,7 +1922,8 @@ def prepare_sdk_run(opts, brief, run_id, run_dir, created, sdk, home, sid, cwd, 
             "isolate_source": isolate_source, "sdk_version": pin["sdk"], "cli_version": pin["cli"],
             "account": sdk["account"], "runtime": runtime,
             "pin": {k: pin[k] for k in ("sdk", "cli", "protocol")},
-            "policy_roots": [*add_dirs, os.path.join(run_dir, "tmp"), state_path],
+            "policy_roots": [*add_dirs, os.path.join(run_dir, "tmp"), state_path, *([snapshot_root] if isolate_source
+                                                                                    else [])],
             "sandbox": sandbox, "sandbox_read_paths": read_paths, "sandbox_git_grants": grants,
             "concurrent_writers": writers, "warnings": warnings, "session": opts["session"], "session_uuid": sid,
             **conversation}
@@ -1910,11 +1933,13 @@ def prepare_sdk_run(opts, brief, run_id, run_dir, created, sdk, home, sid, cwd, 
 
 def wait_for(run_dirs, seconds):
     """Waits until one of the runs has ended or waits for the caller, and prints its state (the first run's on
-    timeout); with several runs, also `runs`: every run's id and state."""
+    timeout); with several runs, also `runs`: every run's id and state. A run waiting for the caller comes before
+    one that has ended, so repeating a wait on the same ids reaches every waiting run."""
     deadline = time.time() + float(seconds)
     while True:
         states = [current_state(d) for d in run_dirs]
-        ready = next((st for st in states if st["state"] not in WAITABLE), None)
+        ready = next((st for st in states if st["state"] in ACTIVE and st["state"] not in WAITABLE), None) or \
+            next((st for st in states if st["state"] not in WAITABLE), None)
         timed_out = ready is None and time.time() >= deadline
         if ready is not None or timed_out:
             st = ready or states[0]
@@ -1938,17 +1963,21 @@ def exit_for(summary):
 
 
 def cmd_wait(args):
-    """`wait RUN_ID… [SECONDS]`: a last word that is a number and not a run id is the timeout."""
+    """`wait RUN_ID… [SECONDS]`: the last word that is a number and not a run id, in either list, is the timeout."""
     words, seconds = list(args.runs) + list(args.any or []), 100.0
+    for k in range(len(words) - 1, -1, -1):
+        if RUN_ID.fullmatch(words[k]):
+            continue
+        try:
+            seconds = float(words[k])
+        except ValueError:
+            continue
+        del words[k]
+        break
+    if not 0 <= seconds < float("inf"):  # also NaN
+        raise UsageError("wait takes a finite number of seconds, 0 or more")
     if not words:
         raise UsageError("wait needs a run id")
-    if len(words) > 1 and not RUN_ID.fullmatch(words[-1]):
-        try:
-            seconds = float(words[-1])
-        except ValueError:
-            pass
-        else:
-            words.pop()
     dirs = []
     for w in words:
         d = run_path(w)
@@ -1977,10 +2006,11 @@ def cmd_status(args):
     out = []
     for rid in sorted(os.listdir(runs_dir()), reverse=True)[:50] if os.path.isdir(runs_dir()) else []:
         rdir = os.path.join(runs_dir(), rid)
-        meta = read_json(os.path.join(rdir, "run.json")) or {}
-        if "options" not in meta:
+        meta = read_json(os.path.join(rdir, "run.json")) or {} if os.path.isdir(rdir) else {}
+        st = "options" in meta and scan_state(rdir)
+        if not st:
             continue
-        out.append({"run_id": rid, "state": current_state(rdir)["state"], "model": meta["options"].get("model"),
+        out.append({"run_id": rid, "state": st["state"], "model": meta["options"].get("model"),
                     "session": meta.get("session"), "cwd": meta.get("copilot_cwd"),
                     "started": datetime.fromtimestamp(meta["created"]).isoformat(timespec="seconds"),
                     **({"pruned": True} if meta.get("pruned") else {})})
@@ -1988,15 +2018,25 @@ def cmd_status(args):
     return EXIT_OK
 
 
+def scan_state(rdir):
+    """current_state for a listing, or None when gc removed the run meanwhile."""
+    try:
+        return current_state(rdir)
+    except FileNotFoundError:
+        if os.path.isdir(rdir):
+            raise
+        return None
+
+
 def cmd_pending(args):
     """Every open question and approval of the active runs, oldest run first."""
     out = []
     for rid in sorted(os.listdir(runs_dir())) if os.path.isdir(runs_dir()) else []:
         rdir = os.path.join(runs_dir(), rid)
-        if os.path.exists(os.path.join(rdir, "summary.json")):
+        if not os.path.isdir(rdir) or os.path.exists(os.path.join(rdir, "summary.json")):
             continue
-        st = current_state(rdir)
-        if st["state"] not in ("waiting_input", "waiting_approval"):
+        st = scan_state(rdir)
+        if not st or st["state"] not in ("waiting_input", "waiting_approval"):
             continue
         base = {"run_id": rid, "model": st.get("model")}
         q = st.get("question")
@@ -3568,7 +3608,7 @@ def make_parser():
     p.add_argument("--tools", choices=["read", "auto", "edit", "all"])
     # --any marks waiting on several runs (the only mode); it takes words too, so it may stand anywhere among them
     p = sub.add_parser("wait"); p.add_argument("runs", nargs="*", metavar="RUN_ID")
-    p.add_argument("--any", nargs="*", metavar="RUN_ID")
+    p.add_argument("--any", nargs="*", action="extend", metavar="RUN_ID")
     sub.add_parser("pending")
     p = sub.add_parser("result"); p.add_argument("run")
     p = sub.add_parser("status"); p.add_argument("run", nargs="?")

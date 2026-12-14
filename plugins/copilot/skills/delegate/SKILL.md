@@ -27,7 +27,7 @@ copilot-delegate run --model MODEL [options] --session NAME [--prompt-file F]   
 copilot-delegate run ... --wait 100           # block up to 100 s; prints the summary if finished, else exits 124
 copilot-delegate resume RUN_ID [--prompt-file F] [--tools LEVEL] [--timeout S] [--wait S] [--no-followup]
 copilot-delegate wait RUN_ID [SECONDS]        # default 100 s; returns at once on a waiting state
-copilot-delegate wait --any RUN_ID… [SECONDS]  # the first run that ends or waits for you, + `runs` [{run_id, state}]
+copilot-delegate wait --any RUN_ID… [SECONDS]  # a run that waits for you (else the first that ended), + `runs`
 copilot-delegate result RUN_ID                # summary (124 while running or waiting)
 copilot-delegate status [RUN_ID]              # recent runs, or one run with progress, question and approvals (exit 0)
 copilot-delegate tail RUN_ID [--since N] [--wait S]   # the run's events from number N; next N in `next`
@@ -51,7 +51,7 @@ Copilot started are stopped with it (a macOS system binary detached with `nohup 
 |---|---|---|
 | `--model M` | required | Copilot model id (see Models) |
 | `--effort E` | model default | `none minimal low medium high xhigh max`; prefer `xhigh` (see Effort) |
-| `--tools read\|auto\|all` | `auto` | see Choosing limits; a `--session` turn without it keeps the last turn's level. `edit` was removed (exit 3): use `auto` |
+| `--tools read\|auto\|all` | `auto` | see Choosing limits; a `--session` turn without it keeps the last turn's level (not a policy's shell: repeat `--policy read-shell`). `edit` was removed (exit 3): use `auto` |
 | `--allow-shell CMD` | — | with `read`: offer the shell, and run these commands without asking; with `auto`: approve them without the judge. Not valid with `all` |
 | `--deny-shell CMD` | — | refuse these commands at every level, e.g. `'git reset'`, `'rm'` |
 | `--cwd DIR` | current dir | where Copilot works; it reads that repo's `AGENTS.md` and instructions |
@@ -86,17 +86,20 @@ Copilot cannot drive its own run (`copilot-delegate approve` etc. are refused at
 
 - **`read` — answer only, review, research.** Use **`--policy read-shell`** (`--tools read` plus the shell, with
   `tf-readonly` allowed). The run is in the macOS sandbox: no local write succeeds anywhere but its tmp, so it
-  changes no files; the answer is the handoff. Local commands and shell grammar (pipes, loops, `$(…)`, `python3 -c`
-  without network code, …) and `gh`, `aws`, `terraform` and `kubectl` read commands (with the machine's logins: pass
-  `--env AWS_PROFILE`, run `aws sso login` first) run at once; known remote writes (`git push`, `gh pr comment`,
-  `curl -X POST`, `aws … delete-*`, …) are denied; other commands that can reach a remote (`curl`, `ssh`,
-  `git fetch`, secret reads, package installs, `make`, `npm run`, scripts) **come to you** (`waiting_approval`). Add
-  `--allow-shell CMD` for a command of yours that should run without asking. Bare `--tools read` offers no shell.
+  changes no files; the answer is the handoff. Known local commands (coreutils and text tools, `jq`, `rg`, git's
+  local subcommands, shell builtins) in any shell grammar (pipes, loops, `$(…)`), `python3 -c` and `node -e` code
+  that imports only local standard modules, and `gh`, `aws`, `terraform`, `kubectl` and `helm` read commands (with the
+  machine's logins: pass `--env AWS_PROFILE`, run `aws sso login` first) run at once; known remote writes
+  (`git push`, `gh pr comment`, `curl -X POST`, `aws … delete-*`, …) are denied; **every other command comes to you**
+  (`waiting_approval`): `curl`, `ssh`, `git fetch`, `git commit`, deploy CLIs, `aws-vault exec`, secret reads,
+  package installs, `make`, `npm run`, scripts, arguments built at run time (`git "$op"`). Add `--allow-shell CMD`
+  for a command of yours that should run without asking. Bare `--tools read` offers no shell.
   Web fetches are not reviewed. With a shell, the brief starts with a line telling Copilot not to change anything
   remote. Extra read-only paths for the sandbox (default `~/.config/gh`, `~/.aws`) are
   `sandbox_read_paths` in `~/.config/copilot-delegate/config.json`.
   - **Terraform:** use the wrapper `tf-readonly` (on PATH): `tf-readonly fmt [DIR]`, `validate` (only where
-    `terraform init` has run; it exits 2 elsewhere), `version`, `graph`; it refuses everything else. Mention it in
+    `terraform init` has run, `.terraform` or `$TF_DATA_DIR`; it exits 2 elsewhere), `version`, `graph`; it refuses
+    everything else. Mention it in
     the brief.
 - **`auto` (default) — change code with review.** Your `--deny-shell` and `--allow-shell` decide first; then Copilot's judge
   reviews each call, and whatever it does not approve comes to you. There is no built-in remote-write deny here: the
@@ -122,8 +125,9 @@ Copilot cannot drive its own run (`copilot-delegate approve` etc. are refused at
 - `interrupt RUN_ID --prompt-file F` stops the current work and continues with F; without F the run ends `aborted`
   / `interrupted` and `resume` continues it.
 - `wait` and `result` always print `state`; `wait` returns at once (exit 124) when the run waits for you, and
-  `pending` lists what every active run waits for (`{run_id, model, kind, id, tool, command, text, rule_reason,
-  deadline}`):
+  `pending` prints `{"pending": [...]}`, every open call of the active runs, oldest run first: a question
+  `{run_id, model, kind: "question", id, text, choices, rule_reason: null, deadline}`, an approval
+  `{run_id, model, kind: "approval", id, tool, command, target, rule_reason, deadline}`:
   - `waiting_input`: `question {id, text, choices, deadline}` → `answer RUN_ID --text T` or `--choice N` (from 1).
     Unanswered by `--ask-timeout`, Copilot is told to decide itself.
   - `waiting_approval`: `approvals [{id, tool, target, command, stage, rule_reason, judge, agent_id, deadline}]` →
@@ -229,9 +233,10 @@ for m in gpt-6.2-astra gemini-4-neon; do
   case $m in gemini-*) e=high ;; *) e=xhigh ;; esac   # Gemini refuses xhigh
   copilot-delegate run --model $m --effort $e --policy read-shell --subagents off --add-dir /tmp --prompt-file /tmp/brief.md
 done                                  # note each run_id
-copilot-delegate wait --any <id1> <id2> 300   # repeat until every entry in `runs` has ended:
+copilot-delegate wait --any <id1> <id2> 300   # a waiting run comes back before an ended one:
 #   124 + waiting_*: `pending` lists every open call → approve/deny/answer each before its deadline, wait again
-#   0 or 2: that run ended → read its summary, keep waiting on the others; 124 + running: wait again
+#   0 or 2: that run ended → read its summary; wait again on the ids whose `runs` state is not ended yet
+#   124 + running: wait again
 copilot-delegate pending
 
 # A structured review: findings as JSON in `structured`

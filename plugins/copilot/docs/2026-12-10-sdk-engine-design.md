@@ -45,13 +45,15 @@ caller decision is pending the supervisor stays alive.
 
 ## Tool levels and the policy
 
-The level is `--tools` (or the policy's `tools`); without one a run is at `auto`, and a `--session` turn keeps its last
-turn's level. `resume` keeps the run's recorded level. The CLI engine has no `auto`; its default is `all`.
+The level is `--tools` (or the policy's `tools`); without one a run is at `auto`, and a `--session` turn keeps the level
+of the turn it continues, resolved under the session lock (only the level: a `--policy read-shell` turn's shell is not
+carried over). `resume` keeps the run's recorded level. The CLI engine has no `auto`; its default is `all`, and a
+session whose last turn ran at `auto` needs an explicit `--tools` there.
 
 | Level | Mode | Tools | Who decides |
 |---|---|---|---|
-| `read` | `manual` | view, grep, rg, glob, web tools; shell only with `--allow-shell` (`--policy read-shell`); no write tools | The OS sandbox (macOS) makes every local write outside the run's tmp fail, so local commands run; the rules gate only commands that can reach a remote service: known remote mutations are denied, other remote-capable commands go to the caller. Path tools outside the run's roots go to the caller. |
-| `auto` | `assisted` | everything but the always-excluded tools | Rules first (`--deny-shell`, the self-control deny, `--allow-shell`, and file reads inside the run's roots: the cwd, which is the clone with `--isolate`, `--add-dir` directories and the run's own files), then the runtime's judge; only its `approve` runs a call, anything else goes to the caller. |
+| `read` | `manual` | view, grep, rg, glob, web tools; shell only with `--allow-shell` (`--policy read-shell`); no write tools | The OS sandbox (macOS) makes every local write outside the run's tmp fail, so known local commands run; known remote mutations are denied, known remote reads approved, every other command goes to the caller. Path tools outside the run's roots go to the caller. |
+| `auto` | `assisted` | everything but the always-excluded tools | Rules first (`--deny-shell`, the self-control deny, `--allow-shell`, and file reads inside the run's roots: the cwd, the whole clone with `--isolate`, `--add-dir` directories and the run's own files), then the runtime's judge; only its `approve` runs a call, anything else goes to the caller. |
 | `all` | `manual` | everything but the always-excluded tools | Every permission is approved; only `--deny-shell` and the exclusions refuse calls. |
 
 Two places enforce it, with the same parser and decision functions:
@@ -61,23 +63,38 @@ Two places enforce it, with the same parser and decision functions:
 - The permission handler decides each permission request again from the raw command text, never from the
   runtime's `read_only` hints. A disagreement with the hook is a `policy_mismatch` warning.
 
-At `read` a permissive extractor finds every simple command in the shell text: through pipelines, lists, subshells,
-groups, loops, `if`/`case`, functions, `VAR=val` prefixes, redirections, `$(…)`, backticks, `<(…)`, heredocs, and
-what `sh -c`, `eval`, `env`, `timeout`, `xargs`, `find -exec` and the other wrappers run. Each command is classified,
-and the text takes the worst verdict:
+One lexer reads shell text for every level. At `read`, a permissive extractor built on it finds every simple
+command: through pipelines, lists, subshells, groups, loops, `if`/`case` (a case pattern's `)` inside `$(…)` closes
+nothing), functions, `VAR=val` prefixes, redirections, `$(…)`, backticks, `<(…)`, heredocs, and what `sh -c` (after
+its options), `eval`, `trap`, `env` (`-S` asks), `timeout`, `arch`, `xargs` (stdin's words count as arguments
+assembled at run time), `find -exec` and the other wrappers run. Each command is classified, and the text takes the
+worst verdict:
 
-- deny: a known remote mutation (`git push`, `gh pr merge`, `gh api -X POST` or with fields, `aws … delete-*`,
-  `terraform apply`, publishes, `curl -X POST`/`-d`, …), with or without a `--deny-shell` rule;
-- caller: a secret read; a `gh`/`aws`/`terraform`/`kubectl`/`helm` command off the read tables; a git command that
-  reaches a remote (`fetch`, `pull`, `clone`, …) or a risky `-c` key; network, cloud, database, deploy and container
-  tools; package managers beyond their local subcommands; task runners, test tools and scripts (`make`, `npm run`,
-  `pytest`, `./x`, `python3 file.py`); inline interpreter code that names a network or exec facility; a command name
-  assembled at run time; `/dev/tcp`; text that is not shell;
-- approve: everything else, `--allow-shell` matches included (they never approve a secret read or what a wrapper
-  runs).
+- deny: a known remote mutation (`git push`, `gh pr merge`, `gh api -X POST` or with fields, `gh api graphql` with
+  an explicit non-GET method, `aws … delete-*`, `terraform apply`, `kubectl apply` and `helm upgrade` after any
+  global options, publishes, `curl -X POST`/`-d`/`-F`/`--json` in any `--next` transfer, …), with or without a
+  `--deny-shell` rule;
+- approve: a name on the local command list (coreutils and text tools, `jq`, `yq`, `rg`, `tf-readonly`, shell
+  builtins such as `cd`, `export`, `read`, `set`, …; one sorted table, `LOCAL_TOOLS`); a function the text defines; a
+  read on the `gh`, `aws`, `terraform`/`tofu`, `kubectl` and `helm` tables (`kubectl` and `helm` with known read
+  options only); a known local git subcommand; a package manager's local subcommands; inline Python whose every
+  import is a standard module that neither reaches the network nor runs programs or code, with no `exec`, `eval`,
+  `__import__`, `getattr` or `os.system`-like call; inline Node that loads only safe built-in modules and names no
+  `fetch`, `eval` or `Function`; Ruby, Perl or PHP code that only prints; an `--allow-shell` match (never for a known
+  remote write, a secret read or what a wrapper runs);
+- caller: every other name (deploy and forge CLIs, environment runners such as `aws-vault exec` or `mise exec`,
+  network, database and container tools, task runners, scripts); a secret read; any other use of a table tool; a
+  git subcommand that reaches a remote, runs hooks, an editor or a command of its own (`commit`, `rebase`, aliases,
+  …), or a `-c` key outside the output and identity settings; an argument of a table tool assembled at run time
+  (`git "$op"`, globs included); a program fed to a shell or interpreter on stdin that contains an expansion; an
+  assignment to a variable that makes a command load code or run a program (`GIT_*`, `PATH`, a pager other than
+  `cat`, `LD_*`, …); `awk` or `sed` programs that run commands; a command name assembled at run time; `/dev/tcp`;
+  text that is not shell.
 
-At `auto`, only plain shell segments (every word plain, nothing assembled at run time) are approved by an
-`--allow-shell` rule, and each keeps its built-in flag allowlist. Every decision is logged as
+At `auto`, only commands in a closed grammar (simple commands joined by separators, plain words, plain redirections)
+are approved by an `--allow-shell` rule, each with its built-in flag allowlist; a `cd`, `pushd` or `popd` the
+extractor finds outside a tracked `cd P &&` prefix sends the text to the judge. `--deny-shell` matches every command
+the extractor finds (its leading words, tool options skipped) and the raw text. Every decision is logged as
 `copilot_delegate.decision` and summarised in `auto_decisions`; every deny is in `denied`.
 
 ## Caller decisions
@@ -131,7 +148,8 @@ SDK-only options, and a warning on every run.
 
 - macOS only. `read` and `--sandbox` refuse to start where the host sandbox is missing; Linux is a later milestone.
 - `web_fetch` at `read` is not reviewed (accepted caveat). The Keychain stays reachable from sandboxed commands.
-- `--deny-shell` is best effort against words assembled at run time (`g$@it push`) at `all`, and applies to the
+- `--deny-shell` is best effort against words a command builds at run time (`$(printf 'g%s' it) push`) at `all`, and
+  applies to the
   commands the model submits, not the processes they start.
 - At `auto` the judge approves what the brief names: name only what you mean, or use `--deny-shell` for hard limits.
 - The runtime appends its own `GIT_CONFIG_*` entries after ours (same values today); a later runtime could override

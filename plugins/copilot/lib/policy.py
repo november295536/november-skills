@@ -1,11 +1,13 @@
 """Tool-call policy for the SDK engine (plan §4): shell parser, predicates, decision functions, the preToolUse hook,
 the permission handler and pending caller approvals. Stdlib only: never imports the SDK, so it is testable on the
 system Python and the engine's adapters translate SDK objects to and from the plain values used here."""
+import ast
 import asyncio
 import json
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 
@@ -38,9 +40,6 @@ PLAIN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 ALNUM = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
 SEPARATORS = (";", "&&", "||", "|", "&", "\n")
 REDIRECTIONS = ("<", ">", ">>", ">|", "<>", ">&", "<&", "&>", "<<<")
-# Longest first. Everything here that is neither a separator nor a recognised redirection is undecidable.
-OPERATORS = sorted(["&&", "||", ";;&", ";;", ";&", "|&", "&|", "&>>", "&>", ">>|", ">>", ">|", ">&", "<<<", "<<-",
-                    "<<", "<>", "<&", "<(", ">(", ";", "&", "|", "<", ">", "(", ")", "\n"], key=len, reverse=True)
 META = frozenset("|&;<>()\n")
 KEYWORDS = frozenset(["if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until", "do",
                       "done", "in", "function", "coproc", "{", "}", "!", "[[", "]]", "eval", "source", "."])
@@ -117,101 +116,11 @@ class Parse:
         self.text = text
         self.segments = []
         self.undecidable = None
-        self.cd_untracked = False
         self.tracked = False   # a tracked `cd P &&` prefix exists
 
     @property
     def decidable(self):
         return self.undecidable is None
-
-
-def _make_word(parts, home):
-    raw = "".join(s if k == "u" else (f"'{s}'" if k == "s" else f'"{s}"') for k, s in parts)
-    text, plain = [], True
-    for idx, (kind, s) in enumerate(parts):
-        if any(ord(c) > 127 for c in s):
-            plain = False
-        if kind == "s":
-            text.append(s)
-        elif kind == "d":
-            if any(c in s for c in "$`!"):
-                plain = False
-            text.append(s)
-        else:
-            out = []
-            for j, c in enumerate(s):
-                if c == "~":
-                    if idx == 0 and j == 0 and ((len(s) == 1 and len(parts) == 1) or s[1:2] == "/"):
-                        out.append(home)
-                        continue
-                    prev = (("".join(text) + "".join(out))[-1:])
-                    if not prev or prev not in ALNUM:
-                        plain = False
-                elif c not in PLAIN_CHARS:
-                    plain = False
-                out.append(c)
-            text.append("".join(out))
-    bare = all(k == "u" for k, _ in parts)
-    digits = bare and len(parts) == 1 and parts[0][1].isdigit()
-    return Word("".join(text), plain, digits, bare, raw)
-
-
-def lex(command, home):
-    """Tokens: ("w", Word) and ("op", operator, adjacent-to-previous-word). Raises Undecidable."""
-    toks, parts, i, n = [], None, 0, len(command)
-
-    def end():
-        nonlocal parts
-        if parts is not None:
-            toks.append(("w", _make_word(parts, home)))
-            parts = None
-
-    while i < n:
-        c = command[i]
-        if c in " \t":
-            end()
-            i += 1
-            continue
-        if c in META:
-            adj = parts is not None
-            end()
-            op = next(o for o in OPERATORS if command.startswith(o, i))
-            toks.append(("op", op, adj))
-            i += len(op)
-            continue
-        if parts is None:
-            parts = []
-        if c == "\\":
-            raise Undecidable("unquoted backslash")
-        if c == "'":
-            j = command.find("'", i + 1)
-            if j < 0:
-                raise Undecidable("unbalanced quote")
-            parts.append(("s", command[i + 1:j]))
-            i = j + 1
-            continue
-        if c == '"':
-            j, buf = i + 1, []
-            while True:
-                if j >= n:
-                    raise Undecidable("unbalanced quote")
-                ch = command[j]
-                if ch == '"':
-                    break
-                if ch == "\\" and (j + 1 >= n or command[j + 1] in '$`"\\\n'):
-                    raise Undecidable("backslash escape inside double quotes")
-                buf.append(ch)
-                j += 1
-            parts.append(("d", "".join(buf)))
-            i = j + 1
-            continue
-        if parts and parts[-1][0] == "u":
-            parts[-1] = ("u", parts[-1][1] + c)
-        else:
-            parts.append(("u", c))
-        i += 1
-    end()
-    return toks
 
 
 # Multi-word tools: options allowed before or between the subcommand words (plan §4 item 7).
@@ -379,10 +288,15 @@ def parse_shell(command, home):
     """Plan §4 shell parser. Anything not explicitly recognised makes the command undecidable."""
     p = Parse(command)
     try:
-        toks = lex(command, home)
+        lx = _Lexer(command, home)
+        raw = lx.tokens(0, False)[0]
     except Undecidable as e:
         p.undecidable = str(e)
         return p
+    if lx.odd:
+        p.undecidable = lx.odd
+        return p
+    toks = [("w", x[3]) if x[0] == "w" else ("op", "<<", x[2]) if x[0] == "here" else x for x in raw]
     p.segments, why = _segments(toks)
     if why:
         p.undecidable = why
@@ -999,22 +913,17 @@ def raw_hit(command, tokens):
     return _subsequence(_raw_words(command, False), tokens) or _subsequence(_raw_words(command, True), tokens)
 
 
-def _parsed_hit(parse, tokens):
-    for seg in parse.segments:
-        if seg.argv and [w.casefold() for w in seg.norm[:len(tokens)]] == tokens:
-            return True
-    return False
-
-
 # --- the read level: a permissive extractor and which commands can reach a remote service ---------------------------
 
 class Cmd:
     """One simple command: `argv` with quoting removed; `dyn[k]` when word k is assembled at run time (an expansion,
-    a substitution or a glob); `targets` its redirection targets; `stdin` its heredocs and here-strings."""
-    __slots__ = ("argv", "dyn", "targets", "stdin")
+    a substitution or a glob); `targets` its redirection targets; `stdin` its heredocs and here-strings; `assigns`
+    the assignments before it (a command of assignments only has an empty argv)."""
+    __slots__ = ("argv", "dyn", "targets", "stdin", "assigns")
 
-    def __init__(self, argv, dyn, targets=(), stdin=()):
+    def __init__(self, argv, dyn, targets=(), stdin=(), assigns=()):
         self.argv, self.dyn, self.targets, self.stdin = list(argv), list(dyn), list(targets), list(stdin)
+        self.assigns = list(assigns)
 
     def __repr__(self):
         return f"Cmd({self.argv!r})"
@@ -1025,44 +934,55 @@ X_OPS = sorted(["&&", "||", ";;&", ";;", ";&", "|&", "&>>", "&>", ">>", ">|", ">
 X_REDIRS = frozenset(["&>>", "&>", ">>", ">|", ">&", "<<<", "<>", "<&", "<", ">"])
 X_RESERVED = frozenset(["if", "then", "else", "elif", "fi", "do", "done", "while", "until", "{", "}", "!", "coproc"])
 X_CASE_ENDS = frozenset([";;", ";&", ";;&"])
+X_CMD_START = frozenset(["then", "do", "else", "elif", "if", "while", "until", "{", "!", "time"])
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=")
 
 
 class _Lexer:
-    """Shell tokens: ("w", text, dyn), ("op", op, adjacent to the previous word), ("here", holder). Every command
-    substitution body (also inside heredocs) is lexed too and kept in `subs`."""
+    """Shell tokens: ("w", text, dyn, Word), ("op", op, adjacent to the previous word), ("here", holder). Every
+    command substitution body (also inside heredocs) is lexed too and kept in `subs`. `odd` names text the closed
+    grammar refuses although the shell reads it (a comment, a line continuation). A leading `~` expands to `home`."""
 
-    def __init__(self, text):
-        self.t, self.n, self.subs, self.case = text, len(text), [], False
+    def __init__(self, text, home=None):
+        self.t, self.n, self.subs, self.home, self.odd = text, len(text), [], home, None
 
     def tokens(self, i, stop):
         t, n, toks, depth, pending, last = self.t, self.n, [], 0, [], -1
+        case = []  # per open case: subject, in, pattern or body; a pattern's ")" closes nothing
         while i < n:
             c = t[i]
             if c in " \t":
                 i += 1
             elif t.startswith("\\\n", i):
-                i += 2
+                self.odd, i = self.odd or "a line continuation", i + 2
             elif c == "#":
+                self.odd = self.odd or "a comment"
                 j = t.find("\n", i)
                 i = n if j < 0 else j
+            elif case and case[-1] == "pattern" and c in "()":
+                if c == ")":
+                    case[-1] = "body"
+                toks.append(("op", c, False))
+                i += 1
             elif c == ")" and stop and depth == 0:
                 return toks, i + 1
             elif t.startswith("((", i) and self._arith(i + 2) is not None:
                 i = self._arith(i + 2, True)
-                toks.append(("w", "((", False))
+                toks.append(("w", "((", False, Word("((", False, False, False, None)))
             elif c in "<>" and t.startswith("(", i + 1):
                 i = self._subst(i + 2)
-                toks.append(("w", c + "()", True))
+                toks.append(("w", c + "()", True, Word(c + "()", False, False, False, None)))
             elif c in META:
                 op = next(o for o in X_OPS if t.startswith(o, i))
                 adj, i = last == i, i + len(op)
                 depth += {"(": 1, ")": -1}.get(op, 0)
+                if op in X_CASE_ENDS and case and case[-1] == "body":
+                    case[-1] = "pattern"
                 if op in ("<<", "<<-"):
                     while i < n and t[i] in " \t":
                         i += 1
-                    i, delim, _, quoted = self._word(i)
-                    holder = {"body": "", "expand": not quoted}
+                    i, delim, _, quoted, _ = self._word(i)
+                    holder = {"body": "", "expand": not quoted, "dyn": False}
                     pending.append((delim, op == "<<-", holder))
                     toks.append(("here", holder, adj))
                     continue
@@ -1071,14 +991,26 @@ class _Lexer:
                     pending = []
                 toks.append(("op", op, adj))
             else:
-                i, word, dyn, _ = self._word(i)
-                if word in ("case", "esac"):
-                    self.case = True
-                toks.append(("w", word, dyn))
+                prev = toks[-1] if toks else None
+                at_cmd = prev is None or (prev[0] == "op" and prev[1] not in X_REDIRS) or \
+                    (prev[0] == "w" and prev[1] in X_CMD_START)
+                i, word, dyn, quoted, w = self._word(i)
+                if case and case[-1] == "subject":
+                    case[-1] = "in"
+                elif case and case[-1] == "in":
+                    case[-1] = "pattern" if word == "in" else "in"
+                elif case and case[-1] == "pattern":
+                    if word == "esac":
+                        case.pop()
+                elif word == "case" and at_cmd and not quoted:
+                    case.append("subject")
+                elif word == "esac" and at_cmd and case:
+                    case.pop()
+                toks.append(("w", word, dyn, w))
                 last = i
         if stop:
             raise Undecidable("unbalanced $(")
-        if depth > 0 and not self.case:
+        if depth > 0:
             raise Undecidable("unbalanced (")
         return toks, n
 
@@ -1096,17 +1028,20 @@ class _Lexer:
             holder["body"] = "\n".join(lines)
             if holder["expand"]:
                 sub = _Lexer(holder["body"])
-                sub._dquote(0, False)
+                holder["dyn"] = sub._dquote(0, False)[2]
                 self.subs += sub.subs
         return min(i, n)
 
     def _word(self, i):
-        t, n, out, unq, dyn, quoted = self.t, self.n, [], [], False, False
+        """(end, text, dynamic, quoted, Word). The Word's `plain` is the closed grammar's: only PLAIN_CHARS unquoted,
+        no expansion, escape or non-ASCII character anywhere."""
+        t, n, out, unq, dyn, quoted, plain, start = self.t, self.n, [], [], False, False, True, i
         while i < n:
             c = t[i]
             if c in " \t" or c in META:
                 break
             if c == "\\":
+                plain = False
                 if t.startswith("\\\n", i):
                     i += 2
                     continue
@@ -1119,22 +1054,34 @@ class _Lexer:
                 out.append(t[i + 1:j])
                 quoted, i = True, j + 1
             elif c == '"':
-                i, s, d = self._dquote(i + 1, True)
+                j, s, d = self._dquote(i + 1, True)
+                raw = t[i + 1:j - 1]
+                if re.search(r'[$`!]|\\([$`"\\\n]|$)', raw):
+                    plain = False
                 out.append(s)
-                quoted, dyn = True, dyn or d
+                quoted, dyn, i = True, dyn or d, j
             elif c == "`":
-                i, dyn = self._backtick(i + 1), True
+                i, dyn, plain = self._backtick(i + 1), True, False
             elif c == "$":
                 i, d, s = self._dollar(i)
                 out.append(s)
-                dyn = dyn or d
+                dyn, plain = dyn or d, False
+            elif c == "~" and i == start and (i + 1 >= n or t[i + 1] in "/ \t" or t[i + 1] in META):
+                out.append(self.home or "~")
+                i += 1
             else:
+                if c not in PLAIN_CHARS and not (c == "~" and "".join(out)[-1:] in ALNUM):
+                    plain = False
                 out.append(c)
                 unq.append(c)
                 i += 1
-        u = "".join(unq)
-        glob = bool(re.search(r"[*?]|\[.*\]|\{.*(,|\.\.).*\}", u))
-        return i, "".join(out), dyn or glob, quoted
+        text = "".join(out)
+        if any(ord(ch) > 127 for ch in t[start:i]):
+            plain = False
+        glob = bool(re.search(r"[*?]|\[.*\]|\{.*(,|\.\.).*\}", "".join(unq)))
+        bare = not quoted and plain
+        return i, text, dyn or glob, quoted, Word(text, plain, bare and text.isdigit(), not quoted,
+                                                 t[start:i] if not quoted else None)
 
     def _dquote(self, i, closing):
         t, n, out, dyn = self.t, self.n, [], False
@@ -1253,16 +1200,16 @@ class _Lexer:
         raise Undecidable("unbalanced backquote")
 
 
-def _group(toks):
+def _group(toks, funcs=None):
     """Simple commands of a token list: reserved words, for/select word lists, case subjects and patterns,
-    assignments before the command and function definitions are left out."""
-    cmds, words, dyns, targets, stdin = [], [], [], [], []
+    assignments before the command and function definitions are left out (the names defined go to `funcs`)."""
+    cmds, words, dyns, targets, stdin, assigns = [], [], [], [], [], []
     mode, cases, k = None, 0, 0
 
     def flush():
-        if words:
-            cmds.append(Cmd(words, dyns, targets, stdin))
-        for x in (words, dyns, targets, stdin):
+        if words or assigns:
+            cmds.append(Cmd(words, dyns, targets, stdin, assigns))
+        for x in (words, dyns, targets, stdin, assigns):
             x.clear()
 
     while k < len(toks):
@@ -1297,9 +1244,21 @@ def _group(toks):
                     cases -= 1
                     continue
                 if text == "function":
+                    if funcs is not None and k < len(toks) and toks[k][0] == "w":
+                        funcs.add(toks[k][1])
                     k += 1
                     continue
-                if text in X_RESERVED or ASSIGNMENT.match(text):
+                if text in X_RESERVED:
+                    continue
+                if ASSIGNMENT.match(text):
+                    dyn = tok[2]
+                    if text.endswith("=") and k < len(toks) and toks[k][:2] == ("op", "("):
+                        while k < len(toks) and toks[k][:2] != ("op", ")"):  # an array's elements
+                            dyn = dyn or (toks[k][0] == "w" and toks[k][2])
+                            k += 1
+                        k += 1
+                        text += "(…)"
+                    assigns.append((text, dyn))
                     continue
                 if text == "[[":
                     while k < len(toks) and not (toks[k][0] == "w" and toks[k][1] == "]]"):
@@ -1319,10 +1278,12 @@ def _group(toks):
                 raise Undecidable("redirection without a target")
             targets.append(toks[k][1])
             if op == "<<<":
-                stdin.append({"body": toks[k][1], "expand": False})
+                stdin.append({"body": toks[k][1], "expand": False, "dyn": toks[k][2]})
             k += 1
             continue
         if op == "(" and len(words) == 1 and k < len(toks) and toks[k][:2] == ("op", ")"):
+            if funcs is not None:
+                funcs.add(words[0])
             words.clear()
             dyns.clear()
             k += 1
@@ -1334,31 +1295,35 @@ def _group(toks):
     return cmds
 
 
-def extract(text):
-    """Every simple command `text` runs as written: also inside substitutions and heredocs. Raises Undecidable on
-    text that is not shell (unbalanced quotes or substitutions)."""
-    lx = _Lexer(text)
+def extract(text, home=None, funcs=None):
+    """Every simple command `text` runs as written: also inside substitutions and heredocs; the functions it
+    defines go to `funcs`. Raises Undecidable on text that is not shell (unbalanced quotes or substitutions)."""
+    lx = _Lexer(text, home)
     toks = lx.tokens(0, False)[0]
-    cmds = _group(toks)
+    cmds = _group(toks, funcs)
     for sub in lx.subs:
-        cmds += _group(sub)
+        cmds += _group(sub, funcs)
     return cmds
 
 
-# Commands that reach the network, a cloud, a database or a deployment, or hand out secrets.
-REMOTE_TOOLS = frozenset("""curl wget http https xh xhs aria2c ssh scp sftp rsync nc ncat netcat socat telnet ftp tftp
-    lftp ping dig nslookup host whois traceroute mtr nmap gcloud gsutil bq az pulumi doctl flyctl fly vercel netlify
-    heroku firebase wrangler railway supabase eksctl psql pg_dump mysql mysqldump mariadb redis-cli mongosh mongo
-    mongodump sqlcmd sqlplus clickhouse-client cqlsh docker docker-compose podman nerdctl colima minikube ngrok
-    cloudflared tailscale security vault op sops osascript open copilot copilot-delegate claude codex gemini
-    aider""".split())
-# Task runners and test tools: they run project scripts the policy cannot see.
-SCRIPT_TOOLS = frozenset("""make gmake just task rake ninja pytest py.test tox nox jest vitest mocha ava gradle gradlew
-    mvn mvnw ant bazel bazelisk sbt meson ctest scons invoke fab nx turbo lerna playwright cypress phpunit rspec npx
-    pnpx bunx bun deno poetry pipx composer bundle conda mamba source .""".split())
-# Commands that run another command in a syntax of their own.
-RUNNER_TOOLS = frozenset("""flock caffeinate ionice taskset chrt unbuffer doas strace ltrace dtruss nsenter chpst sg
-    script valgrind hyperfine entr watchexec parallel firejail systemd-run pkexec expect gdb lldb""".split())
+# Local commands read approves by name: none runs another program or reaches a remote service, and local writes are
+# the sandbox's. A name that is neither here nor decided by a table below goes to the caller.
+LOCAL_TOOLS = frozenset("""
+    (( : [ [[ base64 basename break bunzip2 bzcat bzip2 cat cd chmod cksum cmp column comm continue cp csplit cut date
+    declare df diff diff3 dirname dirs du echo egrep exit expand export expr false fd fgrep file fmt fold getconf
+    getopts grep groups gunzip gzip head hexdump iconv id jobs join jq let ln local locale ls mapfile md5 md5sum mkdir
+    mktemp mv nl nproc numfmt od paste popd pr print printenv printf ps pushd pwd read readarray readlink readonly
+    realpath return rev rg rm rmdir sed seq set sha1sum sha256sum sha512sum shasum shift shopt shuf sleep sort split
+    stat strings sum sw_vers tac tail tee test tf-readonly times touch tr tree true truncate tsort tty type typeset
+    ulimit umask uname unexpand uniq unset unxz unzip uptime wait wc whence which whoami xxd xz xzcat yes yq zcat
+    awk gawk mawk nawk""".split())
+# Variables that make a command load code or run another program, or point git, a pager or a loader elsewhere.
+RISKY_ENV = re.compile(r"GIT_\w*|\w*PAGER|EDITOR|VISUAL|\w*BROWSER|PATH|LD_\w+|DYLD_\w+|BASH_ENV|ENV|PROMPT_COMMAND"
+                       r"|PS4|SHELLOPTS|BASHOPTS|ZDOTDIR|HOME|XDG_CONFIG_HOME|NODE_OPTIONS|PYTHON\w*|RUBYOPT|RUBYLIB"
+                       r"|PERL5OPT|PERL5LIB|PERLLIB|LESSOPEN|LESSCLOSE|KUBECONFIG|AWS_CONFIG_FILE|\w*_EXTERNAL_DIFF")
+SAFE_PAGERS = frozenset(["", "cat"])
+ASSIGNING = frozenset(["export", "declare", "typeset", "readonly", "local", "read", "printf", "mapfile", "readarray",
+                       "unset", "let", "getopts"])
 PACKAGE_LOCAL = {
     "npm": {"ls", "list", "ll", "la", "why", "explain", "root", "prefix", "help", "--version", "-v"},
     "pnpm": {"ls", "list", "why", "root", "help", "--version", "-v"},
@@ -1371,30 +1336,98 @@ PACKAGE_LOCAL = {
     "go": {"version", "env", "help", "fmt"},
 }
 PACKAGE_LOCAL["pip3"] = PACKAGE_LOCAL["pip"]
+# Tools the tables below decide: an argument assembled at run time may be a subcommand or an option, so it asks.
+TABLE_TOOLS = frozenset(["git", "gh", "aws", "terraform", "tofu", "kubectl", "helm", *PACKAGE_LOCAL])
 GIT_GLOBAL_VALUES = frozenset(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path",
                                "--super-prefix", "--attr-source"])
 GIT_REMOTE_WRITES = frozenset(["push", "send-email", "send-pack", "http-push", "imap-send"])
 GIT_NETWORK = frozenset(["fetch", "pull", "clone", "ls-remote", "fetch-pack", "request-pull", "svn", "p4", "lfs",
                          "credential", "daemon", "instaweb"])
 GIT_NETWORK_SUB = {"remote": {"update", "show", "prune"}, "submodule": {"update", "foreach", "sync"}}
-GIT_RISKY_CONFIG = re.compile(r"(?i)(alias\.|sshcommand|gitproxy|credential|^url\.|^http\.|^remote\.|^protocol\.)")
-KUBECTL_READS = frozenset(["get", "describe", "logs", "top", "version", "api-resources", "api-versions", "explain"])
+# Subcommands that run neither hooks, an editor, a merge tool nor a command of their own; anything else (aliases
+# and git-* programs included) asks.
+GIT_LOCAL = frozenset("""add annotate apply archive blame branch bundle cat-file check-attr check-ignore check-mailmap
+    check-ref-format cherry clean config count-objects describe diff diff-files diff-index diff-tree fast-export
+    for-each-ref fsck
+    get-tar-commit-id grep hash-object init log ls-files ls-tree merge-base merge-file merge-tree mailinfo mailsplit
+    mktag mktree mv name-rev pack-refs prune range-diff read-tree reflog remote rerere reset restore rev-list
+    rev-parse rm shortlog show show-branch show-ref sparse-checkout stash status stripspace submodule symbolic-ref tag
+    unpack-file update-index update-ref var verify-commit verify-pack verify-tag version whatchanged write-tree
+    format-patch""".split())
+# `git -c` keys that change only output or identity.
+GIT_SAFE_CONFIG = re.compile(r"(?i)(color|advice|log|status|column|i18n|grep|blame|user)\.[\w.-]+|core\.(quotepath"
+                             r"|abbrev|autocrlf|safecrlf|filemode|ignorecase|precomposeunicode)|safe\.directory"
+                             r"|init\.defaultbranch|diff\.(renames|algorithm|noprefix|mnemonicprefix|relative|context"
+                             r"|interhunkcontext|indentheuristic|colormoved\w*)|merge\.conflictstyle|pull\.rebase"
+                             r"|protocol\.version|gc\.auto|maintenance\.auto")
+KUBECTL_GLOBALS = ("-n= --namespace= --context= --cluster= --user= --request-timeout= -v= --v= --match-server-version "
+                   "--warnings-as-errors --disable-compression")
+# Global options that change which server is reached, with which credentials, or that run a kubeconfig's plugins.
+KUBECTL_GLOBALS_CALLER = ("--kubeconfig= -s= --server= --token= --as= --as-group= --as-uid= --certificate-authority= "
+                          "--client-certificate= --client-key= --insecure-skip-tls-verify --tls-server-name= "
+                          "--username= --password= --cache-dir= --profile= --profile-output=")
+KUBECTL_GLOBAL_VALUES = frozenset(t[:-1] for t in (KUBECTL_GLOBALS + " " + KUBECTL_GLOBALS_CALLER).split()
+                                  if t.endswith("="))
+_KGET = "-o= --output= -A --all-namespaces -l= --selector= --field-selector= --chunk-size="
+KUBECTL_READS = {
+    "get": _KGET + " --show-labels --sort-by= --no-headers -L= --label-columns= --ignore-not-found --show-kind -w "
+                   "--watch --watch-only --output-watch-events --server-print --subresource=",
+    "describe": "-A --all-namespaces -l= --selector= --show-events --chunk-size=",
+    "logs": "-c= --container= -f --follow --tail= --since= --since-time= --timestamps -p --previous --all-containers "
+            "--prefix -l= --selector= --limit-bytes= --ignore-errors --pod-running-timeout= --max-log-requests=",
+    "top": "-A --all-namespaces -l= --selector= --containers --sort-by= --no-headers --use-protocol-buffers --sum",
+    "version": "-o= --output= --client",
+    "api-resources": "-o= --output= --namespaced --api-group= --verbs= --sort-by= --no-headers --cached",
+    "api-versions": "",
+    "explain": "-o= --output= --recursive --api-version=",
+}
+HELM_GLOBALS = ("-n= --namespace= --kube-context= --debug --burst-limit= --qps= --registry-config= "
+                "--repository-config= --repository-cache= --content-cache= --color= --colour=")
+HELM_GLOBALS_CALLER = ("--kubeconfig= --kube-apiserver= --kube-token= --kube-as-user= --kube-as-group= --kube-ca-file= "
+                       "--kube-insecure-skip-tls-verify --kube-tls-server-name=")
+HELM_GLOBAL_VALUES = frozenset(t[:-1] for t in (HELM_GLOBALS + " " + HELM_GLOBALS_CALLER).split() if t.endswith("="))
 HELM_READS = frozenset(["list", "ls", "status", "history", "version", "show", "inspect", "search", "template", "lint",
                         "env"])
+# The read subcommands' options that neither run a program (--post-renderer), fetch a chart (--repo) nor carry
+# credentials.
+HELM_READ_FLAGS = ("-a --all -A --all-namespaces -d --date -r --reverse -m= --max= --offset= -f= --filter= -q --short "
+                   "--deployed --failed --pending --superseded --uninstalled --uninstalling --time-format= "
+                   "--no-headers -o= --output= --revision= --show-desc --show-resources --version= --devel --regexp "
+                   "--max-col-width= --fail-on-no-result --list-repo-url -s= --set= --set-string= --set-file= "
+                   "--set-json= --set-literal= --values= --include-crds --skip-crds --skip-tests --kube-version= "
+                   "--api-versions= --release-name --name-template= --show-only= --is-upgrade --no-hooks --strict "
+                   "--with-subcharts --quiet --client --skip-schema-validation --disable-openapi-validation "
+                   "--generate-name -g --description= --output-dir= --template=")
 HELM_WRITES = frozenset(["install", "upgrade", "uninstall", "delete", "del", "un", "rollback", "push"])
-HELM_GLOBAL_VALUES = frozenset(["-n", "--namespace", "--kube-context", "--kubeconfig", "--repository-config",
-                                "--registry-config", "--repository-cache"])
 HTTP_READ_METHODS = frozenset(["GET", "HEAD"])
 CURL_VALUE_SHORT = frozenset("AbcCDeEHKmoPQrtuUwxyYz")
 HTTPIE_DATA = re.compile(r"[^=:@]*(:=@|:=|=@|@|=(?!=))")
 PYTHON = re.compile(r"python(\d+(\.\d+)*)?|pypy\d*")
+PYTHON_LOCAL_MODULES = frozenset(["json.tool", "tokenize", "ast", "dis", "py_compile", "tabnanny"])
+# Standard modules inline Python may not import: they reach the network, run programs or code, or load native code.
+PYTHON_DENIED = frozenset("""socket ssl http urllib ftplib smtplib imaplib poplib xmlrpc asyncio subprocess
+    multiprocessing ctypes pty telnetlib nntplib socketserver wsgiref smtpd webbrowser antigravity runpy code codeop
+    pdb pydoc timeit cProfile profile trace doctest unittest importlib pkgutil zipimport builtins posix nt pickle
+    marshal shelve operator ensurepip venv""".split()) | {"logging.handlers", "logging.config"}
+PYTHON_DENIED_CALLS = frozenset(["__import__", "exec", "eval", "compile", "getattr", "globals", "vars", "breakpoint",
+                                 "__builtins__"])
+PYTHON_OS_RUN = re.compile(r"system|popen|exec\w*|spawn\w*|posix_spawn\w*|fork\w*|startfile")
+NODE_BUILTINS = frozenset("""assert assert/strict buffer console constants crypto diagnostics_channel events fs
+    fs/promises os path path/posix path/win32 perf_hooks process punycode querystring readline readline/promises
+    stream stream/promises string_decoder timers timers/promises tty url util util/types zlib""".split())
+NODE_CODE_RISK = re.compile(r"\bfetch\b|\beval\b|\bFunction\b|\bconstructor\b|\bWebSocket\b|\bXMLHttpRequest\b"
+                            r"|\bEventSource\b|process\s*\.\s*(binding|_linkedBinding|dlopen|mainModule)"
+                            r"|\brequire\b(?!\s*\(\s*['\"])|\bimport\s*\((?!\s*['\"])")
+NODE_SAFE_FLAGS = frozenset(["--no-warnings", "--no-deprecation", "--trace-warnings", "--enable-source-maps",
+                             "--input-type=module", "--input-type=commonjs"])
+# A Ruby, Perl or PHP program that only prints a literal (or each input line).
+PRINT_ONLY = re.compile(r"\s*(print|puts|say|echo|printf|p)\s*\(?\s*(\$_|\"([^\"$@`\\{}#]|\\[nt])*\"|'[^'\\]*'|\d+)?"
+                        r"\s*\)?\s*;?\s*")
 CODE_FLAGS = {"python": ("-c",), "node": ("-e", "--eval", "-p", "--print"), "ruby": ("-e",), "perl": ("-e", "-E"),
               "php": ("-r",)}
-PYTHON_LOCAL_MODULES = frozenset(["json.tool", "tokenize", "ast", "dis", "py_compile", "tabnanny"])
-INLINE_REMOTE = re.compile(r"urllib|http\.client|\bhttps?\b|\bsocket\b|\brequests\b|\bhttpx\b|boto3|botocore|subprocess"
-                           r"|os\.system|os\.popen|os\.exec|os\.spawn|\bpty\b|ctypes|importlib|fetch\(|\bnet\.|['\"]net['\"]"
-                           r"|dgram|child_process|\bexec\(|\beval\(|__import__|\bsystem\b|Net::|open-uri|IO::Socket|LWP"
-                           r"|`|\bqx\b|%x")
+VERSION_FLAGS = {"python": ("--version", "-V", "-VV", "--help", "-h"), "node": ("--version", "-v", "--help", "-h"),
+                 "ruby": ("--version", "-v", "--help", "-h"), "perl": ("--version", "-v", "-V", "-h"),
+                 "php": ("--version", "-v", "--help", "-h")}
 SHELLS = frozenset(["sh", "bash", "zsh", "dash", "ksh"])
 WRAPPERS = {  # options that take a value, then the command (timeout: also its duration)
     "env": {"-u", "--unset", "-C", "--chdir", "-P"},
@@ -1404,9 +1437,11 @@ WRAPPERS = {  # options that take a value, then the command (timeout: also its d
     "nohup": set(), "time": set(), "builtin": set(), "command": set(), "setsid": set(),
     "exec": {"-a"},
     "stdbuf": {"-i", "-o", "-e"},
-    "xargs": {"-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a", "-R", "-S", "--max-args", "--max-procs",
+    "arch": {"-arch", "-e", "-d"},
+    "xargs": {"-I", "-J", "-L", "-n", "-P", "-s", "-d", "-E", "-a", "-R", "-S", "--max-args", "--max-procs",
               "--max-lines", "--delimiter", "--arg-file", "--eof", "--replace", "--max-chars"},
 }
+XARGS_REPLACE = frozenset(["-I", "-J", "--replace", "-i"])
 
 
 def _worst(decisions, reason):
@@ -1417,38 +1452,63 @@ def _worst(decisions, reason):
     return Decision("approve", reason)
 
 
+def _curl_write(args):
+    """The first transfer (curl separates them with --next) that sends a body or a method other than GET/HEAD."""
+    group = []
+    for a in args + ["--next"]:
+        if a not in ("--next", "-:"):
+            group.append(a)
+            continue
+        why = _curl_transfer(group)
+        if why:
+            return why
+        group = []
+    return None
+
+
+def _curl_transfer(args):
+    get, why = False, None
+    for k, a in enumerate(args):
+        nxt = args[k + 1] if k + 1 < len(args) else ""
+        flag, eq, val = a.partition("=")
+        if a in ("-G", "--get"):
+            get = True
+        elif flag == "--request" or flag == "-X":
+            method = val if eq and flag == "--request" else nxt
+            if method.upper() not in HTTP_READ_METHODS:
+                return f"curl --request {method}"
+        elif flag in ("--form", "--form-string", "--json"):
+            return f"curl {flag}"  # -G turns only --data into a query
+        elif flag.startswith("--data"):
+            why = why or f"curl {flag}"
+        elif flag == "--upload-file":
+            return "curl --upload-file"
+        elif a.startswith("-") and not a.startswith("--"):
+            for j, ch in enumerate(a[1:], 1):
+                if ch == "G":
+                    get = True
+                    continue
+                if ch == "X":
+                    method = a[j + 1:] or nxt
+                    if method.upper() not in HTTP_READ_METHODS:
+                        return f"curl -X {method}"
+                    break
+                if ch == "T":
+                    return "curl -T"
+                if ch == "F":
+                    return "curl -F"
+                if ch == "d":
+                    why = why or "curl -d"
+                    break
+                if ch in CURL_VALUE_SHORT:
+                    break
+    return None if get else why
+
+
 def _http_write(name, args):
     """A curl, wget or HTTPie call that sends a body or a method other than GET/HEAD, else None."""
     if name == "curl":
-        get, why = False, None
-        for k, a in enumerate(args):
-            nxt = args[k + 1] if k + 1 < len(args) else ""
-            flag, eq, val = a.partition("=")
-            if a in ("-G", "--get"):
-                get = True
-            elif flag == "--request" or flag == "-X":
-                method = val if eq and flag == "--request" else nxt
-                if method.upper() not in HTTP_READ_METHODS:
-                    return f"curl --request {method}"
-            elif flag.startswith("--data") or flag in ("--form", "--form-string", "--json"):
-                why = why or f"curl {flag}"
-            elif flag == "--upload-file":
-                return "curl --upload-file"
-            elif a.startswith("-") and not a.startswith("--"):
-                for j, ch in enumerate(a[1:], 1):
-                    if ch == "X":
-                        method = a[j + 1:] or nxt
-                        if method.upper() not in HTTP_READ_METHODS:
-                            return f"curl -X {method}"
-                        break
-                    if ch == "T":
-                        return "curl -T"
-                    if ch in "dF":
-                        why = why or f"curl -{ch}"
-                        break
-                    if ch in CURL_VALUE_SHORT:
-                        break
-        return None if get else why
+        return _curl_write(args)
     if name == "wget":
         for k, a in enumerate(args):
             flag, eq, val = a.partition("=")
@@ -1471,9 +1531,73 @@ def _http_write(name, args):
     return None
 
 
-def _inline_code(name, code):
-    m = INLINE_REMOTE.search(code)
-    return f"{name} inline code uses {m.group(0)}" if m else None
+def _python_code(code):
+    """Why inline Python goes to the caller, or None: every import a standard module that neither reaches the
+    network nor runs programs or code, and no call that runs a program or code."""
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return "Python code that does not parse here"
+    os_names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if isinstance(node, ast.ImportFrom):
+                if node.level or not node.module:
+                    return "a relative import"
+                mods = [node.module]
+                if node.module in ("os", "posix") and any(PYTHON_OS_RUN.fullmatch(a.name) or a.name == "*"
+                                                         for a in node.names):
+                    return f"from {node.module} import a function that runs programs"
+            else:
+                mods = [a.name for a in node.names]
+                os_names |= {a.asname or a.name for a in node.names if a.name == "os"}
+            for mod in mods:
+                top = mod.partition(".")[0]
+                if mod == "__future__":
+                    continue
+                if top not in sys.stdlib_module_names or top.startswith("_") or top in PYTHON_DENIED or \
+                        any(mod == d or mod.startswith(d + ".") for d in PYTHON_DENIED):
+                    return f"imports {mod}"
+        elif isinstance(node, ast.Name) and node.id in PYTHON_DENIED_CALLS:
+            return f"uses {node.id}"
+        elif isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
+            return f"uses .{node.attr}"
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in os_names and \
+                PYTHON_OS_RUN.fullmatch(node.attr):
+            return f"uses os.{node.attr}"
+    return None
+
+
+def _node_code(code):
+    if NODE_CODE_RISK.search(code):
+        return f"uses {NODE_CODE_RISK.search(code).group(0)}"
+    for m in re.finditer(r"\brequire\s*\(\s*['\"]([^'\"]*)['\"]|\bimport\s*\(\s*['\"]([^'\"]*)['\"]"
+                         r"|\bimport\b[^'\"`;]*?['\"]([^'\"]*)['\"]", code):
+        mod = next(g for g in m.groups() if g is not None)
+        mod = mod[5:] if mod.startswith("node:") else mod
+        if mod not in NODE_BUILTINS:
+            return f"loads {mod}"
+    return None
+
+
+def _code_check(kind, code):
+    """Why inline code goes to the caller, or None."""
+    if kind == "python":
+        why = _python_code(code)
+    elif kind == "node":
+        why = _node_code(code)
+    else:
+        why = None if PRINT_ONLY.fullmatch(code) else "code other than a print"
+    return why and f"{kind} inline code: {why}"
+
+
+def _risky_assignment(name, value):
+    if not RISKY_ENV.fullmatch(name):
+        return None
+    if name.endswith("PAGER") and value in SAFE_PAGERS:
+        return None
+    return f"sets {name}"
 
 
 def _after_options(args, values):
@@ -1490,23 +1614,52 @@ def _after_options(args, values):
 
 
 def _git_head(args):
-    """(subcommand, its arguments, the -c / --config-env values) of git's argv after the name."""
-    k, configs = 0, []
+    """(subcommand, its arguments, the -c / --config-env values, an option that asks) of git's argv after the
+    name."""
+    k, configs, why = 0, [], None
     while k < len(args) and args[k].startswith("-"):
         a = args[k]
         if a in ("-c", "--config-env"):
             configs.append(args[k + 1] if k + 1 < len(args) else "")
         elif a.startswith("--config-env="):
             configs.append(a.partition("=")[2])
+        elif a.startswith("-c"):
+            configs.append(a[2:])
+        elif a.startswith("--exec-path="):
+            why = "git --exec-path runs git programs from another directory"
         k += 2 if a in GIT_GLOBAL_VALUES else 1
-    return (args[k] if k < len(args) else None), args[k + 1:], configs
+    return (args[k] if k < len(args) else None), args[k + 1:], configs, why
 
 
-def _helm_sub(args):
+def _tool_verb(args, values):
+    """(verb, its arguments, the options before it) for a tool whose global options precede the verb."""
     k = 0
-    while k < len(args) and args[k].startswith("-"):
-        k += 2 if args[k] in HELM_GLOBAL_VALUES else 1
-    return args[k] if k < len(args) else None
+    while k < len(args) and args[k].startswith("-") and args[k] != "-":
+        a = args[k]
+        k += 2 if a in values else 1
+    return (args[k] if k < len(args) else None), args[k + 1:], args[:k]
+
+
+def _pflag(spec):
+    return Flags(spec, abbrev=False, pflag=True, pbool=True)
+
+
+KUBECTL_FLAGS = {v: _pflag(f"{spec} {KUBECTL_GLOBALS}") for v, spec in KUBECTL_READS.items()}
+KUBECTL_CALLER = _pflag(KUBECTL_GLOBALS_CALLER)
+HELM_FLAGS = _pflag(f"{HELM_READ_FLAGS} {HELM_GLOBALS}")
+HELM_CALLER = _pflag(HELM_GLOBALS_CALLER)
+
+
+def _caller_option(args, caller):
+    """The first option `caller` lists (an option anywhere, as cobra reads them), or None."""
+    for a in args:
+        if a == "--":
+            return None
+        if a.startswith("--") and a[2:].partition("=")[0] in caller.long:
+            return a.partition("=")[0]
+        if a.startswith("-") and not a.startswith("--") and a[1:2] in caller.short:
+            return a[:2]
+    return None
 
 
 # --- decisions ------------------------------------------------------------------------------------------------------
@@ -1994,8 +2147,6 @@ class Policy:
                 broken = True
             s.after_break = broken
             s.base = None if broken else base
-            if s.name in CD_NAMES:
-                p.cd_untracked = True
 
     # -- per-segment analysis
 
@@ -2284,57 +2435,68 @@ class Policy:
             return f"{name} publish"
         if name == "yarn" and (sub[:1] == ["publish"] or sub[:2] == ["npm", "publish"]):
             return "yarn publish"
-        if name == "kubectl":
-            if sub[:1] and sub[0] in KUBECTL_WRITES:
-                return f"kubectl {sub[0]}"
-            if sub[:1] == ["rollout"] and len(sub) > 1 and sub[1] in KUBECTL_ROLLOUT_WRITES:
-                return f"kubectl rollout {sub[1]}"
+        if name == "gh" and sub[:1] == ["api"]:
+            scan, endpoint, method, _ = self._gh_api(args)
+            if scan.ok and endpoint == "graphql" and method is not None and method != "GET":
+                return f"gh api graphql with method {method}"
         return None
 
-    def deny_hit(self, text, p=None, rules=None):
-        """The matching `--deny-shell` rule (parsed or raw match), or None."""
-        p = p if p is not None else self.parse(text)
+    def deny_hit(self, text, rules=None):
+        """The matching `--deny-shell` rule (a command's leading words, or the raw text), or None."""
+        try:
+            cmds = [self._read_seg(c.argv) or self._plain_seg(c.argv) for c in extract(text, self.home) if c.argv]
+        except Undecidable:
+            cmds = []
         for rule in (self.deny_shell if rules is None else rules):
             tokens = rule_tokens(rule)
-            if tokens and (_parsed_hit(p, tokens) or raw_hit(text, tokens)):
+            if tokens and (any([w.casefold() for w in s.norm[:len(tokens)]] == tokens for s in cmds) or
+                           raw_hit(text, tokens)):
                 return rule
         return None
 
-    def self_control(self, text, p=None):
-        return self.deny_hit(text, p, SELF_RULES)
+    def self_control(self, text):
+        return self.deny_hit(text, SELF_RULES)
 
     # -- decision functions (plan §4)
 
-    def _deny_checks(self, text, p, self_check):
-        rule = self.deny_hit(text, p)
+    def _deny_checks(self, text, self_check):
+        rule = self.deny_hit(text)
         if rule is None and self_check:
-            rule = self.self_control(text, p)
+            rule = self.self_control(text)
         if rule is not None:
             return Decision("deny", DENY_FEEDBACK.format(rule=rule))
         return None
 
     def decide_shell_read(self, text):
-        """Local commands and shell grammar run: the sandbox blocks local writes. Only a command that can reach a
-        remote service is gated: a known remote mutation is denied, anything else remote goes to the caller."""
+        """Known local commands and shell grammar run: the sandbox blocks local writes. A known remote mutation is
+        denied, a known read of a remote tool approved, anything else goes to the caller."""
         if not self.allow_shell:
             return Decision("deny", "shell is not offered at this level")
-        d = self._deny_checks(text, self.parse(text), True)
-        return d or self._read_text(text, 0)
+        return self._deny_checks(text, True) or self._read_text(text, 0)
 
     def _read_text(self, text, depth):
+        funcs = set()
         try:
-            cmds = extract(text)
+            cmds = extract(text, self.home, funcs)
         except Undecidable as e:
             return Decision("caller", f"unparseable: {e}")
-        return _worst([self._read_cmd(c, depth) for c in cmds], "local commands only")
+        # a call of a function the text defines runs that body, which is checked on its own
+        return _worst([Decision("approve", "a function of this command") if c.argv and not c.dyn[0] and
+                       c.argv[0] in funcs and not c.assigns else self._read_cmd(c, depth) for c in cmds],
+                      "local commands only")
 
     @staticmethod
-    def _read_seg(argv):
-        """A Segment for the remote tables, or None when a tool option before the subcommand is not known."""
+    def _plain_seg(argv):
         seg = Segment(0)
         seg.argv, seg.args = list(argv), list(argv[1:])
-        seg.name = argv[0].rsplit("/", 1)[-1].casefold()  # a case-insensitive volume runs GIT as git
-        seg.name = "terraform" if seg.name == "tofu" else seg.name
+        seg.name = argv[0].rsplit("/", 1)[-1].casefold()
+        return seg
+
+    @classmethod
+    def _read_seg(cls, argv):
+        """A Segment for the remote tables, or None when a tool option before the subcommand is not known."""
+        seg = cls._plain_seg(argv)
+        seg.name = "terraform" if seg.name == "tofu" else seg.name  # a case-insensitive volume runs GIT as git
         seg.qualified = "/" in argv[0]
         if seg.name in SKIP and seg.name != "git" and _tool_head(seg):
             return None
@@ -2344,6 +2506,14 @@ class Policy:
         argv, dyn = cmd.argv, cmd.dyn
         if depth > 8:
             return Decision("caller", "commands nested too deeply")
+        for text, d in cmd.assigns:
+            name, _, value = text.partition("=")
+            why = "an assignment assembled at run time to " + name if d and RISKY_ENV.fullmatch(name.rstrip("+")) \
+                else _risky_assignment(name.rstrip("+"), value)
+            if why:
+                return Decision("caller", why)
+        if not argv:
+            return Decision("approve", "assignments")
         if dyn[0]:
             return Decision("caller", "the command name is assembled at run time")
         if any(w.startswith(("/dev/tcp/", "/dev/udp/")) for w in argv + cmd.targets):
@@ -2352,11 +2522,19 @@ class Policy:
         why = self._read_remote_write(name, seg, args)
         if why:
             return Decision("deny", f"{why} is a remote write; leave it to the caller")
-        why = self._secret_op(seg) if seg is not None else None
+        if name in TABLE_TOOLS and any(dyn[1:]):
+            return Decision("caller", f"{name} with arguments assembled at run time")
+        why = self._secret_op(self._kubectl_seg(args) if name == "kubectl" else seg) if seg or name == "kubectl" \
+            else None
         if why:
             return Decision("caller", why)
         if "/" in argv[0] and not (argv[0].startswith("/") and self._which_real(name) == os.path.realpath(argv[0])):
             return Decision("caller", f"{argv[0]} runs a script")
+        if name in ASSIGNING:
+            for a in args:
+                why = _risky_assignment(*a.partition("=")[::2]) if not a.startswith("-") else None
+                if why:
+                    return Decision("caller", why)
         # what a wrapper runs is decided on its own: an allow rule for `time` is not one for `time git push`
         d = self._read_wrapped(name, args, dyn[1:], cmd, depth)
         if d:
@@ -2367,15 +2545,23 @@ class Policy:
 
     def _read_remote_write(self, name, seg, args):
         if name == "git":
-            sub, rest, _ = _git_head(args)
+            sub, rest, _, _ = _git_head(args)
             if sub in GIT_REMOTE_WRITES or (sub == "lfs" and rest[:1] == ["push"]):
                 return f"git {sub}"
             return None
         if name in ("curl", "wget", "http", "https", "xh", "xhs"):
             return _http_write(name, args)
         if name == "helm":
-            sub = _helm_sub(args)
+            sub = _tool_verb(args, HELM_GLOBAL_VALUES)[0]
             return f"helm {sub}" if sub in HELM_WRITES else None
+        if name == "kubectl":
+            verb, rest, _ = _tool_verb(args, KUBECTL_GLOBAL_VALUES)
+            if verb in KUBECTL_WRITES:
+                return f"kubectl {verb}"
+            ops = [a for a in rest if not a.startswith("-")]
+            if verb == "rollout" and ops[:1] and ops[0] in KUBECTL_ROLLOUT_WRITES:
+                return f"kubectl rollout {ops[0]}"
+            return None
         return self.remote_write(seg) if seg is not None else None
 
     def _read_wrapped(self, name, args, dyn, cmd, depth):
@@ -2383,16 +2569,47 @@ class Policy:
         None."""
         if name == "command" and args[:1] in (["-v"], ["-V"]):
             return Decision("approve", "command -v")
-        if name in WRAPPERS:
-            if name == "env" and any(a == "-S" or a.startswith("--split-string") for a in args):
-                return Decision("caller", "env -S splits a string into a command")
-            k = _after_options(args, WRAPPERS[name])
-            while name == "env" and k < len(args) and ASSIGNMENT.match(args[k]):
+        if name == "env":
+            k = 0
+            while k < len(args) and args[k].startswith("-") and args[k] not in ("-", "--"):
+                a = args[k]
+                if a.startswith("--"):
+                    if "--split-string".startswith(a.partition("=")[0]) and len(a.partition("=")[0]) > 3:
+                        return Decision("caller", "env -S splits a string into a command")
+                    k += 2 if a in WRAPPERS["env"] else 1
+                    continue
+                for j, ch in enumerate(a[1:], 1):
+                    if ch == "S":
+                        return Decision("caller", "env -S splits a string into a command")
+                    if ch in "uCP":
+                        k += 0 if a[j + 1:] else 1
+                        break
                 k += 1
+            k += args[k:k + 1] == ["--"]
+            while k < len(args) and ASSIGNMENT.match(args[k]):
+                why = _risky_assignment(args[k].partition("=")[0].rstrip("+"), args[k].partition("=")[2])
+                if why or dyn[k]:
+                    return Decision("caller", why or "env with an assignment assembled at run time")
+                k += 1
+            if k >= len(args):
+                return Decision("approve", "env without a command")
+            return self._read_cmd(Cmd(args[k:], dyn[k:], (), cmd.stdin), depth + 1)
+        if name in WRAPPERS:
+            k = _after_options(args, WRAPPERS[name])
             k += name == "timeout"
             if k >= len(args):
                 return Decision("approve", f"{name} without a command")
-            return self._read_cmd(Cmd(args[k:], dyn[k:], (), cmd.stdin), depth + 1)
+            inner, idyn = args[k:], dyn[k:]
+            if name == "xargs":
+                # stdin supplies arguments: replaced where the replace string stands, else appended
+                reps = [args[j + 1] for j in range(k) if args[j] in XARGS_REPLACE and j + 1 < k] + \
+                       [a[2:] for a in args[:k] if a[:2] in ("-I", "-J") and len(a) > 2] + \
+                       ["{}" for a in args[:k] if a == "-i" or a.startswith(("-i", "--replace"))]
+                if reps:
+                    idyn = [d or any(r and r in w for r in reps) for w, d in zip(inner, idyn)]
+                else:
+                    inner, idyn = inner + ["…"], idyn + [True]
+            return self._read_cmd(Cmd(inner, idyn, (), cmd.stdin), depth + 1)
         if name == "find":
             out, k = [], 0
             while k < len(args):
@@ -2401,80 +2618,120 @@ class Policy:
                     while j < len(args) and args[j] not in (";", "+"):
                         j += 1
                     if j > k + 1:
-                        out.append(self._read_cmd(Cmd(args[k + 1:j], dyn[k + 1:j]), depth + 1))
+                        words = args[k + 1:j]
+                        out.append(self._read_cmd(Cmd(words, [d or "{}" in w for w, d in zip(words, dyn[k + 1:j])]),
+                                                  depth + 1))
                     k = j
                 k += 1
             return _worst(out, "find")
-        if name in ("eval", "watch", "trap"):
+        if name in ("eval", "watch"):
             k = _after_options(args, {"-n", "--interval"}) if name == "watch" else 0
-            # trap's first word is the code; the rest are signal names
-            words = args[k:k + 1] if name == "trap" and len(args) > k + 1 else args[k:]
-            if any(dyn[k:k + len(words)]):
+            if any(dyn[k:]):
                 return Decision("caller", f"{name} of text assembled at run time")
-            return self._read_text(" ".join(words), depth + 1)
+            return self._read_text(" ".join(args[k:]), depth + 1)
+        if name == "trap":
+            k = _after_options([a for a in args if a not in ("-p", "-l", "-P")], set())
+            k += sum(a in ("-p", "-l", "-P") for a in args)
+            if k < len(args) and dyn[k]:
+                return Decision("caller", "trap of text assembled at run time")
+            if len(args) - k < 2 or args[k] in ("-", ""):
+                return Decision("approve", "trap without an action")
+            return self._read_text(args[k], depth + 1)
         if name in SHELLS:
-            k = 0
+            k, script = 0, False
             while k < len(args):
                 a = args[k]
-                if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
-                    if k + 1 >= len(args):
-                        return Decision("approve", f"{name} -c without a script")
-                    if dyn[k + 1]:
-                        return Decision("caller", f"{name} -c with a script assembled at run time")
-                    return self._read_text(args[k + 1], depth + 1)
-                if a in ("-o", "+o", "-O", "+O"):
-                    k += 2
-                elif a.startswith(("-", "+")):
+                if a == "--":
                     k += 1
+                    break
+                if a in ("--rcfile", "--init-file"):
+                    k += 2
+                elif a.startswith("--"):
+                    k += 1
+                elif a.startswith(("-", "+")) and len(a) > 1:
+                    script = script or (a[0] == "-" and "c" in a[1:])
+                    k += 2 if ("o" in a[1:] or "O" in a[1:]) else 1
                 else:
-                    return Decision("caller", f"{name} runs the script {a}")
-            return self._read_stdin(name, cmd, depth, True)
+                    break
+            if script:
+                if k >= len(args):
+                    return Decision("approve", f"{name} -c without a script")
+                if dyn[k]:
+                    return Decision("caller", f"{name} -c with a script assembled at run time")
+                return self._read_text(args[k], depth + 1)
+            if k < len(args):
+                return Decision("caller", f"{name} runs the script {args[k]}")
+            return self._read_stdin(name, "shell", cmd, depth)
         return None
 
-    def _read_stdin(self, name, cmd, depth, shell):
-        bodies = [h["body"] for h in cmd.stdin]
+    def _read_stdin(self, name, kind, cmd, depth):
+        bodies = cmd.stdin
         if not bodies:
             return Decision("caller", f"{name} reads its program from standard input")
-        if shell:
-            return _worst([self._read_text(b, depth + 1) for b in bodies], f"{name} script without remote commands")
-        whys = [w for w in (_inline_code(name, b) for b in bodies) if w]
-        return Decision("caller", whys[0]) if whys else Decision("approve", "inline code without network or exec")
+        if any(h.get("dyn") for h in bodies):
+            return Decision("caller", f"{name} reads a program assembled at run time")
+        if kind == "shell":
+            return _worst([self._read_text(h["body"], depth + 1) for h in bodies],
+                          f"{name} script without remote commands")
+        whys = [w for w in (_code_check(kind, h["body"]) for h in bodies) if w]
+        return Decision("caller", whys[0]) if whys else Decision("approve", f"{kind} code that stays local")
 
     def _read_interpreter(self, name, kind, args, dyn, cmd, depth):
-        letters = {f[1] for f in CODE_FLAGS[kind] if len(f) == 2}
-        k = 0
+        """Inline code is checked (every -e, -c or --eval); a script, a module or a program from stdin asks."""
+        codes, k, flags, version = [], 0, CODE_FLAGS[kind], False
+        letters = {f[1] for f in flags if len(f) == 2}
         while k < len(args):
             a = args[k]
-            if a in CODE_FLAGS[kind] or (a.startswith("-") and not a.startswith("--") and len(a) > 2 and
-                                         a[-1] in letters):
-                if k + 1 >= len(args):
-                    return Decision("approve", f"{name} without code")
-                if dyn[k + 1]:
-                    return Decision("caller", f"{name} inline code assembled at run time")
-                why = _inline_code(name, args[k + 1])
-                return Decision("caller", why) if why else Decision("approve", "inline code without network or exec")
-            if kind == "python" and a == "-m":
-                mod = args[k + 1] if k + 1 < len(args) else ""
-                if mod in PYTHON_LOCAL_MODULES:
-                    return Decision("approve", f"python -m {mod}")
-                return Decision("caller", f"{name} -m {mod} runs a module")
-            if kind == "python" and a in ("-W", "-X"):
-                k += 2
-            elif a.startswith("-"):
-                k += 1
-            else:
-                return Decision("caller", f"{name} runs the script {a}")
-        if any(a in ("--version", "-V", "-v", "--help", "-h") for a in args):
-            return Decision("approve", f"{name} {args[0]}")
-        return self._read_stdin(name, cmd, depth, False)
+            nxt = (args[k + 1], dyn[k + 1]) if k + 1 < len(args) else ("", False)
+            if a == "--" or a == "-" or not a.startswith("-"):
+                break
+            if a in VERSION_FLAGS[kind]:
+                version, k = True, k + 1
+                continue
+            if a.startswith("--"):
+                flag, eq, val = a.partition("=")
+                if flag in flags:
+                    codes.append((val, dyn[k]) if eq else nxt)
+                    k += 1 if eq else 2
+                elif kind == "node" and a in NODE_SAFE_FLAGS:
+                    k += 1
+                else:
+                    return Decision("caller", f"{name} option {flag}")
+                continue
+            body, j = a[1:], 0
+            while j < len(body):
+                ch, rest = body[j], body[j + 1:]
+                if ch in letters:
+                    codes.append((rest, dyn[k]) if rest else nxt)
+                    k += 0 if rest else 1
+                    break
+                if kind == "python" and ch == "m":
+                    mod = rest or nxt[0]
+                    if mod in PYTHON_LOCAL_MODULES and not (nxt[1] and not rest):
+                        return Decision("approve", f"python -m {mod}")
+                    return Decision("caller", f"{name} -m {mod} runs a module")
+                if kind == "python" and ch in "WX":
+                    k += 0 if rest else 1
+                    break
+                if (kind == "python" and ch not in "bBdEiIOPqsSuvx") or (kind == "node" and ch not in "p") or \
+                        (kind in ("perl", "ruby") and ch not in "nplaw") or kind == "php":
+                    return Decision("caller", f"{name} option -{ch}")
+                j += 1
+            k += 1
+            if kind == "python" and codes:
+                break  # the rest are the program's arguments
+        if codes:
+            if any(d for _, d in codes):
+                return Decision("caller", f"{name} inline code assembled at run time")
+            whys = [w for w in (_code_check(kind, c) for c, _ in codes) if w]
+            return Decision("caller", whys[0]) if whys else Decision("approve", f"{kind} code that stays local")
+        if k < len(args) and args[k] != "-" and args[k] != "--":
+            return Decision("caller", f"{name} runs the script {args[k]}")
+        if version:
+            return Decision("approve", f"{name} version or help")
+        return self._read_stdin(name, kind, cmd, depth)
 
     def _read_tool(self, name, seg, args, cmd, depth):
-        if name in REMOTE_TOOLS or (name == "openssl" and args[:1] in (["s_client"], ["s_time"], ["ocsp"])):
-            return Decision("caller", f"{name} can reach a remote service")
-        if name in SCRIPT_TOOLS:
-            return Decision("caller", f"{name} runs project scripts")
-        if name in RUNNER_TOOLS:
-            return Decision("caller", f"{name} runs another command")
         kind = "python" if PYTHON.fullmatch(name) else "node" if name in ("node", "nodejs") else \
             name if name in CODE_FLAGS else None
         if kind:
@@ -2489,47 +2746,93 @@ class Policy:
                 return Decision("approve", f"{name} {sub[0]}")
             return Decision("caller", f"{' '.join([name] + sub)} may use the network or run scripts")
         if name == "helm":
-            sub = _helm_sub(args)
-            return Decision("approve", f"helm {sub}") if sub in HELM_READS else \
-                Decision("caller", f"helm {sub} is not a known read")
-        if name in ("gh", "aws", "terraform", "tofu", "kubectl"):
+            return self._read_helm(args)
+        if name == "kubectl":
+            return self._read_kubectl(args)
+        if name in ("gh", "aws", "terraform", "tofu"):
             if seg is None:
                 return Decision("caller", f"{name}: an option before its subcommand is not known")
-            if seg.name == "kubectl":
-                return Decision("approve", "kubectl read") if seg.sub[:1] and seg.sub[0] in KUBECTL_READS else \
-                    Decision("caller", f"{' '.join(seg.norm[:2])} is not a known read")
             chk = self.builtin(seg)
             if chk is not None and chk["flags_ok"] and chk["form_ok"]:
                 return Decision("approve", "known remote read")
             return Decision("caller", (chk or {}).get("why") or f"{' '.join(seg.norm[:3])} is not a known read")
-        return Decision("approve", "local command")
+        if name in ("awk", "gawk", "mawk", "nawk"):
+            prog = [a for a in args if not a.startswith("-")][:1]
+            if any(a.startswith("-f") or a.startswith("--file") for a in args) or not prog or \
+                    re.search(r"system|getline|\||\bprint[f]?\b[^;}]*>", prog[0]):
+                return Decision("caller", f"{name} program that may run a command or write a file")
+        if name == "sed" and any(re.search(r"(^|[;{}\n])\s*([0-9$,/]\S*)?\s*e\b|/[gpIiMm0-9]*e[gpIiMm0-9w]*\s*($|[;}])",
+                                           a) for a in args):
+            return Decision("caller", "sed command that runs a command")
+        if name in LOCAL_TOOLS:
+            return Decision("approve", "local command")
+        return Decision("caller", f"{name} is not on the local command list")
 
     @staticmethod
     def _read_git(args):
-        sub, rest, configs = _git_head(args)
-        if any(GIT_RISKY_CONFIG.search(c.partition("=")[0]) for c in configs):
-            return Decision("caller", "git -c with a key that runs commands or reaches a remote")
+        sub, rest, configs, why = _git_head(args)
+        if why:
+            return Decision("caller", why)
+        if any(not GIT_SAFE_CONFIG.fullmatch(c.partition("=")[0]) for c in configs):
+            return Decision("caller", "git -c with a key outside the output and identity settings")
         ops = [a for a in rest if not a.startswith("-")]
         if sub in GIT_NETWORK or (sub in GIT_NETWORK_SUB and ops[:1] and ops[0] in GIT_NETWORK_SUB[sub]) or \
                 (sub == "archive" and any(a.startswith("--remote") for a in rest)):
             return Decision("caller", f"git {sub} can reach a remote")
-        return Decision("approve", "git")
+        if sub is None or sub in GIT_LOCAL or (sub == "worktree" and ops[:1] == ["list"]):
+            return Decision("approve", "git")
+        return Decision("caller", f"git {sub} is not a known local subcommand")
+
+    @staticmethod
+    def _kubectl_seg(args):
+        verb, rest, _ = _tool_verb(args, KUBECTL_GLOBAL_VALUES)
+        seg = Segment(0)
+        seg.argv, seg.name, seg.sub, seg.args = ["kubectl", *args], "kubectl", [verb] if verb else [], rest
+        return seg
+
+    @staticmethod
+    def _read_kubectl(args):
+        verb, rest, before = _tool_verb(args, KUBECTL_GLOBAL_VALUES)
+        why = _caller_option(args, KUBECTL_CALLER)
+        if why:
+            return Decision("caller", f"kubectl {why} changes the cluster or the credentials")
+        if verb not in KUBECTL_READS:
+            return Decision("caller", f"kubectl {verb} is not a known read")
+        scan = KUBECTL_FLAGS[verb].scan(before + rest)
+        if not scan.ok:
+            return Decision("caller", f"kubectl {verb}: {scan.why}")
+        return Decision("approve", "kubectl read")
+
+    @staticmethod
+    def _read_helm(args):
+        verb, rest, before = _tool_verb(args, HELM_GLOBAL_VALUES)
+        why = _caller_option(args, HELM_CALLER)
+        if why:
+            return Decision("caller", f"helm {why} changes the cluster or the credentials")
+        if verb not in HELM_READS:
+            return Decision("caller", f"helm {verb} is not a known read")
+        scan = HELM_FLAGS.scan(before + rest)
+        if not scan.ok:
+            return Decision("caller", f"helm {verb}: {scan.why}")
+        return Decision("approve", f"helm {verb}")
 
     def decide_shell_auto(self, text):
         p = self.parse(text)
-        d = self._deny_checks(text, p, True)
+        d = self._deny_checks(text, True)
         if d:
             return d
-        if p.decidable and p.cd_untracked:
+        try:
+            cds = sum(c.argv[0] in CD_NAMES for c in extract(text, self.home) if c.argv)
+        except Undecidable:
+            cds = 0
+        if cds > sum(s.tracked_cd for s in p.segments):
             return Decision("judge", "a cd, pushd or popd outside the tracked cd prefix")
         if p.decidable and all(self.allow_hit(s) and self.plain_outputs(s) for s in p.segments):
             return Decision("approve", "matches --allow-shell")
         return Decision("judge", f"undecidable: {p.undecidable}" if not p.decidable else "not decided by the rules")
 
     def decide_shell_all(self, text):
-        p = self.parse(text)
-        d = self._deny_checks(text, p, False)
-        return d or Decision("approve", "all")
+        return self._deny_checks(text, False) or Decision("approve", "all")
 
     def decide_shell(self, text, level=None):
         level = level or self.level
@@ -2540,7 +2843,7 @@ class Policy:
         """`text` is the input, or None when the arguments carry no single input; `every` is all their string
         values, which the deny checks also cover."""
         for extra in ([every] if every and every != text else []):
-            d = self._deny_checks(extra, self.parse(extra), level != "all")
+            d = self._deny_checks(extra, level != "all")
             if d:
                 return d
         if text is None:
@@ -2549,8 +2852,7 @@ class Policy:
                     "all": Decision("deny", "policy error: write_bash without a single input")}[level]
         if level == "read":
             return self.decide_shell_read(text)
-        p = self.parse(text)
-        d = self._deny_checks(text, p, level == "auto")
+        d = self._deny_checks(text, level == "auto")
         if d:
             return d
         return Decision("judge", "input to a running shell") if level == "auto" else Decision("approve", "all")
@@ -2706,7 +3008,7 @@ class Policy:
             return d
         prev = self.verdicts.get((tcid, cls, target)) if tcid and cls in REUSE_CLASSES and target else None
         if prev is not None:
-            again = self._deny_checks(text, self.parse(text), self.level != "all") if text is not None else None
+            again = self._deny_checks(text, self.level != "all") if text is not None else None
             if again:
                 return again
             d = Decision(prev.verdict, prev.reason, prev.stage, prev.judge)

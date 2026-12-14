@@ -304,8 +304,9 @@ class DenyShell(unittest.TestCase):
         self.assertEqual(d.verdict, "deny")
         self.assertIn("use the grep or view tools", d.reason)
 
-    def test_runtime_assembled_words_are_a_residual(self):  # R5: g$@it push at all
-        self.assertEqual(V("g$@it push", "all", deny=DENY), "approve")
+    def test_runtime_assembled_words_match_on_their_literal_text(self):  # R5: g$@it push at all
+        self.assertEqual(V("g$@it push", "all", deny=DENY), "deny")
+        self.assertEqual(V("g${X}it push", "all", deny=DENY), "deny")
         self.assertEqual(V("g$@it push", "read"), "caller")
         self.assertEqual(V("g$@it push", "auto"), "judge")
 
@@ -450,6 +451,175 @@ class LocalAndRemote(unittest.TestCase):
                 P.extract(text)
 
 
+class ReadByName(unittest.TestCase):
+    """At read, a command runs when its name is on the local list or a table proves it a read; a known remote write
+    is denied; everything else, and anything assembled at run time where it could change that, asks the caller."""
+
+    def table(self, cases):
+        for cmd, want in cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd), want)
+
+    def test_the_local_list_is_one_sorted_table(self):
+        names = sorted(P.LOCAL_TOOLS)
+        self.assertIn("cat", names)
+        self.assertFalse(set(names) & {"curl", "make", "ssh", "docker", "sqlite3", "tar", "open", "xargs", "env"})
+        self.assertFalse(set(P.WRAPPERS) & P.LOCAL_TOOLS)
+        for name in names:
+            with self.subTest(name=name):
+                cmd = {"((": "(( 1 ))", "[[": "[[ -n x ]]", "[": "[ -n x ]"}.get(name, f"{name} a.txt")
+                self.assertEqual(V(cmd), "approve")
+
+    def test_unknown_names_go_to_the_caller(self):
+        self.table([(c, "caller") for c in (
+            "serverless deploy --stage staging", "sls deploy", "cdk deploy", "sam deploy", "eb deploy",
+            "terragrunt apply", "ansible-playbook site.yml", "argocd app sync x", "glab mr create", "hub pull-request",
+            "gt submit", "copilot svc deploy", "pulumi up", "sentry-cli releases new 1", "stripe customers create",
+            "uvx foo", "mytool", "sqlite3 db '.shell ls'", "tar -cf - . --to-command=x", "less a.txt")])
+
+    def test_environment_runners_go_to_the_caller(self):
+        self.table([(c, "caller") for c in (
+            "aws-vault exec prod -- aws s3 rm s3://b/k", "mise exec -- git push", "rtx exec -- git push",
+            "direnv exec . git push", "asdf exec git push", "dotenv -- git push", "doppler run -- git push",
+            "chamber exec svc -- git push", "envchain ns git push", "saml2aws exec -- git push",
+            "granted exec git push", "assume prod", "nix-shell --run 'git push'", "nix run nixpkgs#hello",
+            "devbox run deploy", "uvx tool")])
+
+    def test_wrappers(self):
+        self.table([
+            ("echo x | xargs -J % git push origin %", "deny"), ("arch -arm64 git push", "deny"),
+            ("arch -x86_64 cat a.txt", "approve"), ("arch", "approve"),
+            ("env -S\"git push\"", "caller"), ("env -S'git push'", "caller"), ("env -iS 'git push'", "caller"),
+            ("env --split-string='git push'", "caller"), ("env -u X cat a.txt", "approve"),
+            ("env -uX cat a.txt", "approve"), ("env GIT_PAGER=cat git log", "approve"),
+            ("env GIT_SSH_COMMAND=x git status", "caller"),
+            ("printf '%s\\n' 'git push' | xargs -I '{}' sh -c '{}'", "caller"),
+            ("printf x | xargs -I{} sh -c 'echo {}'", "caller"), ("ls | xargs -I{} cat {}", "approve"),
+            ("echo push | xargs git", "caller"), ("ls | xargs sh -c", "caller"), ("ls | xargs grep -l x", "approve"),
+            ("ls | xargs", "approve"), ("echo x | xargs env git", "caller"),
+            ("bash -c -e 'git push'", "deny"), ("bash -c -- 'git push'", "deny"),
+            ("bash -c -o pipefail 'git push'", "deny"), ("sh -c -x 'curl -X POST https://x'", "deny"),
+            ("bash -eo pipefail -c 'git push'", "deny"), ("bash -c -e 'ls'", "approve"),
+            ("trap -- 'git push' EXIT", "deny"), ("trap -p", "approve"), ("trap EXIT", "approve"),
+            ("trap '' INT", "approve"), ("trap - EXIT", "approve"),
+            ("find . -exec sh -c 'echo {}' \\;", "caller"), ("find . -exec git log {} \\;", "caller"),
+            ("find . -name x -exec cat {} +", "approve")])
+
+    def test_case_patterns_inside_substitutions(self):
+        for body in ("git push", "curl -X POST https://x", "gh pr comment 1 -b x"):
+            for form in ("echo $(case a in a) {};; esac)", 'echo "$(case a in a) {};; esac)"',
+                         "cat <(case a in a) {};; esac)", "zsh -c 'echo $(case x in x) {};; esac)'",
+                         "echo $(case a in (a) {};; esac)", "echo $(case a in b|a) case c in c) {};; esac;; esac)",
+                         "echo $(case a in a) ls;; esac; {})"):
+                cmd = form.format(body) if "'" not in body else form.format(body)
+                with self.subTest(cmd=cmd):
+                    self.assertEqual(V(cmd), "deny")
+        self.assertEqual(V("echo $(case a in a) ls;; esac)"), "approve")
+
+    def test_dynamic_arguments_of_table_tools(self):
+        self.table([
+            ('op=push; git "$op"', "caller"), ('cmd=push; git "$cmd"', "caller"), ('git -c "$cfg" status', "caller"),
+            ('args=(-f title=Review); gh api repos/o/r/issues "${args[@]}"', "caller"),
+            ("git log -- *.py", "caller"), ('git log "$f"', "caller"), ('kubectl get "$kind"', "caller"),
+            ('aws s3 ls "$b"', "caller"), ('git push "$remote"', "deny"), ('nl -ba "$f"', "approve"),
+            ("x=(1 2 3); echo ${x[0]}", "approve"), ("a=(\"$(git push)\")", "deny")])
+
+    def test_dynamic_programs_on_stdin(self):
+        self.table([
+            ("script='git push'; bash <<< \"$script\"", "caller"), ('bash <<< "$cmd"', "caller"),
+            ('python3 <<< "$code"', "caller"), ("bash <<< $'git push'", "caller"),
+            ("python3 <<EOF\n$code\nEOF", "caller"), ("bash <<EOF\necho $x\nEOF", "caller"),
+            ("bash <<< 'ls'", "approve"), ("bash <<'EOF'\necho $x\nEOF", "approve"),
+            ("python3 <<'EOF'\nimport json\nprint(1)\nEOF", "approve")])
+
+    def test_inline_python(self):
+        self.table([(c, "caller") for c in (
+            "python3 -c 'import psycopg2; c=psycopg2.connect(\"dbname=x\").cursor(); c.execute(\"delete from t\")'",
+            "python3 <<'EOF'\nimport pymysql\npymysql.connect().cursor().execute('update t set a=1')\nEOF",
+            "python3 -c 'import redis; redis.Redis().flushall()'",
+            "python3 -c 'from github import Github; Github().get_repo(\"o/r\").create_issue(\"x\")'",
+            "python3 -c 'import aiohttp'", "python3 -c 'import paramiko'", "python3 -c 'import smtplib'",
+            "python3 -c 'import urllib.request'", "python3 -c 'from http import client'",
+            "python3 -c 'import subprocess; subprocess.run([\"git\", \"push\"])'",
+            "python3 -c 'import os; os.system(\"git push\")'", "python3 -c 'import os as o; o.popen(\"x\")'",
+            "python3 -c 'from os import system; system(\"x\")'", "python3 -c 'from os import *'",
+            "python3 -c '__import__(\"socket\")'", "python3 -c 'exec(\"x\")'", "python3 -c 'eval(\"1\")'",
+            "python3 -c 'import importlib'", "python3 -c 'getattr(__builtins__, \"exec\")(\"x\")'",
+            "python3 -c '().__class__.__bases__[0].__subclasses__()'", "python3 -c 'import logging.handlers'",
+            "python3 -c'import urllib; x = c'", "python3 -v <<'EOF'\nimport urllib.request\nEOF",
+            "python3 -c 'print('", "python3 -c 'import _posixsubprocess'", "python3 -c 'from . import x'",
+            "python3 -m http.server", "python3 -I -c 'import socket'")] + [(c, "approve") for c in (
+            "python3 -c 'import platform; print(platform.system())'", "python3 -c 'print(\"`x`\")'",
+            "python3 -c 'import re; print(re.sub(\"https?://\", \"\", \"https://x\"))'",
+            "python3 -c \"print('https://example.com')\"", "python3 -c 'import json, sys; json.load(sys.stdin)'",
+            "python3 -c 'from __future__ import annotations; import os; print(os.getcwd())'",
+            "python3 -c 'import sqlite3; sqlite3.connect(\"a.db\").execute(\"select 1\")'", "python3 --version",
+            "python3 -V", "python3 -B -c 'print(1)'", "python3 -Bc 'print(1)'", "python3 - <<'EOF'\nprint(1)\nEOF")])
+
+    def test_inline_node_ruby_perl_php(self):
+        self.table([(c, "caller") for c in (
+            "node -e 'const {Client}=require(\"pg\"); new Client().connect()'", "node -e 'require(\"child_process\")'",
+            "node -e 'fetch(\"u\")'", "node -e 'eval(\"1\")'", "node -e 'require(x)'", "node -e 'import(\"https\")'",
+            "node -e '1' --eval='fetch(\"https://x\")'", "node --eval='require(\"net\")'", "node -r ./x -e 1",
+            "node --inspect -e 1", "node -e 'const r = require; r(\"child_process\")'",
+            "node -e '[].constructor.constructor(\"x\")()'", "node -e 'process.binding(\"spawn_sync\")'",
+            "perl -e 'use strict' -e 'system(\"git push\")'", "ruby -e 'x=1' -e 'system(\"git push\")'",
+            "perl -e 'print `git push`'", "perl -MLWP::Simple -e 'get(\"u\")'", "ruby -rnet/http -e 'p 1'",
+            "php -r 'system(\"x\");'", "perl -pe 's/a/b/' a.txt", "perl script.pl", "php -S localhost:8000")] + [(c, "approve") for c in (
+            "node -e 'console.log(`hello ${1}`)'", "node --eval='console.log(1)'", "node -p '1+1'",
+            "node -e 'require(\"fs\").readFileSync(\"a.txt\")'", "node -e 'require(\"node:path\")'",
+            "node -e 'console.log(\"https://x\")'", "node --version", "perl -ne 'print' a.txt",
+            "perl -e 'print \"hi\\n\"'", "ruby -e 'puts \"hi\"'", "ruby -v", "perl -v", "php -v", "php -r 'echo 1;'")])
+
+    def test_curl_transfers_and_graphql(self):
+        self.table([
+            ("curl -G -d q=1 https://example.invalid --next -d x=1 https://example.invalid", "deny"),
+            ("curl https://x -: -d x=1 https://x", "deny"), ("curl -sG -d a=b https://api.example.com", "caller"),
+            ("curl -G -F file=@x https://api.example.com", "deny"), ("curl -G --json '{}' https://api.example.com",
+                                                                     "deny"),
+            ("curl -G -d q=1 https://x --next https://y", "caller"),
+            ("gh api graphql -X POST -f query=example", "deny"), ("gh api graphql --method=POST -f query=x", "deny"),
+            ("gh api graphql -f query=example", "caller")])
+
+    def test_kubectl_and_helm(self):
+        self.table([
+            ("kubectl --kubeconfig ./kubeconfig apply -f deployment.yaml", "deny"),
+            ("kubectl --context prod -n x delete pod p", "deny"), ("kubectl --server=https://h rollout restart d", "deny"),
+            ("kubectl get pods --server=https://cluster.example.invalid", "caller"),
+            ("kubectl --kubeconfig ./kubeconfig get pods", "caller"), ("kubectl get pods --token=x", "caller"),
+            ("kubectl -s https://h get pods", "caller"), ("kubectl get pods --as=admin", "caller"),
+            ("kubectl --context prod get pods", "approve"), ("kubectl -n x get pods -o wide", "approve"),
+            ("kubectl get pods --context=prod -l app=x", "approve"), ("kubectl logs -f p -c c --tail=10", "approve"),
+            ("kubectl get pods --unknown-flag", "caller"), ("kubectl rollout status d", "caller"),
+            ("helm template app ./chart --post-renderer ./render.sh", "caller"),
+            ("helm template app ./chart --repo https://x", "caller"), ("helm template app ./chart -f values.yaml",
+                                                                       "approve"),
+            ("helm --kubeconfig k list", "caller"), ("helm list -n x -o json", "approve"),
+            ("helm -n x upgrade r c", "deny"), ("helm --kube-context c status r", "approve")])
+
+    def test_git_config_and_subcommands(self):
+        self.table([
+            ("git -calias.x='!git push' x", "caller"), ("git -ccore.fsmonitor='git push' status", "caller"),
+            ("git -c core.fsmonitor=x status", "caller"), ("git -c core.pager=x log", "caller"),
+            ("git -c diff.external=x diff", "caller"), ("git --config-env=core.sshCommand=X status", "caller"),
+            ("git -c color.ui=never log", "approve"), ("git -c user.name=x log", "approve"),
+            ("git --exec-path=/tmp status", "caller"), ("git st", "caller"), ("git commit -m x", "caller"),
+            ("git rebase -i HEAD~2", "caller"), ("git bisect run make", "caller"), ("git worktree add ../x", "caller"),
+            ("git worktree list", "approve"), ("git for-each-ref", "approve"), ("git status", "approve"),
+            ("git", "approve"), ("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor git status", "caller"),
+            ("export GIT_DIR=x; git log", "caller"), ("GIT_PAGER=cat git log", "approve"),
+            ("PATH=./bin:$PATH git status", "caller"), ("PAGER=less git log", "caller"), ("X=1 git log", "approve"),
+            ("f() { git push; }; f", "deny"), ("f() { ls; }; f", "approve")])
+
+    def test_awk_and_sed_that_run_commands(self):
+        self.table([
+            ("awk 'BEGIN{system(\"git push\")}'", "caller"), ("awk '{print | \"sh\"}' a.txt", "caller"),
+            ("awk '{ \"date\" | getline d }' a.txt", "caller"), ("awk -f prog.awk a.txt", "caller"),
+            ("awk '{print > \"out\"}' a.txt", "caller"), ("awk '/x/ {print NR}' a.txt", "approve"),
+            ("sed 'e date' a.txt", "caller"), ("sed 's/a/date/e' a.txt", "caller"), ("sed -n '1,5p' a.txt", "approve"),
+            ("sed 's/a/b/g' a.txt", "approve"), ("sed -e 's/x/y/' -e 's/e/f/' a.txt", "approve")])
+
+
 class KnownReads(unittest.TestCase):
     def test_reads(self):
         for cmd in ("cat a.txt", "git -C . log --oneline -1", "cd x && git log", "git log HEAD~1", "git diff HEAD^",
@@ -564,7 +734,9 @@ class ExecFlags(unittest.TestCase):
                     "find . -delete", "find . -fprint f", "tree -o f", "wc --files0-from=f"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(F(cmd), "judge")
-                self.assertEqual(V(cmd), "approve")
+                # an unquoted ? or ( makes a git argument a glob or a syntax error: the caller decides
+                self.assertEqual(V(cmd), "caller" if cmd in ("git log --format=%G?",
+                                                             "git for-each-ref --format=%(signature)") else "approve")
 
     def test_abbreviations_and_clusters(self):
         self.assertEqual(F("sort --rev a.txt"), "approve")       # unique prefix of --reverse
@@ -593,7 +765,7 @@ class AllowShell(unittest.TestCase):
         self.assertEqual(V("mytool run", allow=["mytool"]), "approve")
         self.assertEqual(V("mytool run --anything", allow=["mytool"]), "approve")
         self.assertEqual(V("mytool run < <outside>/x", allow=["mytool"]), "approve")
-        self.assertEqual(V("mytool run", allow=["other"]), "approve")  # a local command
+        self.assertEqual(V("mytool run", allow=["other"]), "caller")  # not on the local command list
         self.assertEqual(V("curl https://x", allow=["curl"]), "approve")
         self.assertEqual(V("curl -d x https://x", allow=["curl"]), "deny")  # a known remote write first
 
@@ -621,7 +793,7 @@ class AllowShell(unittest.TestCase):
 class CdTracking(unittest.TestCase):
     def test_cd_anywhere_at_read(self):  # R7-03, R8-01, R9-01, R9-04: local, so the sandbox bounds it
         for cmd in ("cd sub && cat x", "cd sub; cat ../x", "cd <outside> && cat x", "cd link && cd .. && cat ../x",
-                    "cd link/.. && cat x", "a || cd sub && cat ../x", "cd link/../.. && ls", "ls; cd sub && cat x",
+                    "cd link/.. && cat x", "true || cd sub && cat ../x", "cd link/../.. && ls", "ls; cd sub && cat x",
                     "cd sub && true; echo ok > report", "cd; cat .aws/credentials", "cd - && cat x",
                     "pushd sub && cat x", "cd sub | cat x", "cd -P sub && cat x"):
             with self.subTest(cmd=cmd):
@@ -1310,6 +1482,22 @@ class AutoReadsInTheWorkspace(unittest.TestCase):
         self.assertEqual(P.Policy("all", cwd=clone, home=T.home, path=T.bin).decide_permission(
             {"kind": "read", "path": T.outside}).verdict, "approve")
 
+    def test_an_isolated_run_in_a_subdirectory_reads_the_whole_clone(self):
+        clone = os.path.join(T.root, "state", "runs", "r2", "work")
+        os.makedirs(os.path.join(clone, "sub"), exist_ok=True)
+        T.write(os.path.join(clone, "README.md"), "x")
+        p = P.Policy("auto", cwd=os.path.join(clone, "sub"), home=T.home, path=T.bin, roots=[T.tmp, clone])
+        for req in ({"kind": "read", "path": os.path.join(clone, "README.md")},
+                    {"kind": "hook", "tool_name": "view", "tool_args": {"path": "../README.md"}}):
+            with self.subTest(req=req):
+                d = p.decide_permission(req)
+                self.assertEqual((d.verdict, d.stage), ("approve", "rule"))
+        for req in ({"kind": "read", "path": os.path.join(clone, "..", "other")},
+                    {"kind": "hook", "tool_name": "view", "tool_args": {"path": "../../outside"}},
+                    {"kind": "read", "path": T.outside}):
+            with self.subTest(req=req):
+                self.assertEqual(p.decide_permission(req).verdict, "caller")
+
 
 class DecisionLog(unittest.TestCase):  # AC-C15
     def test_records(self):
@@ -1437,7 +1625,7 @@ class Round1Blockers(unittest.TestCase):
     def test_b4_text_command_options(self):
         self.assertEqual(F("printf -v x %s y"), "judge")
         chain = 'printf -v GIT_CONFIG_VALUE_4 %s "touch ../SENTINEL #"; git diff'
-        self.assertEqual(V(chain), "approve")
+        self.assertEqual(V(chain), "caller")  # it sets a GIT_* variable
         self.assertEqual(V(chain, "auto", allow=["printf", "git diff"]), "judge")
         self.assertEqual(F("printf -vx %s y"), "judge")
         self.assertEqual(F("printf -- -v"), "approve")
@@ -1604,7 +1792,7 @@ class Round2(unittest.TestCase):
                     "printf '%*n' 3 x", "printf '%-hn' x", "printf %s '%n'", "printf '%%%n' x",
                     "printf '%n' GIT_CONFIG_COUNT; git -C inner.git status"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "approve")
+                self.assertEqual(V(cmd), "caller" if "GIT_CONFIG_COUNT" in cmd else "approve")
                 self.assertEqual(V(cmd, "auto", allow=["printf", "git status"]), "judge")
         check_flags(self, [("printf '%%n' x", "approve"), ("printf %s n", "approve"), ("printf '%(%s)T' -1", "approve")])
 

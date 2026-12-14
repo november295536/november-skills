@@ -120,7 +120,15 @@ class TfReadonly(Env):
         self.assertNotEqual(p.returncode, 0)
         self.assertEqual(p.stderr.strip(),
                          "tf-readonly: not initialised: run terraform init first (tf-readonly cannot)")
+        data = os.path.join(self.tmp, "tfdata")  # TF_DATA_DIR replaces .terraform
+        os.mkdir(data)
+        p = subprocess.run([tf, "validate"], cwd=self.tmp, capture_output=True, text=True,
+                           env={"PATH": f"{self.tmp}:/bin:/usr/bin", "TF_DATA_DIR": data})
+        self.assertEqual((p.returncode, p.stderr.strip()), (0, "ran"))
         os.mkdir(os.path.join(self.tmp, ".terraform"))
+        p = subprocess.run([tf, "validate"], cwd=self.tmp, capture_output=True, text=True,
+                           env={"PATH": f"{self.tmp}:/bin:/usr/bin", "TF_DATA_DIR": os.path.join(self.tmp, "none")})
+        self.assertNotEqual(p.returncode, 0)
         p = subprocess.run([tf, "validate"], cwd=self.tmp, capture_output=True, text=True,
                            env={"PATH": f"{self.tmp}:/bin:/usr/bin"})
         self.assertEqual((p.returncode, p.stderr.strip()), (0, "ran"))

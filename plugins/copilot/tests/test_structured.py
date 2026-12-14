@@ -193,7 +193,7 @@ class Options(Env):
             with self.subTest(flag=flag), self.assertRaisesRegex(cd.UsageError, f"^{flag} needs the SDK engine"):
                 self.resolve("cli", **kw)
         with self.assertRaisesRegex(cd.UsageError, "--schema needs the SDK engine"):
-            cd.check_resumed_options("r1", dict(cd.DEFAULTS, schema={}), "cli")
+            cd.check_resumed_options("r1", dict(cd.DEFAULTS, tools="all", schema={}), "cli")
         self.assertIsNone(self.resolve("cli")["system_append"])  # the same option keys on every engine
 
     def test_run_exits_3_before_anything_starts(self):

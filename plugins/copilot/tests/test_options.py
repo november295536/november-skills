@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import shutil
 import unittest
 
 from helpers import Env, cd
@@ -125,6 +126,30 @@ class Options(Env):
         self.assertEqual(cd.resolve_options(args(model="m", session="s1", tools="read", cwd=self.tmp))["tools"],
                          "read")
         self.assertEqual(cd.resolve_options(args(model="m", session="new", cwd=self.tmp))["tools"], "auto")
+        resolved = {}
+        cd.resolve_options(args(model="m", session="s1", cwd=self.tmp), "sdk", resolved)
+        self.assertEqual(resolved, {"inherited": True})
+        resolved = {}
+        cd.resolve_options(args(model="m", session="s1", tools="read", cwd=self.tmp), "sdk", resolved)
+        self.assertEqual(resolved, {})
+        # a legacy edit turn continues at auto; an auto turn cannot continue on the CLI engine without --tools
+        for recorded, sdk, cli in (("edit", "auto", None), ("auto", "auto", None), ("read", "read", "read")):
+            cd.write_json_atomic(os.path.join(cd.runs_dir(), rid, "run.json"), {"options": {"tools": recorded}})
+            with self.subTest(recorded=recorded):
+                self.assertEqual(cd.resolve_options(args(model="m", session="s1", cwd=self.tmp))["tools"], sdk)
+                if cli is None:
+                    with self.assertRaisesRegex(cd.UsageError, "last turn ran at --tools auto.*pass --tools"):
+                        cd.resolve_options(args(model="m", session="s1", cwd=self.tmp), engine="cli")
+                    self.assertEqual(cd.resolve_options(args(model="m", session="s1", tools="all", cwd=self.tmp),
+                                                        engine="cli")["tools"], "all")
+                else:
+                    self.assertEqual(cd.resolve_options(args(model="m", session="s1", cwd=self.tmp),
+                                                        engine="cli")["tools"], cli)
+        # a purged last turn: the level session.json recorded
+        shutil.rmtree(os.path.join(cd.runs_dir(), rid))
+        cd.write_json_atomic(os.path.join(cd.session_dir("s1"), "session.json"),
+                             {"current_run": rid, "last_tools": "read"})
+        self.assertEqual(cd.resolve_options(args(model="m", session="s1", cwd=self.tmp))["tools"], "read")
 
     def test_policy_by_name(self):
         """M8: a name without a slash is a built-in policy, found through the module's own location."""

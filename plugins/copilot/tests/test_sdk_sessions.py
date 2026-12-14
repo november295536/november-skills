@@ -5,6 +5,7 @@ from sdk_helpers import cd  # noqa: F401 (first: offline guard)
 import json
 import os
 import signal
+from unittest import mock
 
 from test_sdk_runs import SdkRunEnv
 
@@ -103,6 +104,24 @@ class SdkSessions(SdkConversationEnv):
         self.assertEqual(self.conversation("s1"), {"uuid": sid, "premium_total": 2.5})
         with open(t2["answer_file"]) as f:
             self.assertEqual(f.read(), "the answer")
+
+    def test_a_turn_keeps_the_level_of_the_turn_it_continues(self):
+        code, t1 = self.session_turn("lv", "--tools", "all")
+        self.assertEqual((code, t1["state"]), (0, "done"), t1)
+        sess = os.path.join(self.state, "sessions", "lv", "session.json")
+        self.assertEqual(cd.read_json(sess)["last_tools"], "all")
+        real, other = cd.read_brief, []
+
+        def slow_stdin(args):  # another turn ends while the brief is still being read
+            with mock.patch.object(cd, "read_brief", real):
+                other.append(self.session_turn("lv", "--tools", "read"))
+            return real(args)
+        with mock.patch.object(cd, "read_brief", slow_stdin):
+            code, t3 = self.session_turn("lv")
+        self.assertEqual([(c, t["state"]) for c, t in other], [(0, "done")], other)
+        self.assertEqual((code, t3["state"]), (0, "done"), t3)
+        self.assertEqual(self.meta(t3)["options"]["tools"], "read")
+        self.assertEqual(cd.read_json(sess)["last_tools"], "read")
 
     def test_the_turns_options_are_re_supplied(self):
         # R5-14: context_tier only with --long-context; each turn takes its own options.

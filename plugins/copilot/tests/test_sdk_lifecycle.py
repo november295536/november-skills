@@ -29,6 +29,9 @@ class SdkIsolate(SdkConversationEnv):
         self.assertEqual((code, s["state"]), (0, "done"), s)
         work = os.path.join(s["run_dir"], "work")
         self.assertEqual(s["cwd"], os.path.join(work, "sub"))
+        roots = self.meta(s)["policy_roots"]  # the rest of the clone is read without the judge at auto
+        self.assertIn(work, roots)
+        self.assertNotIn(r, roots)
         self.assertEqual(self.create_params()[0]["workingDirectory"], s["cwd"])
         self.assertFalse(os.path.exists(os.path.join(r, "sub", "made.txt")))
         self.assertEqual(s["files_changed"], [{"status": "A", "path": "sub/made.txt"}])

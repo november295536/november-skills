@@ -7,7 +7,7 @@ set -e
 sub=$1; [ $# -gt 0 ] && shift
 case "$sub" in
   fmt)      exec terraform fmt -check -diff -recursive "${1:-.}" ;;
-  validate) [ -d .terraform ] || {
+  validate) [ -d "${TF_DATA_DIR:-.terraform}" ] || {
               echo "tf-readonly: not initialised: run terraform init first (tf-readonly cannot)" >&2; exit 2; }
             exec terraform validate -no-color ;;
   version)  exec terraform version ;;

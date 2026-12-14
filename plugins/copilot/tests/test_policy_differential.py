@@ -198,7 +198,7 @@ class Model:
         cwd = os.path.realpath(state["pwd"])
         # redirection targets resolve against the policy's base, so a wrong base shows as a wrong file
         # (with an untracked cd the policy uses no base: the command goes to the caller or the judge)
-        rbase = seg.base if seg.base is not None and not self.p.cd_untracked else cwd
+        rbase = seg.base if seg.base is not None and not cd_untracked(self.p) else cwd
         fds = {0: fd0, 1: fd1, 2: ("ERR",)}
         opened = set()
         for r in seg.redirs:
@@ -273,6 +273,10 @@ class Model:
             if fds[fd][0] == "FILE":
                 self.events[fds[fd][1]].append((e, tag))
         return self.exit
+
+
+def cd_untracked(p):
+    return any(s.name in P.CD_NAMES and not s.tracked_cd for s in p.segments)
 
 
 def excluded(p, tree, stubs, work, home):
@@ -376,7 +380,7 @@ def compare(p, model, recs, proc, before, after):
         return out
 
     for e in model.execs:
-        if not p.cd_untracked and e.seg.base is not None and os.path.realpath(e.seg.base) != e.cwd:
+        if not cd_untracked(p) and e.seg.base is not None and os.path.realpath(e.seg.base) != e.cwd:
             problems.append(f"segment {e.seg.index}: base {e.seg.base} but ran in {e.cwd}")
     writes = collections.defaultdict(list)
     for e in model.execs:
@@ -622,7 +626,13 @@ SHAPES = [
     "(( $({x}) + 1 ))", "while read l; do {x}; done <<< 'q'", "{x} 2>&1 >/dev/null | {y}", "{x} # c\n{y}",
     "{x} \\\n  arg", "A=1 B='a b' {x}", "echo \"$(echo \"$({x})\")\"", "{x} > out 2>/dev/null; {y}",
     "for ((i=0; i<1; i++)); do {x}; done", "a9 <<-EOF\n\t$({x})\n\tEOF\n", "echo $(( 1 + $({x}) ))",
+    "echo $(case k in (k) {x};; esac)", 'echo "$(case k in (k) {x};; *) {y};; esac)"', "echo `case k in k) {x};; esac`",
+    "a9 <(case k in (k) {x}; esac)",
 ]
+# A case pattern's `)` inside a substitution without the optional `(`: bash 3.2 rejects these, zsh runs them.
+ZSH_SHAPES = ["echo $(case k in k) {x};; esac)", 'echo "$(case k in k) {x};; *) {y};; esac)"',
+              "a9 <(case k in k) {x}; esac)", "echo $(case k in j|k) case j in j) {x};; esac;; esac; {y})",
+              "echo $(case k in k) echo $(case j in j) {x};; esac);; esac)"]
 
 
 def gen_shell(rng, depth=0):
@@ -638,10 +648,17 @@ class Extraction(unittest.TestCase):
     among the commands `extract` finds, through loops, functions, substitutions, heredocs and redirections."""
 
     def test_bash_runs_nothing_extract_misses(self):
-        root = os.path.realpath(tempfile.mkdtemp(prefix="policy-extract-"))
         rng = random.Random(SEED)
         corpus = list(dict.fromkeys([s.format(x="a1 x", y="a2", z="a3") for s in SHAPES] +
                                     [gen_shell(rng) for _ in range(int(os.environ.get("EXTRACT_CORPUS", "400")))]))
+        self.check(BASH, corpus, 0.8)
+
+    @unittest.skipUnless(os.path.exists("/bin/zsh"), "needs /bin/zsh")
+    def test_zsh_case_patterns_inside_substitutions(self):
+        self.check("/bin/zsh", [s.format(x="a1 x", y="a2", z="a3") for s in ZSH_SHAPES], 1)
+
+    def check(self, shell, corpus, ran_share):
+        root = os.path.realpath(tempfile.mkdtemp(prefix="policy-extract-"))
         try:
             stubs = os.path.join(root, "stubs")
             os.makedirs(stubs)
@@ -656,7 +673,7 @@ class Extraction(unittest.TestCase):
                 os.makedirs(case)
                 log = os.path.join(case, "log")
                 try:
-                    err = subprocess.run([BASH, "-c", text + "\nwait\n"], cwd=case, stdin=subprocess.DEVNULL,
+                    err = subprocess.run([shell, "-c", text + "\nwait\n"], cwd=case, stdin=subprocess.DEVNULL,
                                          capture_output=True, timeout=10,
                                          env={"PATH": stubs, "RUN_LOG": log, "HOME": case}).stderr
                 except subprocess.TimeoutExpired:  # a generated function can recurse forever
@@ -666,7 +683,7 @@ class Extraction(unittest.TestCase):
                     with open(log) as f:
                         ran = set(f.read().split())
                 try:
-                    found = {c.argv[0].rsplit("/", 1)[-1] for c in P.extract(text)}
+                    found = {c.argv[0].rsplit("/", 1)[-1] for c in P.extract(text) if c.argv}
                 except P.Undecidable:
                     return text, ran, b"syntax error" in err or None
                 return text, ran, found
@@ -679,7 +696,7 @@ class Extraction(unittest.TestCase):
         # unparseable text goes to the caller; bash must reject it too
         unparsed = [t for t, _, found in results if found is None]
         self.assertEqual(unparsed, [])
-        self.assertGreater(sum(1 for _, ran, _ in results if ran), 0.8 * len(results))
+        self.assertGreaterEqual(sum(1 for _, ran, _ in results if ran), ran_share * len(results))
         self.assertEqual(missed, [], f"{len(missed)} commands ran unseen; first: {missed[:5]}")
 
 

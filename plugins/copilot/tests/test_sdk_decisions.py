@@ -240,7 +240,7 @@ class Approvals(DecisionEnv):
                           "command": "curl https://example.com", "stage": "rule", "judge": None, "agent_id": None})
         self.assertEqual(set(a), {"id", "tool_call_id", "tool", "target", "command", "detail", "agent_id", "stage",
                                   "rule_reason", "judge", "deadline"})
-        self.assertIn("can reach a remote service", a["rule_reason"])
+        self.assertIn("not on the local command list", a["rule_reason"])
         code, r = self.cli("approve", rid)
         self.assertEqual((code, r["kind"]), (3, "usage"), r)  # --id is required
         code, r = self.cli("approve", rid, "--id", "a1")
@@ -492,7 +492,7 @@ class Supervising(DecisionEnv):
         self.assertEqual({k: approval[k] for k in ("run_id", "model", "id", "tool", "command")},
                          {"run_id": aid, "model": "m1", "id": "a1", "tool": "bash",
                           "command": "curl https://a.example"})
-        self.assertIn("can reach a remote service", approval["rule_reason"])
+        self.assertIn("not on the local command list", approval["rule_reason"])
         self.assertTrue(question["deadline"].endswith("Z") and approval["deadline"].endswith("Z"))
         # The first run that waits for the caller comes back, with every run's state.
         t0 = time.monotonic()
@@ -515,6 +515,18 @@ class Supervising(DecisionEnv):
         for rid in (aid, qid):
             self.assertEqual(self.finish(rid)[1]["state"], "done")
         self.assertEqual(self.cli("pending"), (0, {"pending": []}))
+
+    def test_repeated_waits_reach_a_run_that_waits_behind_an_ended_one(self):
+        done = self.start("--tools", "read", turn=[{"message": "done"}])
+        self.assertEqual(self.finish(done["run_id"])[1]["state"], "done")
+        a = self.start("--tools", "read", *SHELL, turn=[bash("curl https://a.example", "t1"), {"message": "ok"}])
+        for _ in range(2):  # the ended run listed first does not hide the approval
+            code, w = self.cli("wait", "--any", done["run_id"], a["run_id"], "60")
+            self.assertEqual((code, w["run_id"], w["state"]), (124, a["run_id"], "waiting_approval"), w)
+        self.cli("approve", a["run_id"], "--id", "a1")
+        self.assertEqual(self.finish(a["run_id"])[1]["state"], "done")
+        code, w = self.cli("wait", "--any", done["run_id"], a["run_id"], "60")
+        self.assertEqual((code, w["run_id"], w["state"]), (0, done["run_id"], "done"), w)
 
     def test_wait_timeout_prints_the_state(self):
         self.save_scenario(turn=[{"wait": 30}, {"message": "late"}])
