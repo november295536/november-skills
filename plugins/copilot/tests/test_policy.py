@@ -450,7 +450,8 @@ class LocalAndRemote(unittest.TestCase):
         self.assertEqual(cmd.stdin[0]["body"], "$(x)")
         self.assertEqual([c.argv[0] for c in P.extract("cat <<EOF\n$(x)\nEOF")], ["cat", "x"])
         self.assertEqual([c.argv[0] for c in P.extract("cat <<'EOF'\n$(x)\nEOF")], ["cat"])
-        self.assertEqual([c.dyn[0] for c in P.extract("$a; cur*; ls; \"$a\"; \"$a\"*")], [True, "g", False, "q", True])
+        self.assertEqual([c.dyn[0] for c in P.extract("$a; cur*; ls; \"$a\"; \"$a\"*; \"$@\"; \"${a[@]}\"")],
+                         [True, "g", False, "q", True, True, True])
         for text in ("echo 'a", 'echo "a', "echo $(a", "echo `a", "(ls"):
             with self.subTest(text=text), self.assertRaises(P.Undecidable):
                 P.extract(text)
@@ -649,8 +650,9 @@ class ReadByNameDetails(unittest.TestCase):
             ("sort --compress-prog=./x f", "caller"), ("sort -k2 f", "approve"),
             # exec in a cluster or attached; without a placeholder fd appends the path
             ("fd -Hx git push", "deny"), ("fd -Ix git push", "deny"), ("fd --exec=git push", "deny"),
-            ("fd -H -x git push", "deny"), ("fd -xH git push", "caller"),
-            ("fd -e md -x gh pr view", "caller"), ("fd -e sh -x bash -c", "caller")])
+            ("fd -H -x git push", "deny"), ("fd -xH git push", "deny"), ("fd -xH wc -l", "caller"),
+            ("fd -e md -x gh pr view", "caller"), ("fd -e sh -x bash -c", "caller"),
+            ("fd -x git push \\; -xecho done", "deny")])
 
     def test_sed_scripts(self):
         self.table([
@@ -665,6 +667,13 @@ class ReadByNameDetails(unittest.TestCase):
             # brackets hold the delimiter
             ("sed 's/[^/]*$//' a.txt", "approve"), ("sed 's/[/]/_/g' f", "approve"),
             ("sed 's/[[:space:]/]//' f", "approve"), ("sed '/[a/b]/e git push' a.txt", "caller"),
+            # but not in a replacement or a y string
+            ("sed 's/(/[/g;1e git push;s/)/]/g' f", "caller"), ("sed 's/a/[/e;s/x/]/' f", "caller"),
+            ("sed 's/old/[new/w logs/[2026]/out' f", "caller"), ("sed 's/^/[/' f", "approve"),
+            ("sed 'y/()/[]/' f", "approve"),
+            ("sed -n '1,10p' -- ./notes.txt", "approve"), ("sed -n -- '1,10p' -notes.txt", "approve"),
+            ("sed -n '1,10p' f -e '1e date'", "caller"), ("sed -n '1,10p' f -f prog.sed", "caller"),
+            ('sed -e"$x" p', "caller"),
             # options after the operand, and BSD's separate -i suffix
             ("sed data.txt -e 'e printf ok'", "caller"), ("sed -i bak -e '/x/w /dev/null' input", "caller"),
             ("sed -I '' '1e date' f", "caller"), ("sed -i 's/a/b/' f", "approve"), ("sed -i -e 's/a/b/' f", "approve"),
@@ -694,7 +703,12 @@ class ReadByNameDetails(unittest.TestCase):
             ('gawk --source="$p" f', "caller"), ('awk -F "$sep" \'{print $1}\' f', "approve"),
             ("gawk -W source='BEGIN{system(\"date\")}' f", "caller"), ("gawk --fil=rules.awk f", "caller"),
             ("gawk --sou='BEGIN{system(\"date\")}' f", "caller"), ("gawk -bf prog.awk f", "caller"),
-            ("gawk -nF : 'BEGIN{system(\"git push\")}' a.txt", "caller")])
+            ("gawk -nF : 'BEGIN{system(\"git push\")}' a.txt", "caller"),
+            ('gawk -e"$p" f', "caller"), ('awk -F"$sep" \'{system("git push")}\' f', "caller"),
+            ('awk -F"$sep" \'{print $1}\' f', "approve"),
+            # a ; or } inside a string does not end the print
+            ("awk '{printf \"%s;%s\\n\", $1, $2 > \"out.csv\"}' f", "caller"),
+            ("awk '{print \"a;b\" > \"out\"}' f", "caller")])
 
     def test_words_assembled_after_a_known_subcommand(self):
         self.table([
@@ -702,8 +716,12 @@ class ReadByNameDetails(unittest.TestCase):
             ('git diff -- "$f"', "approve"), ('git show "$sha"', "approve"),
             ('base=$(git merge-base main HEAD); git diff "$base" --stat', "approve"), ("git log -- src/*.ts", "approve"),
             # an unquoted expansion may split into more words; git grep has program-running options
-            ("base=$(git merge-base main HEAD); git diff $base --stat", "caller"),
+            ("base=$(git merge-base main HEAD); git diff $base --stat", "approve"),
+            ("git log $sha -1", "approve"), ("git diff $(git merge-base main HEAD)", "approve"),
+            ("git show $c:path", "approve"), ("git log -1 -- $f", "approve"), ("git diff -- $path", "approve"),
+            # a directory value must stay one word
             ("repo='docs version'; git -C $repo status", "caller"), ("git -C */ status", "caller"),
+            ('git -C "${dirs[@]}" status', "caller"), ('git -C "$@" status', "caller"), ("git log $opt", "approve"),
             ('git grep "${options[@]}" -e needle', "caller"), ("find . -name '*.go' -exec git log {} \\;", "approve"),
             ('for d in */; do git -C "$d" status -s; done', "approve"), ("git ls-files | xargs git blame -s", "approve"),
             ('gh pr view "$PR" --json title', "caller"),
@@ -732,7 +750,8 @@ class ReadByNameDetails(unittest.TestCase):
             ('git --work-tree="$w" --git-dir="$g" push origin main', "deny"), ('npm --registry="$r" publish', "deny"),
             # the method itself is unknown
             ('gh api -X "$m" /user', "caller"), ('curl -X"$m" https://x', "caller"),
-            ('curl --request="$m" https://x', "caller"), ('gh api --method="$m" /user', "caller")])
+            ('curl --request="$m" https://x', "caller"), ('gh api --method="$m" /user', "caller"),
+            ('curl -sSd"$body" https://x', "deny"), ('http https://x "q==$v"', "caller")])
 
     def test_inline_python(self):  # inline code asks, whatever it does
         self.table([

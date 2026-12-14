@@ -13,8 +13,8 @@ Fixes from a real multi-run review batch, where several runs were hard to superv
   `curl`/`wget` with a body or a write method in any `--next` transfer, `gh api graphql -X POST`, `git send-email`,
   `helm upgrade`, `kubectl` and `helm` writes after global options, …) are denied wherever they appear (inside
   `sh -c`, `$(…)`, `xargs`, loops); remote reads of a known shape (`gh`, `aws`, `terraform`, `kubectl`, `helm`)
-  run; every command not on the local list comes to you, as do words built at run time in remote tools (quoted ones
-  in git's local reads excepted: `git show "$sha"` runs; a write stays denied when only an option's value is built,
+  run; every command not on the local list comes to you, as do words built at run time in remote tools (git's
+  local reads excepted: `git show $sha` runs; a write stays denied when only an option's value is built,
   as in `terraform -chdir="$d" apply`), any `git -c`, programs fed to a shell on stdin with an expansion, `sed` and
   `awk` programs that run commands, write files or are built at run time, and `fd -x`/`rg --pre` commands that are
   not local.

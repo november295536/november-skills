@@ -87,8 +87,8 @@ worst verdict. A rule approval is final, so it is kept simple and certain; when 
   here-string to an interpreter), whatever it does; a secret read; any other use of a table tool; a git subcommand
   that reaches a remote, runs hooks, an editor or a command of its own (`commit`, `rebase`, aliases, …) and any
   `git -c`; a word built at run time in `gh`, `aws`, `terraform`, `kubectl`, `helm` or a package manager, and in git
-  except as a double-quoted positional word of a local read other than `grep` or a double-quoted
-  `-C`/`--git-dir`/`--work-tree` value (`git show "$sha"` runs; an unquoted `$x` may split, so it asks;
+  except as a positional word of a local read other than `grep` or a double-quoted single-word
+  `-C`/`--git-dir`/`--work-tree` value (`git show $sha` runs; `git -C $d` may split, so it asks;
   `git "$op"` and `gh pr view "$n"` ask); a program fed to a shell on stdin that contains an expansion; an
   assignment to a variable that makes a command load code or run a program (`GIT_*`, `PATH`, a pager other than
   `cat`, `LD_*`, …); `printf -v` or `%n`; `rg --pre`, `split --filter`, `sort --compress-program`; a command name

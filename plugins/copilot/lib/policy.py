@@ -1083,6 +1083,7 @@ class _Lexer:
         glob = bool(re.search(r"[*?]|\[.*\]|\{.*(,|\.\.).*\}", "".join(unq)))
         bare = not quoted and plain
         # "q": every expansion double-quoted, one field; "g": a glob alone, which expands to existing paths
+        split = split or bool(re.search(r"\$(\{[!#]?)?[@*]|\[[@*]\]\}", t[start:i]))  # "$@", "${a[@]}" still split
         dyn = True if split or glob and dyn else "q" if dyn else "g" if glob else False
         return i, text, dyn, quoted, Word(text, plain, bare and text.isdigit(), not quoted,
                                                  t[start:i] if not quoted else None)
@@ -1514,12 +1515,12 @@ def _sed_scripts(args, dyn):
     """sed's scripts as (text, built at run time, maybe): every -e, else the first operand; `maybe` marks the word
     BSD would run after taking the first as -i's suffix. None when one comes from a file or the options leave it
     unclear which word is the script."""
-    scripts, k, given, suffix = [], 0, False, None
+    scripts, k, given, suffix, ended = [], 0, False, None, False
     while k < len(args):
         a = args[k]
         nxt = (args[k + 1], dyn[k + 1]) if k + 1 < len(args) else ("", False)
         if a == "--":
-            k += 1
+            k, ended = k + 1, True
             break
         if not a.startswith("-") or a == "-":
             break
@@ -1540,20 +1541,23 @@ def _sed_scripts(args, dyn):
             rest = body[j + 1:]
             if ch == "f":
                 return None
+            attached = rest or dyn[k - 1]  # `-e"$x"`: the value is in this word
             if ch == "e":
-                scripts.append((rest, dyn[k - 1], False) if rest else (*nxt, False))
-                given, k = True, k + (0 if rest else 1)
+                scripts.append((rest, dyn[k - 1], False) if attached else (*nxt, False))
+                given, k = True, k + (0 if attached else 1)
                 break
             if ch == "l":
-                k += 0 if rest else 1
+                k += 0 if attached else 1
                 break
             if ch in "iI":
                 # BSD takes the next word as the backup suffix, GNU does not: both readings are checked below
                 if not rest and k < len(args) and not args[k].startswith("-"):
                     suffix = k
                 break
-    if any(a.startswith("-") and a != "-" for a in args[k + 1:]):
-        return None  # GNU reads options after the operands too
+    later = [] if ended else args[k + 1:]
+    later = later[:later.index("--")] if "--" in later else later
+    if any(a.startswith("-") and a != "-" for a in later):
+        return None  # GNU reads options after the operands too, up to a --
     if not given and k < len(args):
         scripts.append((args[k], dyn[k], False))
         if suffix == k and k + 1 < len(args):
@@ -1566,9 +1570,9 @@ def _sed_why(script, loose=False):
     script had expansions, which the text leaves out, so an address part may be missing."""
     s, i, n = script, 0, len(script)
 
-    def regex_end(i, d):
+    def regex_end(i, d, brackets=True):
         while i < n and s[i] != d:
-            if s[i] == "[":  # a delimiter inside a bracket expression does not end the regex
+            if brackets and s[i] == "[":  # a delimiter inside a bracket expression does not end the regex
                 j = i + 1 + (s[i + 1:i + 2] == "^")
                 j += s[j:j + 1] == "]"
                 while j < n and s[j] != "]":
@@ -1643,7 +1647,7 @@ def _sed_why(script, loose=False):
                 if i >= n or s[i] in "\\\n":
                     raise ValueError
                 d = s[i]
-                i = regex_end(regex_end(i + 1, d), d)
+                i = regex_end(regex_end(i + 1, d, c == "s"), d, False)  # a replacement or y string has none
                 while c == "s" and i < n and s[i] not in ";\n}":
                     if s[i] == "e":
                         return "runs a command"
@@ -1690,10 +1694,11 @@ def _awk_programs(args, dyn):
             if ch in "fEilW":
                 return None
             if ch in "eFv":
+                attached = rest or dyn[k - 1]  # `-F"$s"`: the value is in this word
                 if ch == "e":
-                    progs.append((rest, dyn[k - 1]) if rest else nxt)
+                    progs.append((rest, dyn[k - 1]) if attached else nxt)
                     given = True
-                k += 0 if rest else 1
+                k += 0 if attached else 1
                 break
     if not given and k < len(args):
         progs.append((args[k], dyn[k]))
@@ -1759,14 +1764,15 @@ HELM_CALLER = _pflag(HELM_GLOBALS_CALLER)
 
 
 def _neutral(w):
-    """A word built at run time with its literal option name or prefix kept and the rest read as GET (`-d"$x"`
-    keeps -d; lower case, so `-s` does not become curl's -sG)."""
-    if "=" in w and not w.startswith("="):
-        return w.partition("=")[0] + "=GET"
+    """A word built at run time with its literal option name or prefix kept and the rest read as GET (lower case
+    after a short option, so `-s` does not become curl's -sG)."""
+    m = re.match(r"[^=]+=+", w)
+    if m:  # every = kept: HTTPie's q==v is a query, q=v a body field
+        return m.group() + "GET"
     if w.startswith("s3://"):
         return "s3://GET"
     if len(w) >= 2 and w[0] == "-" and w[1].isalpha() and not w.startswith("--"):
-        return w[:2] + "get"
+        return w + "get"  # the whole literal cluster: -sSd"$b" is still -d
     return "GET"
 
 
@@ -2689,7 +2695,7 @@ class Policy:
             dirs = {j + 1 for j in range(head) if args[j] in ("-C", "--git-dir", "--work-tree")} | \
                 {j for j in range(head) if args[j].startswith(("--git-dir=", "--work-tree="))}
             if sub in GIT_READS and not configs and \
-                    all(not d or (d in ("q", "g") and j > head and not args[j].startswith("-"))
+                    all(not d or (j > head and not args[j].startswith("-"))
                         or (d == "q" and j in dirs) for j, d in enumerate(dyn)):
                 return None
         return f"{name} with a word built at run time"
@@ -2794,8 +2800,8 @@ class Policy:
                           next((ch in "xX" for ch in a[1:] if ch in "xX" or ch in FD_VALUE_SHORT), False)):
                     k += 1
                     continue
-                if a[:2] != "--" and a[-1] not in "xX":
-                    return Decision("caller", f"fd {a}: a command attached to an exec option")
+                if a[:2] != "--" and a[-1] not in "xX":  # the worst clause wins, so keep scanning
+                    out.append(Decision("caller", f"fd {a}: a command attached to an exec option"))
                 j = k + 1
                 while j < len(args) and args[j] != ";":
                     j += 1
@@ -2900,7 +2906,9 @@ class Policy:
             return Decision("caller", (chk or {}).get("why") or f"{' '.join(seg.norm[:3])} is not a known read")
         if name in ("awk", "gawk", "mawk", "nawk"):
             progs = _awk_programs(args, cmd.dyn[1:])
-            if progs is None or any(d or re.search(r"system|getline|\||\bprintf?\b[^;{}]*>", p) for p, d in progs):
+            if progs is None or any(d or re.search(r"system|getline|\|", p) or
+                                    re.search(r"\bprintf?\b[^;{}]*>", re.sub(r'"(\\.|[^"\\])*"', '""', p))
+                                    for p, d in progs):
                 return Decision("caller", f"{name} program that may run a command or write a file")
         if name == "sed":
             scripts, loose = _sed_scripts(args, cmd.dyn[1:]), any(cmd.dyn[1:])

@@ -1715,8 +1715,6 @@ def start_run(opts, brief, wait, resume=None, held=None, sdk=None, inherit=False
                 raise RuntimeError(f"supervisor did not start in time, so the run is stopped; see "
                                    f"{run_dir}/supervisor.log")
             time.sleep(0.05)
-        if "publish" in undo:
-            publish_turn(run_dir, opts["session"], undo["publish"])
     except BaseException:
         if launched:  # a supervisor that starts late honours the stop and never starts Copilot
             open(os.path.join(run_dir, "stop-requested"), "w").close()
@@ -1741,20 +1739,6 @@ def start_run(opts, brief, wait, resume=None, held=None, sdk=None, inherit=False
     emit({"run_id": run_id, "run_dir": run_dir, "session": opts["session"], "session_uuid": meta["session_uuid"],
           "resumed_from": meta["resumed_from"], "state": "running", "warnings": meta["warnings"]})
     return EXIT_OK
-
-
-def publish_turn(run_dir, session, fields):
-    """Make a started turn the session's current one, still under the session lock. The run lock keeps this apart
-    from the supervisor recording the turn's end in session.json."""
-    fd = flock(os.path.join(run_dir, "lock"))
-    try:
-        path = os.path.join(session_dir(session), "session.json")
-        sess = read_json(path, {})
-        if not unknown_format(sess):
-            sess.update(fields)
-            write_json_atomic(path, stamped(sess))
-    finally:
-        os.close(fd)
 
 
 def supervisor_env(tmpdir):
@@ -1845,8 +1829,7 @@ def prepare_run(opts, brief, run_id, run_dir, created, resume=None, sdk=None, in
     if sess is not None:
         if undo is not None:  # a launch that fails before the supervisor starts puts the record back
             undo["session"] = read_json(sess_path)
-            # the turn and its level become the session's only once the supervisor has taken over (start_run)
-            undo["publish"] = {"current_run": run_id, "last_tools": opts["tools"]}
+        # the turn and its level become the session's only once the supervisor takes over (publish_turn)
         sess.update(pinned={k: opts[k] for k in ("cwd", "isolate", "sandbox")}, attempted=True)
         write_json_atomic(sess_path, stamped(sess))
 
@@ -3330,6 +3313,16 @@ def release_lease(ctx):
         os.close(ctx.pop("lease"))
 
 
+def publish_turn(meta):
+    """Make this turn the session's current one: by the supervisor, before `ready`, while it holds the session lock
+    and the lease, so a launcher that never sees it start leaves the previous turn and level."""
+    path = os.path.join(session_dir(meta["session"]), "session.json")
+    sess = read_json(path, {})
+    if not unknown_format(sess):
+        sess.update(current_run=meta["run_id"], last_tools=meta["options"]["tools"])
+        write_json_atomic(path, stamped(sess))
+
+
 def _supervise(run_dir, ctx):
     state = {"stop": False}
     signal.signal(signal.SIGTERM, lambda *_: state.update(stop=True))
@@ -3339,9 +3332,11 @@ def _supervise(run_dir, ctx):
     sup_path = os.path.join(run_dir, "supervisor.json")
     sup = {"pid": os.getpid(), "start": proc_start(os.getpid())}
     write_json_atomic(sup_path, sup)
+    stop_file = os.path.join(run_dir, "stop-requested")
+    if meta.get("session") and not os.path.exists(stop_file):
+        publish_turn(meta)
     release_lease(ctx)
     open(os.path.join(run_dir, "ready"), "w").close()
-    stop_file = os.path.join(run_dir, "stop-requested")
 
     def stop_wanted():
         return state["stop"] or os.path.exists(stop_file)
