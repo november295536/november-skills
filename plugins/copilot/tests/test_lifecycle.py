@@ -136,6 +136,16 @@ class Runs(Env):
         with self.assertRaises(OSError):
             os.fstat(lock)
 
+    def test_a_supervisor_that_cannot_mark_ready_puts_the_turn_back(self):
+        os.makedirs(cd.session_dir("s1"))
+        path = os.path.join(cd.session_dir("s1"), "session.json")
+        cd.write_json_atomic(path, {"current_run": "earlier", "last_tools": "read"})
+        run_dir = self.prepare_here("--session", "s1")
+        with mock.patch.object(cd, "mark_ready", side_effect=OSError("no space")), self.assertRaises(OSError):
+            self.supervise_here(run_dir)
+        sess = cd.read_json(path)
+        self.assertEqual((sess["current_run"], sess["last_tools"]), ("earlier", "read"))
+
     def test_main_hands_the_supervisor_the_session_lock_it_was_given(self):
         run_dir, path = self.prepare_here("--session", "s1"), cd.session_lock_path("s1")
         lock, free = cd.flock(path), []

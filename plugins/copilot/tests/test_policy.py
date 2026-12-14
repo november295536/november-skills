@@ -674,6 +674,10 @@ class ReadByNameDetails(unittest.TestCase):
             ("sed -n '1,10p' -- ./notes.txt", "approve"), ("sed -n -- '1,10p' -notes.txt", "approve"),
             ("sed -n '1,10p' f -e '1e date'", "caller"), ("sed -n '1,10p' f -f prog.sed", "caller"),
             ('sed -e"$x" p', "caller"),
+            # BSD -i SUFFIX -- SCRIPT; a built word is never --
+            ("sed -i '' -- '1w out' f", "caller"), ("sed -i bak -- '1e git push' f", "caller"),
+            ("sed -I '' -- '1w out' f", "caller"), ("sed -i '' -- 's/a/b/' f", "approve"),
+            ("opt=expression; sed -n 'p' f --\"$opt\" 'w out'", "caller"),
             # options after the operand, and BSD's separate -i suffix
             ("sed data.txt -e 'e printf ok'", "caller"), ("sed -i bak -e '/x/w /dev/null' input", "caller"),
             ("sed -I '' '1e date' f", "caller"), ("sed -i 's/a/b/' f", "approve"), ("sed -i -e 's/a/b/' f", "approve"),
@@ -708,7 +712,11 @@ class ReadByNameDetails(unittest.TestCase):
             ('awk -F"$sep" \'{print $1}\' f', "approve"),
             # a ; or } inside a string does not end the print
             ("awk '{printf \"%s;%s\\n\", $1, $2 > \"out.csv\"}' f", "caller"),
-            ("awk '{print \"a;b\" > \"out\"}' f", "caller")])
+            ("awk '{print \"a;b\" > \"out\"}' f", "caller"),
+            # a " in a regex or a comment must not hide one
+            ("awk '{gsub(/\"/, \"\"); print > \"clean.csv\"}' f", "caller"), ("awk '/\"/ {print > \"q\"}' f", "caller"),
+            ("awk '# \"\n{print $1 > \"out\"}' f", "caller"), ("awk '/\\$@/' f", "approve"),
+            ('gawk -F"$sep" \'{print $1}\' -f rules.awk input', "caller")])
 
     def test_words_assembled_after_a_known_subcommand(self):
         self.table([
@@ -722,6 +730,11 @@ class ReadByNameDetails(unittest.TestCase):
             # a directory value must stay one word
             ("repo='docs version'; git -C $repo status", "caller"), ("git -C */ status", "caller"),
             ('git -C "${dirs[@]}" status', "caller"), ('git -C "$@" status', "caller"), ("git log $opt", "approve"),
+            ('git -C "${dirs[@]:1}" status', "caller"), ("git log -S'\"$@\"' --oneline", "approve"),
+            # only a real expansion splits: single-quoted text is literal
+            ("sh -c 'git push \"$@\"'", "deny"), ("find . -exec sh -c 'git push \"$@\"' _ {} +", "deny"),
+            ("trap 'git push \"$@\"' EXIT", "deny"),
+            ("find . -name '*.md' -exec sh -c 'wc -l \"$@\"' _ {} +", "approve"),
             ('git grep "${options[@]}" -e needle', "caller"), ("find . -name '*.go' -exec git log {} \\;", "approve"),
             ('for d in */; do git -C "$d" status -s; done', "approve"), ("git ls-files | xargs git blame -s", "approve"),
             ('gh pr view "$PR" --json title', "caller"),

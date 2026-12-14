@@ -1718,6 +1718,8 @@ def start_run(opts, brief, wait, resume=None, held=None, sdk=None, inherit=False
     except BaseException:
         if launched:  # a supervisor that starts late honours the stop and never starts Copilot
             open(os.path.join(run_dir, "stop-requested"), "w").close()
+            if "session" in undo:
+                abandon_turn(run_dir, opts["session"], undo["session"])
         else:
             shutil.rmtree(run_dir, ignore_errors=True)
             if "session" in undo:  # still under the session lock
@@ -3313,14 +3315,54 @@ def release_lease(ctx):
         os.close(ctx.pop("lease"))
 
 
+TURN_FIELDS = ("current_run", "last_tools")
+
+
+def set_turn(session, fields, only_if=None):
+    """Set session.json's current turn and level (None removes one); with `only_if`, only while it names that run.
+    Returns the values it replaced. The caller holds the session lock."""
+    path = os.path.join(session_dir(session), "session.json")
+    sess = read_json(path, {})
+    if unknown_format(sess) or only_if and sess.get("current_run") != only_if:
+        return None
+    before = {k: sess.get(k) for k in TURN_FIELDS}
+    for k in TURN_FIELDS:
+        if fields.get(k) is None:
+            sess.pop(k, None)
+        else:
+            sess[k] = fields[k]
+    write_json_atomic(path, stamped(sess))
+    return before
+
+
 def publish_turn(meta):
     """Make this turn the session's current one: by the supervisor, before `ready`, while it holds the session lock
     and the lease, so a launcher that never sees it start leaves the previous turn and level."""
-    path = os.path.join(session_dir(meta["session"]), "session.json")
-    sess = read_json(path, {})
-    if not unknown_format(sess):
-        sess.update(current_run=meta["run_id"], last_tools=meta["options"]["tools"])
-        write_json_atomic(path, stamped(sess))
+    return set_turn(meta["session"], {"current_run": meta["run_id"], "last_tools": meta["options"]["tools"]})
+
+
+def abandon_turn(run_dir, session, before):
+    """A turn whose launcher gave up after starting its supervisor, which may have published it: once that
+    supervisor has ended, the session gets its previous turn and level back."""
+    summary = os.path.join(run_dir, "summary.json")
+    if os.path.exists(os.path.join(run_dir, "supervisor.json")):
+        deadline = time.time() + LAUNCH_TIMEOUT
+        while not os.path.exists(summary) and time.time() < deadline:
+            time.sleep(0.05)
+    fd = None
+    if os.path.exists(summary):  # the supervisor gave the shared session lock up: take it again
+        fd = flock(session_lock_path(session), blocking=False)
+        if fd is None:  # a later turn holds it and publishes its own
+            return
+    try:
+        set_turn(session, {k: (before or {}).get(k) for k in TURN_FIELDS}, only_if=os.path.basename(run_dir))
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def mark_ready(run_dir):
+    open(os.path.join(run_dir, "ready"), "w").close()
 
 
 def _supervise(run_dir, ctx):
@@ -3333,10 +3375,14 @@ def _supervise(run_dir, ctx):
     sup = {"pid": os.getpid(), "start": proc_start(os.getpid())}
     write_json_atomic(sup_path, sup)
     stop_file = os.path.join(run_dir, "stop-requested")
-    if meta.get("session") and not os.path.exists(stop_file):
-        publish_turn(meta)
+    prev = publish_turn(meta) if meta.get("session") and not os.path.exists(stop_file) else None
+    try:
+        mark_ready(run_dir)
+    except BaseException:
+        if prev is not None:  # still under the session lock and the lease
+            set_turn(meta["session"], prev)
+        raise
     release_lease(ctx)
-    open(os.path.join(run_dir, "ready"), "w").close()
 
     def stop_wanted():
         return state["stop"] or os.path.exists(stop_file)

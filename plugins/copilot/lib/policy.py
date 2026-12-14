@@ -1062,6 +1062,8 @@ class _Lexer:
                     plain = False
                 out.append(s)
                 quoted, dyn, i = True, dyn or d, j
+                # "$@", "${a[@]}", "${a[@]:1}" split even in double quotes
+                split = split or d and bool(re.search(r"(?<!\\)\$(\{!?)?[@*]|\[[@*]\][^}]*\}", raw))
             elif c == "`":
                 i, dyn, plain, split = self._backtick(i + 1), True, False, True
             elif c == "$":
@@ -1083,7 +1085,6 @@ class _Lexer:
         glob = bool(re.search(r"[*?]|\[.*\]|\{.*(,|\.\.).*\}", "".join(unq)))
         bare = not quoted and plain
         # "q": every expansion double-quoted, one field; "g": a glob alone, which expands to existing paths
-        split = split or bool(re.search(r"\$(\{[!#]?)?[@*]|\[[@*]\]\}", t[start:i]))  # "$@", "${a[@]}" still split
         dyn = True if split or glob and dyn else "q" if dyn else "g" if glob else False
         return i, text, dyn, quoted, Word(text, plain, bare and text.isdigit(), not quoted,
                                                  t[start:i] if not quoted else None)
@@ -1519,7 +1520,7 @@ def _sed_scripts(args, dyn):
     while k < len(args):
         a = args[k]
         nxt = (args[k + 1], dyn[k + 1]) if k + 1 < len(args) else ("", False)
-        if a == "--":
+        if a == "--" and not dyn[k]:  # `--"$x"` is not an end of options
             k, ended = k + 1, True
             break
         if not a.startswith("-") or a == "-":
@@ -1554,14 +1555,14 @@ def _sed_scripts(args, dyn):
                 if not rest and k < len(args) and not args[k].startswith("-"):
                     suffix = k
                 break
-    later = [] if ended else args[k + 1:]
-    later = later[:later.index("--")] if "--" in later else later
-    if any(a.startswith("-") and a != "-" for a in later):
+    ends = [j for j in range(k + 1, len(args)) if args[j] == "--" and not dyn[j]]
+    if not ended and any(a.startswith("-") and a != "-" for a in args[k + 1:ends[0] if ends else len(args)]):
         return None  # GNU reads options after the operands too, up to a --
     if not given and k < len(args):
         scripts.append((args[k], dyn[k], False))
-        if suffix == k and k + 1 < len(args):
-            scripts.append((args[k + 1], dyn[k + 1], True))
+        m = k + 1 + (k + 1 in ends)  # BSD: -i SUFFIX -- SCRIPT
+        if suffix == k and m < len(args):
+            scripts.append((args[m], dyn[m], True))
     return scripts
 
 
@@ -1669,6 +1670,8 @@ AWK_LONG_VALUE = ("--field-separator", "--assign")
 def _awk_programs(args, dyn):
     """awk's programs as (text, built at run time): every -e/--source, else the first operand. None when one comes
     from a file or an option that might supply one is not fully recognised."""
+    if any(re.match(r"-f|--fi(le?)?(=|$)", a) for a in args):
+        return None  # a program file, wherever it stands
     progs, k, given = [], 0, False
     while k < len(args):
         a = args[k]
@@ -2907,7 +2910,8 @@ class Policy:
         if name in ("awk", "gawk", "mawk", "nawk"):
             progs = _awk_programs(args, cmd.dyn[1:])
             if progs is None or any(d or re.search(r"system|getline|\|", p) or
-                                    re.search(r"\bprintf?\b[^;{}]*>", re.sub(r'"(\\.|[^"\\])*"', '""', p))
+                                    any(re.search(r"\bprintf?\b[^;{}]*>", t)  # stripping only adds hits
+                                        for t in (p, re.sub(r'"(\\.|[^"\\])*"', '""', p)))
                                     for p, d in progs):
                 return Decision("caller", f"{name} program that may run a command or write a file")
         if name == "sed":
