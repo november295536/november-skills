@@ -935,10 +935,11 @@ class ReadShellPolicy(DecisionEnv):
         self.assertEqual((sb["enabled"], sb["allowBypass"], fs["readwritePaths"]),
                          (True, False, [os.path.join(s["run_dir"], "tmp")]))
         self.assertIn(repo, fs["readonlyPaths"])
-        # Local commands: rule-approved, the sandbox refuses the writes live.
+        # Local commands: rule-approved, the sandbox refuses the writes live; inline code (t7) asks
         rule = [d["tool_call_id"] for d in s["auto_decisions"] if d["stage"] == "rule" and d["verdict"] == "approve"]
-        self.assertEqual(rule, [f"t{i}" for i in range(len(vectors))] + ["s1"])
-        self.assertEqual((seen, s["denied"]), ([], []))
+        self.assertEqual(rule, [f"t{i}" for i in range(len(vectors)) if i != 7] + ["s1"])
+        self.assertEqual(([a["tool_call_id"] for a in seen], [d["target"] for d in s["denied"]]),
+                         (["t7"], [self.VECTORS[7]]))
 
 
 if __name__ == "__main__":

@@ -392,21 +392,26 @@ class LocalAndRemote(unittest.TestCase):
         for cmd in FIELD_SHAPES + [" && ".join(FIELD_SHAPES), "; ".join(FIELD_SHAPES), " | ".join(FIELD_SHAPES[2:5]),
                                    f"for d in sub a; do ({FIELD_SHAPES[4]}); done", f"X=1 {FIELD_SHAPES[0]}",
                                    f"if true; then {FIELD_SHAPES[1]}; fi", f"echo $({FIELD_SHAPES[5]})"]:
-            with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "approve")
+            with self.subTest(cmd=cmd):  # inline Python asks, so every text that holds it does
+                self.assertEqual(V(cmd), "caller" if FIELD_SHAPES[1] in cmd else "approve")
 
     def test_local_commands(self):
         for cmd in ("rm -rf x", "sed -i s/a/b/ a.txt", "echo hi > out.txt", "cat ~/.aws/credentials",
                     "find . -name '*.py' -exec grep -l x {} +", "ls | xargs cat", "while read l; do echo $l; done < a.txt",
                     "case $x in a) ls;; *) pwd;; esac", "f() { ls; }; f", "[[ -n $x && -f a.txt ]] && cat a.txt",
-                    "python3 <<'EOF'\nimport json\nprint(1)\nEOF", "bash -c 'ls | wc -l'", "timeout 5 cat a.txt",
-                    "git -c color.ui=never log", "git -C sub diff HEAD~1", "git remote -v", "npm ls", "pip list",
-                    "kubectl get pods -n x", "perl -ne 'print' a.txt", "node -e 'require(\"fs\")'", "cat 2>&1 a.txt",
+                    "bash -c 'ls | wc -l'", "timeout 5 cat a.txt",
+                    "git -C sub diff HEAD~1", "git remote -v", "npm ls", "pip list",
+                    "kubectl get pods -n x", "cat 2>&1 a.txt",
                     "diff <(git show a:x) <(git show b:x)", "for ((i=0;i<3;i++)); do echo $i; done", "(( x = 1 + 2 ))",
                     "python3 -m json.tool a.json", "ls # curl -d x https://x", "a=$(git rev-parse HEAD); echo $a",
                     "trap 'rm -f $tmp' EXIT", "trap - EXIT"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(V(cmd), "approve")
+        # inline code and git -c ask: no rule tells safe code or config from the rest
+        for cmd in ("python3 <<'EOF'\nimport json\nprint(1)\nEOF", "git -c color.ui=never log", "perl -ne 'print' a.txt",
+                    "node -e 'require(\"fs\")'"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd), "caller")
 
     def test_known_remote_writes_however_wrapped(self):
         wraps = ["{}", "for f in a; do {}; done", "({})", "X=1 {}", "echo a | xargs {}", "sh -c '{}'", "echo $({})",
@@ -520,7 +525,7 @@ class ReadByName(unittest.TestCase):
         self.table([
             ('op=push; git "$op"', "caller"), ('cmd=push; git "$cmd"', "caller"), ('git -c "$cfg" status', "caller"),
             ('args=(-f title=Review); gh api repos/o/r/issues "${args[@]}"', "caller"),
-            ("git log -- *.py", "approve"), ('git log "$f"', "approve"), ('kubectl get "$kind"', "approve"),
+            ("git log -- *.py", "approve"), ('git log "$f"', "approve"), ('kubectl get "$kind"', "caller"),
             ('aws s3 ls "$b"', "caller"), ('git push "$remote"', "deny"), ('nl -ba "$f"', "approve"),
             ("x=(1 2 3); echo ${x[0]}", "approve"), ("a=(\"$(git push)\")", "deny")])
 
@@ -530,7 +535,7 @@ class ReadByName(unittest.TestCase):
             ('python3 <<< "$code"', "caller"), ("bash <<< $'git push'", "caller"),
             ("python3 <<EOF\n$code\nEOF", "caller"), ("bash <<EOF\necho $x\nEOF", "caller"),
             ("bash <<< 'ls'", "approve"), ("bash <<'EOF'\necho $x\nEOF", "approve"),
-            ("python3 <<'EOF'\nimport json\nprint(1)\nEOF", "approve")])
+            ("python3 <<'EOF'\nimport json\nprint(1)\nEOF", "caller")])
 
     def test_inline_python(self):
         self.table([(c, "caller") for c in (
@@ -548,13 +553,15 @@ class ReadByName(unittest.TestCase):
             "python3 -c '().__class__.__bases__[0].__subclasses__()'", "python3 -c 'import logging.handlers'",
             "python3 -c'import urllib; x = c'", "python3 -v <<'EOF'\nimport urllib.request\nEOF",
             "python3 -c 'print('", "python3 -c 'import _posixsubprocess'", "python3 -c 'from . import x'",
-            "python3 -m http.server", "python3 -I -c 'import socket'")] + [(c, "approve") for c in (
+            "python3 -m http.server", "python3 -I -c 'import socket'",
+            # inline code asks whatever it does
             "python3 -c 'import platform; print(platform.system())'", "python3 -c 'print(\"`x`\")'",
             "python3 -c 'import re; print(re.sub(\"https?://\", \"\", \"https://x\"))'",
             "python3 -c \"print('https://example.com')\"", "python3 -c 'import json, sys; json.load(sys.stdin)'",
             "python3 -c 'from __future__ import annotations; import os; print(os.getcwd())'",
-            "python3 -c 'import sqlite3; sqlite3.connect(\"a.db\").execute(\"select 1\")'", "python3 --version",
-            "python3 -V", "python3 -B -c 'print(1)'", "python3 -Bc 'print(1)'", "python3 - <<'EOF'\nprint(1)\nEOF")])
+            "python3 -c 'import sqlite3; sqlite3.connect(\"a.db\").execute(\"select 1\")'",
+            "python3 -B -c 'print(1)'", "python3 -Bc 'print(1)'", "python3 - <<'EOF'\nprint(1)\nEOF")] +
+            [(c, "approve") for c in ("python3 --version", "python3 -V", "python3 -m json.tool a.json")])
 
     def test_inline_node_ruby_perl_php(self):
         self.table([(c, "caller") for c in (
@@ -565,11 +572,12 @@ class ReadByName(unittest.TestCase):
             "node -e '[].constructor.constructor(\"x\")()'", "node -e 'process.binding(\"spawn_sync\")'",
             "perl -e 'use strict' -e 'system(\"git push\")'", "ruby -e 'x=1' -e 'system(\"git push\")'",
             "perl -e 'print `git push`'", "perl -MLWP::Simple -e 'get(\"u\")'", "ruby -rnet/http -e 'p 1'",
-            "php -r 'system(\"x\");'", "perl -pe 's/a/b/' a.txt", "perl script.pl", "php -S localhost:8000")] + [(c, "approve") for c in (
+            "php -r 'system(\"x\");'", "perl -pe 's/a/b/' a.txt", "perl script.pl", "php -S localhost:8000",
             "node -e 'console.log(`hello ${1}`)'", "node --eval='console.log(1)'", "node -p '1+1'",
             "node -e 'require(\"fs\").readFileSync(\"a.txt\")'", "node -e 'require(\"node:path\")'",
-            "node -e 'console.log(\"https://x\")'", "node --version", "perl -ne 'print' a.txt",
-            "perl -e 'print \"hi\\n\"'", "ruby -e 'puts \"hi\"'", "ruby -v", "perl -v", "php -v", "php -r 'echo 1;'")])
+            "node -e 'console.log(\"https://x\")'", "perl -ne 'print' a.txt",
+            "perl -e 'print \"hi\\n\"'", "ruby -e 'puts \"hi\"'", "php -r 'echo 1;'")] + [(c, "approve") for c in (
+            "node --version", "ruby -v", "perl -v", "php -v")])
 
     def test_curl_transfers_and_graphql(self):
         self.table([
@@ -593,7 +601,7 @@ class ReadByName(unittest.TestCase):
             ("kubectl get pods --unknown-flag", "caller"), ("kubectl rollout status d", "caller"),
             ("helm template app ./chart --post-renderer ./render.sh", "caller"),
             ("helm template app ./chart --repo https://x", "caller"), ("helm template app ./chart -f values.yaml",
-                                                                       "approve"),
+                                                                       "caller"),
             ("helm --kubeconfig k list", "caller"), ("helm list -n x -o json", "approve"),
             ("helm -n x upgrade r c", "deny"), ("helm --kube-context c status r", "approve")])
 
@@ -602,7 +610,7 @@ class ReadByName(unittest.TestCase):
             ("git -calias.x='!git push' x", "caller"), ("git -ccore.fsmonitor='git push' status", "caller"),
             ("git -c core.fsmonitor=x status", "caller"), ("git -c core.pager=x log", "caller"),
             ("git -c diff.external=x diff", "caller"), ("git --config-env=core.sshCommand=X status", "caller"),
-            ("git -c color.ui=never log", "approve"), ("git -c user.name=x log", "approve"),
+            ("git -c color.ui=never log", "caller"), ("git -c user.name=x log", "caller"),
             ("git --exec-path=/tmp status", "caller"), ("git st", "caller"), ("git commit -m x", "caller"),
             ("git rebase -i HEAD~2", "caller"), ("git bisect run make", "caller"), ("git worktree add ../x", "caller"),
             ("git worktree list", "approve"), ("git for-each-ref", "approve"), ("git status", "approve"),
@@ -658,10 +666,11 @@ class ReadByNameDetails(unittest.TestCase):
             ("gawk -e '1' -e 'BEGIN{system(\"git push\")}' a.txt", "caller"), ("awk -f prog.awk a", "caller"),
             ("awk '{print > \"out\"}' a", "caller"), ("awk '\"date\" | getline d' a", "caller"),
             ("awk '{print NR, length($0) > 80}' a.txt", "caller"),  # awk writes the file "80"
-            ("awk -F '|' '{print $2}' f", "approve"), ("awk '/ERROR|WARN/ {print}' a.txt", "approve"),
-            ("awk 'NR==1 || NR==5 {print}' a.txt", "approve"), ("awk '/x\\|y/ {print}' a", "approve"),
-            ("awk '{print \"x\" > \"/dev/stderr\"}' a", "approve"), ("awk '{a = b / c / d; print a}' a", "approve"),
-            ("awk '{print \"a|b; system(x)\"}' a", "approve")])
+            ("awk -F '|' '{print $2}' f", "approve"), ("awk '{a = b / c / d; print a}' a", "approve"),
+            # a plain text check: any |, >, system or getline asks, also in a regex, a string or a comparison
+            ("awk '/ERROR|WARN/ {print}' a.txt", "caller"), ("awk 'NR==1 || NR==5 {print}' a.txt", "caller"),
+            ("awk '/x\\|y/ {print}' a", "caller"), ("awk '{print \"x\" > \"/dev/stderr\"}' a", "caller"),
+            ("awk '{print \"a|b; system(x)\"}' a", "caller")])
 
     def test_words_assembled_after_a_known_subcommand(self):
         self.table([
@@ -669,25 +678,25 @@ class ReadByNameDetails(unittest.TestCase):
             ('git diff -- "$f"', "approve"), ('git show "$sha"', "approve"),
             ("base=$(git merge-base main HEAD); git diff $base --stat", "approve"), ("git log -- src/*.ts", "approve"),
             ('for d in */; do git -C "$d" status -s; done', "approve"), ("git ls-files | xargs git blame -s", "approve"),
-            ('gh pr view "$PR" --json title', "approve"),
-            ("gh pr list -q '.[].number' | while read n; do gh pr view \"$n\"; done", "approve"),
-            ('kubectl logs "$pod"', "approve"), ('npm ls "$pkg"', "approve"),
+            ('gh pr view "$PR" --json title', "caller"),
+            ("gh pr list -q '.[].number' | while read n; do gh pr view \"$n\"; done", "caller"),
+            ('kubectl logs "$pod"', "caller"), ('npm ls "$pkg"', "caller"),
             ('op=push; git "$op"', "caller"), ('git -c "$cfg" status', "caller"), ('git "$@" log', "caller"),
             ('gh api repos/x "${args[@]}"', "caller"), ('method=GET; gh api -X "$method" /user', "caller"),
             ('gh pr "$op" 1', "caller"), ('kubectl "$verb" pods', "caller"), ('git remote "$x"', "caller"),
             ('aws s3 ls "$b"', "caller"), ('git commit -m "$msg"', "caller"),
             ('gh api -X POST "$ep"', "deny"), ('git push "$remote"', "deny"), ('kubectl -n "$ns" apply -f x', "deny")])
 
-    def test_inline_python(self):
+    def test_inline_python(self):  # inline code asks, whatever it does
         self.table([
-            ("python3 - <<'EOF'\nv = 'a'\nprint(getattr(v, 'strip')())\nEOF", "approve"),
-            ("python3 -c 'import argparse; print(vars(argparse.Namespace(x=1)))'", "approve"),
-            ("python3 -c 'import json; print(type(json.loads(\"1\")).__name__)'", "approve"),
-            ("python3 -c 'from operator import itemgetter; print(itemgetter(0)([1]))'", "approve"),
-            ("python3 -c 'import operator; print(sorted([(1,2)], key=operator.itemgetter(1)))'", "approve"),
+            ("python3 - <<'EOF'\nv = 'a'\nprint(getattr(v, 'strip')())\nEOF", "caller"),
+            ("python3 -c 'import argparse; print(vars(argparse.Namespace(x=1)))'", "caller"),
+            ("python3 -c 'import json; print(type(json.loads(\"1\")).__name__)'", "caller"),
+            ("python3 -c 'from operator import itemgetter; print(itemgetter(0)([1]))'", "caller"),
+            ("python3 -c 'import operator; print(sorted([(1,2)], key=operator.itemgetter(1)))'", "caller"),
             ("python3 -c 'from dataclasses import dataclass\n@dataclass\nclass A:\n    x: int = 1\nprint(A().__dict__)'",
-             "approve"),
-            ("python3 -c 'import platform; print(platform.system())'", "approve"),
+             "caller"),
+            ("python3 -c 'import platform; print(platform.system())'", "caller"),
             ("python3 -c 'import os; getattr(os, \"system\")(\"x\")'", "caller"),
             ("python3 -c 'from operator import attrgetter; import os; attrgetter(\"system\")(os)(\"x\")'", "caller"),
             ("python3 -c 'import operator, os; operator.methodcaller(\"system\", \"x\")(os)'", "caller"),
@@ -696,20 +705,20 @@ class ReadByNameDetails(unittest.TestCase):
             ("python3 -c 'import sys; sys.modules[\"os\"].system(\"x\")'", "caller"),
             ("python3 -c 'print(getattr(__builtins__, \"ev\" + \"al\"))'", "caller")])
 
-    def test_inline_node(self):
+    def test_inline_node(self):  # inline code asks, whatever it does
         self.table([
             ("node -e 'console.log(typeof process.getBuiltinModule(\"node:child_process\"))'", "caller"),
-            ("node -e 'console.log(typeof process.getBuiltinModule(\"node:fs\"))'", "approve"),
+            ("node -e 'console.log(typeof process.getBuiltinModule(\"node:fs\"))'", "caller"),
             ("node -e 'process.getBuiltinModule(m)'", "caller"),
             ("node -pe 'require(\"child_process\").execSync(\"git push\")'", "caller"),
             ("node -pe 'fetch(\"https://api.example.com\", {method:\"POST\"})'", "caller"),
-            ("node -pe '1+1'", "approve"), ("node -ep '1+1'", "approve"), ("node -r x -e 1", "caller"),
-            ("node -e 'console.log(new Date().constructor.name)'", "approve"),
+            ("node -pe '1+1'", "caller"), ("node -ep '1+1'", "caller"), ("node -r x -e 1", "caller"),
+            ("node -e 'console.log(new Date().constructor.name)'", "caller"),
             ("node -e 'x.constructor.constructor(\"return process\")()'", "caller"),
-            ("node -e 'const s = \"a\"; console.log(s.split(\"import\").join(\"x\"))'", "approve"),
-            ("node -e 'console.log(s.includes(\"import\") && s.includes(\"foo\"))'", "approve"),
+            ("node -e 'const s = \"a\"; console.log(s.split(\"import\").join(\"x\"))'", "caller"),
+            ("node -e 'console.log(s.includes(\"import\") && s.includes(\"foo\"))'", "caller"),
             ("node --input-type=module -e 'import fs from \"fs\"; import net from \"net\"'", "caller"),
-            ("node -p 'require(\"./package.json\").version'", "approve"), ("node -p 'require(\"./x.js\")'", "caller")])
+            ("node -p 'require(\"./package.json\").version'", "caller"), ("node -p 'require(\"./x.js\")'", "caller")])
 
     def test_options_and_wrappers(self):
         self.table([
@@ -717,8 +726,8 @@ class ReadByNameDetails(unittest.TestCase):
             ("bash -o pipefail -c 'git push'", "deny"), ("printf '%s\\n' PATH", "approve"),
             ("printf '%s\\n' GIT_BRANCH", "approve"), ("printf -v PATH x", "caller"), ("printf -vPATH x", "caller"),
             ("python3 -- script.py <<'EOF'\nprint(1)\nEOF", "caller"), ("node -- script.js <<'EOF'\n1\nEOF", "caller"),
-            ("npm --version", "approve"), ("npm -v", "approve"), ("pnpm --version", "approve"),
-            ("yarn --version", "approve"), ("env - git push", "deny"), ("env - LANG=C git push", "deny"),
+            ("npm --version", "caller"), ("npm -v", "caller"), ("pnpm --version", "caller"),
+            ("yarn --version", "caller"), ("env - git push", "deny"), ("env - LANG=C git push", "deny"),
             ("sh -s arg1 <<'EOF'\ngit push\nEOF", "deny"), ("bash -s -- arg <<'EOF'\nls\nEOF", "approve")])
 
     def test_rules_match_the_name_as_run(self):
@@ -846,7 +855,8 @@ class ExecFlags(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(F(cmd), "judge")
                 # an unquoted ( is a syntax error; a program-running option of a local tool asks
-                self.assertEqual(V(cmd), "caller" if cmd == "git for-each-ref --format=%(signature)" or
+                self.assertEqual(V(cmd), "caller" if cmd in ("git for-each-ref --format=%(signature)",
+                                                             "git log --format=%G?") or
                                  cmd.startswith(("sort --compress", "rg --pre")) else "approve")
 
     def test_abbreviations_and_clusters(self):
@@ -1911,7 +1921,7 @@ class Round2(unittest.TestCase):
                     "printf '%*n' 3 x", "printf '%-hn' x", "printf %s '%n'", "printf '%%%n' x",
                     "printf '%n' GIT_CONFIG_COUNT; git -C inner.git status"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "caller" if "GIT_CONFIG_COUNT" in cmd else "approve")
+                self.assertEqual(V(cmd), "caller")  # a %n conversion may assign: it asks
                 self.assertEqual(V(cmd, "auto", allow=["printf", "git status"]), "judge")
         check_flags(self, [("printf '%%n' x", "approve"), ("printf %s n", "approve"), ("printf '%(%s)T' -1", "approve")])
 

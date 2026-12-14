@@ -87,12 +87,13 @@ Copilot cannot drive its own run (`copilot-delegate approve` etc. are refused at
 - **`read` — answer only, review, research.** Use **`--policy read-shell`** (`--tools read` plus the shell, with
   `tf-readonly` allowed). The run is in the macOS sandbox: no local write succeeds anywhere but its tmp, so it
   changes no files; the answer is the handoff. Known local commands (coreutils and text tools, `jq`, `rg`, git's
-  local subcommands, shell builtins) in any shell grammar (pipes, loops, `$(…)`), `python3 -c` and `node -e` code
-  that imports only local standard modules, and `gh`, `aws`, `terraform`, `kubectl` and `helm` read commands (with the
-  machine's logins: pass `--env AWS_PROFILE`, run `aws sso login` first) run at once; known remote writes
-  (`git push`, `gh pr comment`, `curl -X POST`, `aws … delete-*`, …) are denied; **every other command comes to you**
-  (`waiting_approval`): `curl`, `ssh`, `git fetch`, `git commit`, deploy CLIs, `aws-vault exec`, secret reads,
-  package installs, `make`, `npm run`, scripts, a subcommand built at run time (`git "$op"`). Add `--allow-shell CMD`
+  local subcommands, `sed`, `awk` without commands, pipes or redirects, shell builtins) in any shell grammar (pipes,
+  loops, `$(…)`) and `gh`, `aws`, `terraform`, `kubectl` and `helm` reads of a known shape (with the machine's
+  logins: pass `--env AWS_PROFILE`, run `aws sso login` first) run at once; known remote writes (`git push`,
+  `gh pr comment`, `curl -X POST`, `aws … delete-*`, …) are denied; **every other command comes to you**
+  (`waiting_approval`): inline code (`python3 -c`, `node -e`, a heredoc to an interpreter), `curl`, `ssh`,
+  `git fetch`, `git commit`, deploy CLIs, `aws-vault exec`, secret reads, package installs, `make`, `npm run`,
+  scripts, words built at run time in remote tools (`gh pr view "$n"`; `git show "$sha"` runs). Add `--allow-shell CMD`
   for a command of yours that should run without asking. Bare `--tools read` offers no shell.
   Web fetches are not reviewed. With a shell, the brief starts with a line telling Copilot not to change anything
   remote. Extra read-only paths for the sandbox (default `~/.config/gh`, `~/.aws`) are

@@ -8,14 +8,14 @@ One heading per release. Every pull request that changes `plugins/copilot/` bump
 Fixes from a real multi-run review batch, where several runs were hard to supervise.
 
 - `read` with a shell (`--policy read-shell`) runs known local commands in any shell grammar without asking: loops,
-  subshells, `VAR=val` prefixes, `awk`, `sed`, `python3 -c` and `node -e` code that imports only local standard
-  modules, reads outside the cwd. The sandbox already blocks local writes. Known remote mutations (now also
+  subshells, `VAR=val` prefixes, `sed`, `awk` without commands, pipes or redirects, reads outside the cwd. Inline
+  code (`python3 -c`, `node -e`, a heredoc to an interpreter) always comes to you. The sandbox already blocks local writes. Known remote mutations (now also
   `curl`/`wget` with a body or a write method in any `--next` transfer, `gh api graphql -X POST`, `git send-email`,
   `helm upgrade`, `kubectl` and `helm` writes after global options, …) are denied wherever they appear (inside
-  `sh -c`, `$(…)`, `xargs`, loops); known remote reads (`gh`, `aws`, `terraform`, `kubectl`, `helm` tables) run;
-  every command not on the local list comes to you, as do words of those tools built at run time where they could
-  change the subcommand (`git "$op"`; `git show "$sha"` runs), programs fed to a shell on stdin with an expansion,
-  `awk`/`sed` programs that run commands or write files, and `fd -x`/`rg --pre` commands that are not local.
+  `sh -c`, `$(…)`, `xargs`, loops); remote reads of a known shape (`gh`, `aws`, `terraform`, `kubectl`, `helm`)
+  run; every command not on the local list comes to you, as do words built at run time in remote tools (git's local
+  reads excepted: `git show "$sha"` runs), any `git -c`, programs fed to a shell on stdin with an expansion,
+  `sed` scripts that run commands or write files, and `fd -x`/`rg --pre` commands that are not local.
 - The default level is now `auto` (it was `all`): a run without `--tools` or a policy level gets the judge and your
   approvals instead of every permission. A `--session` turn without `--tools` keeps its last turn's level (only the
   level: repeat `--policy read-shell` for the shell), resolved under the session lock; `resume`

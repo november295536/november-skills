@@ -1340,8 +1340,9 @@ PACKAGE_LOCAL["pip3"] = PACKAGE_LOCAL["pip"]
 TABLE_TOOLS = frozenset(["git", "gh", "aws", "terraform", "tofu", "kubectl", "helm", *PACKAGE_LOCAL])
 GIT_GLOBAL_VALUES = frozenset(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
                                "--super-prefix", "--attr-source"])
-# Local subcommands whose arguments can still reach a remote or change config: an argument built at run time asks.
-GIT_DYNAMIC_ASK = frozenset(["remote", "submodule", "archive", "config"])
+# Local reads whose positional words may be built at run time: none takes a word that changes what it does.
+GIT_READS = frozenset("""blame cat-file describe diff diff-files diff-index diff-tree for-each-ref grep log ls-files
+    ls-tree merge-base name-rev rev-list rev-parse shortlog show show-branch show-ref status""".split())
 GIT_REMOTE_WRITES = frozenset(["push", "send-email", "send-pack", "http-push", "imap-send"])
 GIT_NETWORK = frozenset(["fetch", "pull", "clone", "ls-remote", "fetch-pack", "request-pull", "svn", "p4", "lfs",
                          "credential", "daemon", "instaweb"])
@@ -1356,12 +1357,6 @@ GIT_LOCAL = frozenset("""add annotate apply archive blame branch bundle cat-file
     rev-parse rm shortlog show show-branch show-ref sparse-checkout stash status stripspace submodule symbolic-ref tag
     unpack-file update-index update-ref var verify-commit verify-pack verify-tag version whatchanged write-tree
     format-patch""".split())
-# `git -c` keys that change only output or identity.
-GIT_SAFE_CONFIG = re.compile(r"(?i)(color|advice|log|status|column|i18n|grep|blame|user)\.[\w.-]+|core\.(quotepath"
-                             r"|abbrev|autocrlf|safecrlf|filemode|ignorecase|precomposeunicode)|safe\.directory"
-                             r"|init\.defaultbranch|diff\.(renames|algorithm|noprefix|mnemonicprefix|relative|context"
-                             r"|interhunkcontext|indentheuristic|colormoved\w*)|merge\.conflictstyle|pull\.rebase"
-                             r"|protocol\.version|gc\.auto|maintenance\.auto")
 KUBECTL_GLOBALS = ("-n= --namespace= --context= --cluster= --user= --request-timeout= -v= --v= --match-server-version "
                    "--warnings-as-errors --disable-compression")
 # Global options that change which server is reached, with which credentials, or that run a kubeconfig's plugins.
@@ -1388,52 +1383,14 @@ HELM_GLOBALS = ("-n= --namespace= --kube-context= --debug --burst-limit= --qps= 
 HELM_GLOBALS_CALLER = ("--kubeconfig= --kube-apiserver= --kube-token= --kube-as-user= --kube-as-group= --kube-ca-file= "
                        "--kube-insecure-skip-tls-verify --kube-tls-server-name=")
 HELM_GLOBAL_VALUES = frozenset(t[:-1] for t in (HELM_GLOBALS + " " + HELM_GLOBALS_CALLER).split() if t.endswith("="))
-HELM_READS = frozenset(["list", "ls", "status", "history", "version", "show", "inspect", "search", "template", "lint",
-                        "env"])
-# The read subcommands' options that neither run a program (--post-renderer), fetch a chart (--repo) nor carry
-# credentials.
-HELM_READ_FLAGS = ("-a --all -A --all-namespaces -d --date -r --reverse -m= --max= --offset= -f= --filter= -q --short "
-                   "--deployed --failed --pending --superseded --uninstalled --uninstalling --time-format= "
-                   "--no-headers -o= --output= --revision= --show-desc --show-resources --version= --devel --regexp "
-                   "--max-col-width= --fail-on-no-result --list-repo-url -s= --set= --set-string= --set-file= "
-                   "--set-json= --set-literal= --values= --include-crds --skip-crds --skip-tests --kube-version= "
-                   "--api-versions= --release-name --name-template= --show-only= --is-upgrade --no-hooks --strict "
-                   "--with-subcharts --quiet --client --skip-schema-validation --disable-openapi-validation "
-                   "--generate-name -g --description= --output-dir= --template=")
+HELM_READS = frozenset(["list", "ls", "status", "history", "version"])
+HELM_READ_FLAGS = "-a --all -A --all-namespaces -o= --output= --revision= -m= --max= -q --short"
 HELM_WRITES = frozenset(["install", "upgrade", "uninstall", "delete", "del", "un", "rollback", "push"])
 HTTP_READ_METHODS = frozenset(["GET", "HEAD"])
 CURL_VALUE_SHORT = frozenset("AbcCDeEHKmoPQrtuUwxyYz")
 HTTPIE_DATA = re.compile(r"[^=:@]*(:=@|:=|=@|@|=(?!=))")
 PYTHON = re.compile(r"python(\d+(\.\d+)*)?|pypy\d*")
 PYTHON_LOCAL_MODULES = frozenset(["json.tool", "tokenize", "ast", "dis", "py_compile", "tabnanny"])
-# Standard modules inline Python may not import: they reach the network, run programs or code, or load native code.
-PYTHON_DENIED = frozenset("""socket ssl http urllib ftplib smtplib imaplib poplib xmlrpc asyncio subprocess
-    multiprocessing ctypes pty telnetlib nntplib socketserver wsgiref smtpd webbrowser antigravity runpy code codeop
-    pdb pydoc timeit cProfile profile trace doctest unittest importlib pkgutil zipimport builtins posix nt pickle
-    marshal shelve ensurepip venv""".split()) | {"logging.handlers", "logging.config"}
-PYTHON_DENIED_CALLS = frozenset(["__import__", "exec", "eval", "compile", "globals", "breakpoint", "__builtins__",
-                                 "attrgetter", "methodcaller"])
-# Attributes that reach other modules' code or the builtins from any object.
-PYTHON_DUNDERS = frozenset("""__subclasses__ __globals__ __builtins__ __code__ __bases__ __mro__ __loader__ __spec__
-    __import__""".split())
-PYTHON_OS_RUN = re.compile(r"system|popen|exec\w*|spawn\w*|posix_spawn\w*|fork\w*|startfile")
-NODE_BUILTINS = frozenset("""assert assert/strict buffer console constants crypto diagnostics_channel events fs
-    fs/promises os path path/posix path/win32 perf_hooks process punycode querystring readline readline/promises
-    stream stream/promises string_decoder timers timers/promises tty url util util/types zlib""".split())
-NODE_CODE_RISK = re.compile(r"\bfetch\s*\(|\beval\s*\(|\bFunction\s*\(|\bnew\s+Function\b"
-                            r"|\bconstructor\s*(\(|\[|\.\s*constructor)|\bWebSocket\b|\bXMLHttpRequest\b"
-                            r"|\bEventSource\b|process\s*\.\s*(binding|_linkedBinding|dlopen|mainModule)"
-                            r"|\brequire\b(?!\s*\(\s*['\"])|\bimport\s*\((?!\s*['\"])"
-                            r"|\bgetBuiltinModule\b(?!\s*\(\s*['\"])")
-NODE_MODULES = re.compile(r"\brequire\s*\(\s*['\"]([^'\"]*)['\"]|\bimport\s*\(\s*['\"]([^'\"]*)['\"]"
-                          r"|\bgetBuiltinModule\s*\(\s*['\"]([^'\"]*)['\"]"
-                          r"|(?:^|[;{}\n])\s*import\s+(?:[\w$*{}\s,]+?\s+from\s*)?['\"]([^'\"]*)['\"]"
-                          r"|(?:^|[;{}\n])\s*export\s+[^;'\"]*?\bfrom\s*['\"]([^'\"]*)['\"]")
-NODE_SAFE_FLAGS = frozenset(["--no-warnings", "--no-deprecation", "--trace-warnings", "--enable-source-maps",
-                             "--input-type=module", "--input-type=commonjs"])
-# A Ruby, Perl or PHP program that only prints a literal (or each input line).
-PRINT_ONLY = re.compile(r"\s*(print|puts|say|echo|printf|p)\s*\(?\s*(\$_|\"([^\"$@`\\{}#]|\\[nt])*\"|'[^'\\]*'|\d+)?"
-                        r"\s*\)?\s*;?\s*")
 CODE_FLAGS = {"python": ("-c",), "node": ("-e", "--eval", "-p", "--print"), "ruby": ("-e",), "perl": ("-e", "-E"),
               "php": ("-r",)}
 VERSION_FLAGS = {"python": ("--version", "-V", "-VV", "--help", "-h"), "node": ("--version", "-v", "--help", "-h"),
@@ -1542,61 +1499,6 @@ def _http_write(name, args):
         pos = pos[1:]
     if any(HTTPIE_DATA.match(a) for a in pos[1:]):
         return f"{name} with request data"
-    return None
-
-
-def _python_code(code):
-    """Why inline Python goes to the caller, or None: every import a standard module that neither reaches the
-    network nor runs programs or code, and no call that runs a program or code."""
-    try:
-        tree = ast.parse(code)
-    except (SyntaxError, ValueError):
-        return "Python code that does not parse here"
-    modules, os_names = {"__builtins__", "builtins"}, set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            if isinstance(node, ast.ImportFrom):
-                if node.level or not node.module:
-                    return "a relative import"
-                if node.module in ("os", "posix") and any(PYTHON_OS_RUN.fullmatch(a.name) or a.name == "*"
-                                                         for a in node.names):
-                    return f"from {node.module} import a function that runs programs"
-                mods = [node.module] + [f"{node.module}.{a.name}" for a in node.names]  # a member may be a module
-            else:
-                mods = [a.name for a in node.names]
-                modules |= {a.asname or a.name.partition(".")[0] for a in node.names}
-                os_names |= {a.asname or a.name for a in node.names if a.name in ("os", "posix")}
-            for mod in mods:
-                top = mod.partition(".")[0]
-                if mod == "__future__" or top == "__future__":
-                    continue
-                if top not in sys.stdlib_module_names or top.startswith("_") or top in PYTHON_DENIED or \
-                        any(mod == d or mod.startswith(d + ".") for d in PYTHON_DENIED):
-                    return f"imports {mod}"
-        elif isinstance(node, ast.Name) and node.id in PYTHON_DENIED_CALLS:
-            return f"uses {node.id}"
-        elif isinstance(node, ast.Attribute) and (node.attr in PYTHON_DUNDERS or node.attr in PYTHON_DENIED_CALLS):
-            return f"uses .{node.attr}"
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in modules and \
-                (PYTHON_OS_RUN.fullmatch(node.attr) and node.value.id in os_names or
-                 node.attr == "modules" or node.value.id in ("__builtins__", "builtins")):
-            return f"uses {node.value.id}.{node.attr}"
-        # getattr reaches any member of a module by a name the code builds
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr" and \
-                node.args and isinstance(node.args[0], ast.Name) and node.args[0].id in modules:
-            return f"uses getattr on {node.args[0].id}"
-    return None
-
-
-def _node_code(code):
-    if NODE_CODE_RISK.search(code):
-        return f"uses {NODE_CODE_RISK.search(code).group(0)}"
-    for m in NODE_MODULES.finditer(code):
-        mod = next(g for g in m.groups() if g is not None)
-        mod = mod[5:] if mod.startswith("node:") else mod
-        if mod not in NODE_BUILTINS and not re.fullmatch(r"\.\.?/[^'\"]*\.json", mod):  # JSON data runs no code
-            return f"loads {mod}"
     return None
 
 
@@ -1762,66 +1664,6 @@ def _awk_programs(args):
     if not given and k < len(args):
         progs.append(args[k])
     return progs
-
-
-def _awk_why(prog):
-    """Why an awk program runs a command or writes a file, or None."""
-    out, i, n = [], 0, len(prog)
-    while i < n:
-        c = prog[i]
-        if c == '"':
-            j = i + 1
-            while j < n and prog[j] != '"':
-                j += 2 if prog[j] == "\\" else 1
-            out.append('"' + re.sub(r"[|>;{}()#\n]", "_", prog[i + 1:j]) + '"')
-            i = j + 1
-            continue
-        if c == "#":
-            while i < n and prog[i] != "\n":
-                i += 1
-            continue
-        last = "".join(out).rstrip()[-1:]
-        if c == "/" and (not last or last in "(,;{}!~&|=<>?:+-*%^\n"):
-            j, cls = i + 1, False
-            while j < n and (prog[j] != "/" or cls):
-                if prog[j] == "\\":
-                    j += 1
-                elif prog[j] == "[":
-                    cls = True
-                elif prog[j] == "]":
-                    cls = False
-                j += 1
-            out.append("R")
-            i = j + 1
-            continue
-        out.append(c)
-        i += 1
-    t = "".join(out)
-    if re.search(r"@\s*load\b", t):
-        return "loads an extension"
-    if re.search(r"\bsystem\s*\(", t):
-        return "runs a command"
-    if re.search(r"(?<!\|)\|(?!\|)", t):
-        return "pipes to or from a command"
-    for m in re.finditer(r"\bprintf?\b", t):
-        depth, j = 0, m.end()
-        while j < len(t) and (depth or t[j] not in ";}\n"):
-            depth += t[j] in "([" or -(t[j] in ")]")
-            if t[j] == ">" and not depth and not re.match(r">>?\s*\"/dev/(stdout|stderr)\"", t[j:]):
-                return "writes a file"
-            j += 1
-    return None
-
-
-def _code_check(kind, code):
-    """Why inline code goes to the caller, or None."""
-    if kind == "python":
-        why = _python_code(code)
-    elif kind == "node":
-        why = _node_code(code)
-    else:
-        why = None if PRINT_ONLY.fullmatch(code) else "code other than a print"
-    return why and f"{kind} inline code: {why}"
 
 
 def _risky_assignment(name, value):
@@ -2764,7 +2606,7 @@ class Policy:
         why = self._read_remote_write(name, self._read_seg(known) if known is not argv else seg, known[1:])
         if why:
             return Decision("deny", f"{why} is a remote write; leave it to the caller")
-        why = self._dynamic_why(name, seg, args, dyn[1:])
+        why = self._dynamic_why(name, args, dyn[1:])
         if why:
             return Decision("caller", why)
         why = self._secret_op(self._kubectl_seg(args) if name == "kubectl" else seg) if seg or name == "kubectl" \
@@ -2774,12 +2616,9 @@ class Policy:
         if "/" in argv[0] and not (argv[0].startswith("/") and self._which_real(name) == os.path.realpath(argv[0])):
             return Decision("caller", f"{argv[0]} runs a script")
         if name in ASSIGNING:
-            # printf assigns its -v name, and with a %n conversion (zsh) the words after the format; else they
-            # are text
-            words = [a for a in args if not a.startswith("-")]
-            names = words if name != "printf" or re.search(r"(?<!%)(%%)*%[^%a-zA-Z]*[hlLqjzt]*n", " ".join(words)) \
-                else [args[j + 1] for j in range(len(args) - 1) if args[j] == "-v"] + \
-                [a[2:] for a in args if a.startswith("-v") and len(a) > 2]
+            if name == "printf" and any(a.startswith("-v") or PRINTF_ASSIGN.search(a) for a in args):
+                return Decision("caller", "printf that may assign a variable")
+            names = [a for a in args if not a.startswith("-")] if name != "printf" else []
             for a in names:
                 why = _risky_assignment(*a.partition("=")[::2])
                 if why:
@@ -2793,31 +2632,20 @@ class Policy:
         return self._read_tool(name, seg, args, cmd, depth)
 
     @staticmethod
-    def _dynamic_why(name, seg, args, dyn):
-        """Why a word assembled at run time asks: it stands at or before the subcommand, may be a config value or
-        a write option, or follows a subcommand that is not a known local read. None otherwise."""
+    def _dynamic_why(name, args, dyn):
+        """Why a word built at run time asks: anywhere in a table tool, except the positional words of a git local
+        read and its directory options' values (the sandbox bounds what those read)."""
         if name not in TABLE_TOOLS or not any(dyn):
             return None
-        first = dyn.index(True)
-        why = f"{name} with an argument assembled at run time"
         if name == "git":
-            sub, rest, _, _ = _git_head(args)
+            sub, rest, configs, _ = _git_head(args)
             head = len(args) - len(rest) - 1
-            # a directory option's value cannot become the subcommand; the sandbox bounds what it reads
             dirs = {j + 1 for j in range(head) if args[j] in ("-C", "--git-dir", "--work-tree")} | \
                 {j for j in range(head) if args[j].startswith(("--git-dir=", "--work-tree="))}
-            if sub is None or sub not in GIT_LOCAL or sub in GIT_DYNAMIC_ASK or \
-                    any(d and (j == head or (j < head and j not in dirs)) for j, d in enumerate(dyn)):
-                return why
-            return None
-        if name == "aws" or (name == "gh" and args[:1] == ["api"]) or seg is None and name not in ("kubectl", "helm"):
-            return why
-        if name in ("kubectl", "helm"):
-            verb, rest, _ = _tool_verb(args, KUBECTL_GLOBAL_VALUES if name == "kubectl" else HELM_GLOBAL_VALUES)
-            used = len(args) - len(rest)
-        else:
-            used = len(args) - len(seg.args) if name in SKIP else 1
-        return why if first < used else None
+            if sub in GIT_READS and not configs and \
+                    all(not d or (j > head and not args[j].startswith("-")) or j in dirs for j, d in enumerate(dyn)):
+                return None
+        return f"{name} with a word built at run time"
 
     def _read_remote_write(self, name, seg, args):
         if name == "git":
@@ -2961,95 +2789,40 @@ class Policy:
                 return self._read_text(args[k], depth + 1)
             if k < len(args) and not stdin:  # after -s, the words are the script's arguments
                 return Decision("caller", f"{name} runs the script {args[k]}")
-            return self._read_stdin(name, "shell", cmd, depth)
+            return self._read_stdin(name, cmd, depth)
         return None
 
-    def _read_stdin(self, name, kind, cmd, depth):
+    def _read_stdin(self, name, cmd, depth):
         bodies = cmd.stdin
         if not bodies:
             return Decision("caller", f"{name} reads its program from standard input")
         if any(h.get("dyn") for h in bodies):
             return Decision("caller", f"{name} reads a program assembled at run time")
-        if kind == "shell":
-            return _worst([self._read_text(h["body"], depth + 1) for h in bodies],
-                          f"{name} script without remote commands")
-        whys = [w for w in (_code_check(kind, h["body"]) for h in bodies) if w]
-        return Decision("caller", whys[0]) if whys else Decision("approve", f"{kind} code that stays local")
+        return _worst([self._read_text(h["body"], depth + 1) for h in bodies], f"{name} script without remote commands")
 
-    def _read_interpreter(self, name, kind, args, dyn, cmd, depth):
-        """Inline code is checked (every -e, -c or --eval); a script, a module or a program from stdin asks."""
-        codes, k, flags, version = [], 0, CODE_FLAGS[kind], False
-        letters = {f[1] for f in flags if len(f) == 2}
-        while k < len(args):
-            a = args[k]
-            nxt = (args[k + 1], dyn[k + 1]) if k + 1 < len(args) else ("", False)
-            if a == "--":
-                k += 1
-                break
-            if a == "-" or not a.startswith("-"):
-                break
-            if a in VERSION_FLAGS[kind]:
-                version, k = True, k + 1
-                continue
-            if a.startswith("--"):
-                flag, eq, val = a.partition("=")
-                if flag in flags:
-                    codes.append((val, dyn[k]) if eq else nxt)
-                    k += 1 if eq else 2
-                elif kind == "node" and a in NODE_SAFE_FLAGS:
-                    k += 1
-                else:
-                    return Decision("caller", f"{name} option {flag}")
-                continue
-            body, j = a[1:], 0
-            if kind == "node":  # node takes no attached code: -pe, -ep, -e and -p all read the next word
-                if set(body) <= {"p", "e"}:
-                    codes.append(nxt)
-                    k += 2
-                    continue
-                return Decision("caller", f"{name} option {a}")
-            while j < len(body):
-                ch, rest = body[j], body[j + 1:]
-                if ch in letters:
-                    codes.append((rest, dyn[k]) if rest else nxt)
-                    k += 0 if rest else 1
-                    break
-                if kind == "python" and ch == "m":
-                    mod = rest or nxt[0]
-                    if mod in PYTHON_LOCAL_MODULES and not (nxt[1] and not rest):
-                        return Decision("approve", f"python -m {mod}")
-                    return Decision("caller", f"{name} -m {mod} runs a module")
-                if kind == "python" and ch in "WX":
-                    k += 0 if rest else 1
-                    break
-                if (kind == "python" and ch not in "bBdEiIOPqsSuvx") or (kind == "node" and ch not in "p") or \
-                        (kind in ("perl", "ruby") and ch not in "nplaw") or kind == "php":
-                    return Decision("caller", f"{name} option -{ch}")
-                j += 1
-            k += 1
-            if kind == "python" and codes:
-                break  # the rest are the program's arguments
-        if codes:
-            if any(d for _, d in codes):
-                return Decision("caller", f"{name} inline code assembled at run time")
-            whys = [w for w in (_code_check(kind, c) for c, _ in codes) if w]
-            return Decision("caller", whys[0]) if whys else Decision("approve", f"{kind} code that stays local")
-        if k < len(args) and args[k] != "-":
-            return Decision("caller", f"{name} runs the script {args[k]}")
-        if version:
+    @staticmethod
+    def _read_interpreter(name, kind, args, cmd):
+        """Only a version or help query and `python -m` of a local tool approve; inline code, a program on
+        standard input and a script ask."""
+        if args and all(a in VERSION_FLAGS[kind] for a in args):
             return Decision("approve", f"{name} version or help")
-        return self._read_stdin(name, kind, cmd, depth)
+        if kind == "python" and args[:1] == ["-m"] and args[1:2] and args[1] in PYTHON_LOCAL_MODULES:
+            return Decision("approve", f"python -m {args[1]}")
+        if cmd.stdin or any(a.partition("=")[0] in CODE_FLAGS[kind] or
+                            (a[:1] == "-" and a[1:2] != "-" and set(a[1:]) & {f[1] for f in CODE_FLAGS[kind]})
+                            for a in args):
+            return Decision("caller", f"{name} inline code")
+        script = next((a for a in args if not a.startswith("-")), None)
+        return Decision("caller", f"{name} runs the script {script}" if script else f"{name} with these options")
 
     def _read_tool(self, name, seg, args, cmd, depth):
         kind = "python" if PYTHON.fullmatch(name) else "node" if name in ("node", "nodejs") else \
             name if name in CODE_FLAGS else None
         if kind:
-            return self._read_interpreter(name, kind, args, cmd.dyn[1:], cmd, depth)
+            return self._read_interpreter(name, kind, args, cmd)
         if name == "git":
             return self._read_git(args)
         if name in PACKAGE_LOCAL:
-            if args[:1] and args[0].startswith("-") and args[0] in PACKAGE_LOCAL[name]:
-                return Decision("approve", f"{name} {args[0]}")
             if name in SKIP and seg is None:
                 return Decision("caller", f"{name}: an option before its subcommand is not known")
             sub = (seg.sub if name in SKIP else args)[:1]
@@ -3069,10 +2842,8 @@ class Policy:
             return Decision("caller", (chk or {}).get("why") or f"{' '.join(seg.norm[:3])} is not a known read")
         if name in ("awk", "gawk", "mawk", "nawk"):
             progs = _awk_programs(args)
-            why = "reads its program from a file" if progs is None else \
-                next((w for w in map(_awk_why, progs) if w), None)
-            if why:
-                return Decision("caller", f"{name} program that {why}")
+            if progs is None or any(re.search(r"system|getline|[|>]", p) for p in progs):
+                return Decision("caller", f"{name} program that may run a command or write a file")
         if name == "sed":
             scripts = _sed_scripts(args)
             why = "a script from a file" if scripts is None else next((w for w in map(_sed_why, scripts) if w), None)
@@ -3093,8 +2864,8 @@ class Policy:
         sub, rest, configs, why = _git_head(args)
         if why:
             return Decision("caller", why)
-        if any(not GIT_SAFE_CONFIG.fullmatch(c.partition("=")[0]) for c in configs):
-            return Decision("caller", "git -c with a key outside the output and identity settings")
+        if configs:
+            return Decision("caller", "git -c can run commands or reach a remote")
         ops = [a for a in rest if not a.startswith("-")]
         if sub in GIT_NETWORK or (sub in GIT_NETWORK_SUB and ops[:1] and ops[0] in GIT_NETWORK_SUB[sub]) or \
                 (sub == "archive" and any(a.startswith("--remote") for a in rest)):

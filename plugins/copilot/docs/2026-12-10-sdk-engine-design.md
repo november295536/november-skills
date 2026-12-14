@@ -66,32 +66,30 @@ Two places enforce it, with the same parser and decision functions:
 One lexer reads shell text for every level. At `read`, a permissive extractor built on it finds every simple
 command: through pipelines, lists, subshells, groups, loops, `if`/`case` (a case pattern's `)` inside `$(…)` closes
 nothing), functions, `VAR=val` prefixes, redirections, `$(…)`, backticks, `<(…)`, heredocs, and what `sh -c` (after
-its options), `eval`, `trap`, `env` (`-S` asks), `timeout`, `arch`, `xargs` (stdin's words count as arguments
-assembled at run time), `find -exec`, `fd -x` and the other wrappers run. Each command is classified, and the text takes the
-worst verdict:
+its options), `eval`, `trap`, `env` (`-S` asks), `timeout`, `arch`, `xargs` (stdin's words count as words built at
+run time), `find -exec`, `fd -x` and the other wrappers run. Each command is classified, and the text takes the
+worst verdict. A rule approval is final, so it is kept simple and certain; when a rule is unsure, the caller decides.
 
 - deny: a known remote mutation (`git push`, `gh pr merge`, `gh api -X POST` or with fields, `gh api graphql` with
   an explicit non-GET method, `aws … delete-*`, `terraform apply`, `kubectl apply` and `helm upgrade` after any
   global options, publishes, `curl -X POST`/`-d`/`-F`/`--json` in any `--next` transfer, …), with or without a
-  `--deny-shell` rule;
+  `--deny-shell` rule, also when a word built at run time stands elsewhere in the command;
 - approve: a name on the local command list (coreutils and text tools, `jq`, `yq`, `rg`, `tf-readonly`, shell
   builtins such as `cd`, `export`, `read`, `set`, …; one sorted table, `LOCAL_TOOLS`); a function the text defines; a
-  read on the `gh`, `aws`, `terraform`/`tofu`, `kubectl` and `helm` tables (`kubectl` and `helm` with known read
-  options only); a known local git subcommand; a package manager's local subcommands; inline Python whose every
-  import is a standard module that neither reaches the network nor runs programs or code, with no `exec`, `eval`,
-  `__import__`, `getattr` or `os.system`-like call; inline Node that loads only safe built-in modules and names no
-  `fetch`, `eval` or `Function`; Ruby, Perl or PHP code that only prints; an `--allow-shell` match (never for a known
-  remote write, a secret read or what a wrapper runs);
+  read of an exact known shape on the `gh`, `aws`, `terraform`/`tofu`, `kubectl` and `helm` tables; a known local git
+  subcommand; a package manager's local subcommands; an interpreter's version or help; `sed` whose script has no
+  `e` or `w` command (the script is parsed, filenames never); `awk` whose program text has no `system`, `getline`,
+  `|` or `>`; an `--allow-shell` match (never for a known remote write, a secret read or what a wrapper runs);
 - caller: every other name (deploy and forge CLIs, environment runners such as `aws-vault exec` or `mise exec`,
-  network, database and container tools, task runners, scripts); a secret read; any other use of a table tool; a
-  git subcommand that reaches a remote, runs hooks, an editor or a command of its own (`commit`, `rebase`, aliases,
-  …), or a `-c` key outside the output and identity settings; a table tool's word assembled at run time where it
-  could change the subcommand, a config value or a write option (`git "$op"`, `git -c "$c"`, any in `aws` and `gh api`;
-  not `git show "$sha"`); a program fed to a shell or interpreter on stdin that contains an expansion; an
+  network, database and container tools, task runners, scripts); inline code (`python3 -c`, `node -e`, a heredoc or
+  here-string to an interpreter), whatever it does; a secret read; any other use of a table tool; a git subcommand
+  that reaches a remote, runs hooks, an editor or a command of its own (`commit`, `rebase`, aliases, …) and any
+  `git -c`; a word built at run time in `gh`, `aws`, `terraform`, `kubectl`, `helm` or a package manager, and in git
+  except as a positional word of a local read or a `-C`/`--git-dir`/`--work-tree` value (`git show "$sha"` runs,
+  `git "$op"` and `gh pr view "$n"` ask); a program fed to a shell on stdin that contains an expansion; an
   assignment to a variable that makes a command load code or run a program (`GIT_*`, `PATH`, a pager other than
-  `cat`, `LD_*`, …); `awk` or `sed` programs that run commands or write files (their
-  scripts parsed, filenames never), `rg --pre`, `split --filter`, `sort --compress-program`; a command name assembled at run time; `/dev/tcp`;
-  text that is not shell.
+  `cat`, `LD_*`, …); `printf -v` or `%n`; `rg --pre`, `split --filter`, `sort --compress-program`; a command name
+  assembled at run time; `/dev/tcp`; text that is not shell.
 
 At `auto`, only commands in a closed grammar (simple commands joined by separators, plain words, plain redirections)
 are approved by an `--allow-shell` rule, each with its built-in flag allowlist; a `cd`, `pushd` or `popd` the
