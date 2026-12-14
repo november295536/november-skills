@@ -2,6 +2,7 @@
 Followups and Resumes, against tests/fake_runtime.py."""
 from sdk_helpers import cd  # noqa: F401 (first: offline guard)
 
+import contextlib
 import json
 import os
 import signal
@@ -203,22 +204,29 @@ class SdkSessions(SdkConversationEnv):
         sess = cd.read_json(os.path.join(self.state, "sessions", "lv", "session.json"))
         self.assertEqual((sess["current_run"], sess["last_tools"]), (later[0][1]["run_id"], "read"))
 
-    def test_a_launcher_interrupted_after_the_handoff_puts_the_turn_back(self):
-        code, t1 = self.session_turn("lv", "--tools", "read")
-        self.assertEqual((code, t1["state"]), (0, "done"), t1)
+    def test_a_launcher_that_gives_up_after_the_handoff_leaves_the_level(self):
+        code, last = self.session_turn("lv", "--tools", "read")
+        self.assertEqual((code, last["state"]), (0, "done"), last)
         path = os.path.join(self.state, "sessions", "lv", "session.json")
+        for failure in (KeyboardInterrupt, RuntimeError("supervisor did not start in time")):
 
-        def interrupted(run_dir):  # Ctrl-C once the supervisor has published the turn
+            def gives_up(run_dir):  # Ctrl-C or the deadline, once the supervisor has published the turn
+                deadline = time.time() + 60
+                while cd.read_json(path).get("current_run") == last["run_id"] and time.time() < deadline:
+                    time.sleep(0.02)
+                raise failure
+            with mock.patch.object(cd, "wait_ready", gives_up), contextlib.suppress(KeyboardInterrupt):
+                code, _ = self.session_turn("lv", "--tools", "all")
+                self.assertNotEqual(code, 0)
             deadline = time.time() + 60
-            while cd.read_json(path).get("current_run") == t1["run_id"] and time.time() < deadline:
-                time.sleep(0.02)
-            raise KeyboardInterrupt
-        with mock.patch.object(cd, "wait_ready", interrupted), self.assertRaises(KeyboardInterrupt):
-            self.session_turn("lv", "--tools", "all")
-        sess = cd.read_json(path)
-        self.assertEqual((sess["current_run"], sess["last_tools"]), (t1["run_id"], "read"))
-        code, t3 = self.session_turn("lv")
-        self.assertEqual((code, t3["state"], self.meta(t3)["options"]["tools"]), (0, "done", "read"), t3)
+            while True:  # the next turn, at once: it runs once the supervisor has put the level back
+                code, out = self.session_turn("lv")
+                if not (code == 3 and "busy" in out.get("error", "")) or time.time() > deadline:
+                    break
+                time.sleep(0.05)
+            self.assertEqual((code, out["state"], self.meta(out)["options"]["tools"]), (0, "done", "read"), out)
+            sess, last = cd.read_json(path), out
+            self.assertEqual((sess["current_run"], sess["last_tools"]), (out["run_id"], "read"))
 
     def test_an_inherited_level_takes_its_read_paths_under_the_lock(self):
         code, t1 = self.session_turn("lv", "--tools", "read")

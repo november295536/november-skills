@@ -1711,11 +1711,9 @@ def start_run(opts, brief, wait, resume=None, held=None, sdk=None, inherit=False
             raise RuntimeError(f"the supervisor failed to start; see {run_dir}/supervisor.log")
         wait_ready(run_dir)
     except BaseException:
-        if launched:  # a supervisor that starts late honours the stop and never starts Copilot
+        if launched:  # the supervisor puts back the turn it published (end_turn) and honours the stop
+            open(os.path.join(run_dir, "abandoned"), "w").close()
             open(os.path.join(run_dir, "stop-requested"), "w").close()
-            if "session" in undo:
-                fd, lock_fd = lock_fd, None  # abandon_turn closes it
-                abandon_turn(run_dir, opts["session"], undo["session"], fd)
         else:
             shutil.rmtree(run_dir, ignore_errors=True)
             if "session" in undo:  # still under the session lock
@@ -3292,15 +3290,23 @@ def supervise(run_dir, lease, session_lock=None):
                        | marked_processes(table, rid))
         finalize_once(run_dir, held="lease" in ctx, proc_exit=-1)
         release_lease(ctx)
-        if session_lock is not None:  # as after a turn that ends normally
-            fcntl.flock(session_lock, fcntl.LOCK_UN)
-            os.close(session_lock)
+        end_turn(run_dir, ctx, session_lock)
         raise
     else:
-        if session_lock is not None:  # the turn is over: the session's next turn may start during the compression
-            fcntl.flock(session_lock, fcntl.LOCK_UN)
-            os.close(session_lock)
+        end_turn(run_dir, ctx, session_lock)  # the session's next turn may start during the compression
         compress_ended_stream(run_dir)
+
+
+def end_turn(run_dir, ctx, session_lock):
+    """Give the session lock up. A turn its launcher abandoned (or that could not mark itself ready) first puts back
+    the turn and level it replaced, still under the lock, so no later turn inherits them. A supervisor killed
+    outright (SIGKILL) leaves the abandoned turn as the session's last."""
+    if "turn" in ctx and (ctx.get("abandoned") or os.path.exists(os.path.join(run_dir, "abandoned"))):
+        session, run_id, prev = ctx["turn"]
+        set_turn(session, prev, only_if=run_id)
+    if session_lock is not None:
+        fcntl.flock(session_lock, fcntl.LOCK_UN)
+        os.close(session_lock)
 
 
 def compress_ended_stream(run_dir):
@@ -3344,27 +3350,8 @@ def set_turn(session, fields, only_if=None):
 
 def publish_turn(meta):
     """Make this turn the session's current one: by the supervisor, before `ready`, while it holds the session lock
-    and the lease, so a launcher that never sees it start leaves the previous turn and level."""
+    (until end_turn) and the lease. Returns the turn and level it replaced."""
     return set_turn(meta["session"], {"current_run": meta["run_id"], "last_tools": meta["options"]["tools"]})
-
-
-def abandon_turn(run_dir, session, before, lock_fd):
-    """A turn whose launcher gave up after starting its supervisor, which may have published it: the session gets its
-    previous turn and level back, under a session lock of its own once the supervisor lets go. `lock_fd`: the
-    launcher's session lock, closed here (the supervisor shares it, so it cannot keep a later turn out)."""
-    os.close(lock_fd)
-    run, path = os.path.basename(run_dir), os.path.join(session_dir(session), "session.json")
-    deadline = time.time() + LAUNCH_TIMEOUT
-    while (fd := flock(session_lock_path(session), blocking=False)) is None:
-        # still the previous turn: this run's supervisor may be about to publish it
-        if (read_json(path, {}) or {}).get("current_run") not in (run, (before or {}).get("current_run")) \
-                or time.time() > deadline:
-            return  # a later turn took over, or the supervisor did not end in time
-        time.sleep(0.05)
-    try:
-        set_turn(session, {k: (before or {}).get(k) for k in TURN_FIELDS}, only_if=run)
-    finally:
-        os.close(fd)
 
 
 def mark_ready(run_dir):
@@ -3382,11 +3369,12 @@ def _supervise(run_dir, ctx):
     write_json_atomic(sup_path, sup)
     stop_file = os.path.join(run_dir, "stop-requested")
     prev = publish_turn(meta) if meta.get("session") and not os.path.exists(stop_file) else None
+    if prev is not None:
+        ctx["turn"] = (meta["session"], meta["run_id"], prev)
     try:
         mark_ready(run_dir)
     except BaseException:
-        if prev is not None:  # still under the session lock and the lease
-            set_turn(meta["session"], prev)
+        ctx["abandoned"] = True
         raise
     release_lease(ctx)
 

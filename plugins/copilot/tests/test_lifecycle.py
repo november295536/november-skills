@@ -146,78 +146,52 @@ class Runs(Env):
         sess = cd.read_json(path)
         self.assertEqual((sess["current_run"], sess["last_tools"]), ("earlier", "read"))
 
-    def abandoned_turn(self):
-        """A session turn prepared and published as its supervisor would, with the launcher's session lock."""
-        os.makedirs(cd.session_dir("s1"))
-        path = os.path.join(cd.session_dir("s1"), "session.json")
+    def abandoned_turn(self, when, later=False, name="s1"):
+        """Supervise a session turn its launcher abandons `when` ("publish": before the supervisor publishes,
+        "ready": once it is ready, "end": after a failure past ready). Returns session.json."""
+        os.makedirs(cd.session_dir(name))
+        path = os.path.join(cd.session_dir(name), "session.json")
         cd.write_json_atomic(path, {"current_run": "earlier", "last_tools": "read"})
-        lock = cd.flock(cd.session_lock_path("s1"))  # abandon_turn closes it
-        run_dir = self.prepare_here("--session", "s1", "--tools", "all")
-        return run_dir, path, lock, cd.read_json(path)
+        run_dir = self.prepare_here("--session", name, "--tools", "all")
+        lock = cd.flock(cd.session_lock_path(name))
+        self.addCleanup(os.close, lock)
 
-    def test_a_launcher_that_gives_up_restores_while_the_supervisor_still_holds_the_lock(self):
-        run_dir, path, lock, before = self.abandoned_turn()
-        cd.publish_turn(cd.read_json(os.path.join(run_dir, "run.json")))
-        for name in ("supervisor.json", "summary.json"):  # ended, but not yet unlocked: the gap stays open
-            cd.write_json_atomic(os.path.join(run_dir, name), {})
-        supervisor = os.dup(lock)
-        threading.Timer(0.3, os.close, [supervisor]).start()  # the supervisor lets go a little later
-        cd.abandon_turn(run_dir, "s1", before, lock)
-        sess = cd.read_json(path)
-        self.assertEqual((sess["current_run"], sess["last_tools"]), ("earlier", "read"))
+        def abandon():  # as the launcher does
+            for marker in ("abandoned", "stop-requested"):
+                open(os.path.join(run_dir, marker), "w").close()
+        real_publish, real_ready = cd.publish_turn, cd.mark_ready
 
-    def test_a_launcher_that_gives_up_before_its_supervisor_publishes_still_restores(self):
-        run_dir, path, lock, before = self.abandoned_turn()
-        cd.write_json_atomic(os.path.join(run_dir, "supervisor.json"), {})
-        supervisor = os.dup(lock)
+        def publish(meta):  # past the supervisor's stop check
+            if when == "publish":
+                abandon()
+            return real_publish(meta)
 
-        def publish_then_end():  # past its stop check, the supervisor publishes after the launcher gave up
-            cd.publish_turn(cd.read_json(os.path.join(run_dir, "run.json")))
-            os.close(supervisor)
-        supervising = threading.Timer(0.15, publish_then_end)
-        supervising.start()
-        cd.abandon_turn(run_dir, "s1", before, lock)
-        supervising.join()
-        sess = cd.read_json(path)
-        self.assertEqual((sess["current_run"], sess["last_tools"]), ("earlier", "read"))
-
-    def test_a_launcher_that_gives_up_keeps_a_later_turn(self):
-        run_dir, path, lock, before = self.abandoned_turn()
-        cd.publish_turn(cd.read_json(os.path.join(run_dir, "run.json")))
-        cd.write_json_atomic(os.path.join(run_dir, "supervisor.json"), {})
-        supervisor, done = os.dup(lock), threading.Event()
-
-        def later_turn():  # takes the lock the moment the supervisor lets go, and publishes itself
-            os.close(supervisor)
-            fd = cd.flock(cd.session_lock_path("s1"))
-            cd.set_turn("s1", {"current_run": "later", "last_tools": "auto"})
-            time.sleep(0.3)
-            os.close(fd)
-            done.set()
-        threading.Timer(0.2, later_turn).start()
-        cd.abandon_turn(run_dir, "s1", before, lock)
-        done.wait(10)
-        sess = cd.read_json(path)
-        self.assertEqual((sess["current_run"], sess["last_tools"]), ("later", "auto"))
-
-    def test_a_launcher_that_gives_up_restores_after_the_supervisor_fails_past_ready(self):
-        run_dir, path, lock, before = self.abandoned_turn()
-        real, calls = cd.release_lease, []
-
-        def fail_once(ctx):  # the first call comes right after mark_ready
-            calls.append(None)
-            if len(calls) == 1:
-                raise RuntimeError("after ready")
-            return real(ctx)
-        with mock.patch.object(cd, "release_lease", fail_once), self.assertRaises(RuntimeError):
+        def ready(rdir):
+            real_ready(rdir)
+            if later:  # something else made another turn current
+                cd.set_turn(name, {"current_run": "later", "last_tools": "auto"})
+            if when == "ready":
+                abandon()
+            elif when == "end":
+                abandon()
+                raise RuntimeError("past ready")
+        with mock.patch.object(cd, "publish_turn", publish), mock.patch.object(cd, "mark_ready", ready), \
+                contextlib.suppress(RuntimeError):
             self.supervise_here(run_dir, session_lock=os.dup(lock))
-        self.assertEqual(cd.read_json(path)["current_run"], os.path.basename(run_dir))
-        free = cd.flock(cd.session_lock_path("s1"), blocking=False)  # the failed supervisor let it go
+        free = cd.flock(cd.session_lock_path(name), blocking=False)  # given up after the restore
         self.assertIsNotNone(free)
         os.close(free)
-        cd.abandon_turn(run_dir, "s1", before, lock)
-        sess = cd.read_json(path)
-        self.assertEqual((sess["current_run"], sess["last_tools"]), ("earlier", "read"))
+        return cd.read_json(path)
+
+    def test_a_turn_abandoned_at_launch_is_put_back_by_its_supervisor(self):
+        for when in ("publish", "ready", "end"):
+            with self.subTest(when=when):
+                sess = self.abandoned_turn(when, name=when)
+                self.assertEqual((sess["current_run"], sess["last_tools"]), ("earlier", "read"))
+
+    def test_an_abandoned_turn_keeps_a_turn_that_replaced_it(self):
+        sess = self.abandoned_turn("ready", later=True)
+        self.assertEqual((sess["current_run"], sess["last_tools"]), ("later", "auto"))
 
     def test_main_hands_the_supervisor_the_session_lock_it_was_given(self):
         run_dir, path = self.prepare_here("--session", "s1"), cd.session_lock_path("s1")
