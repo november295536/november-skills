@@ -2,6 +2,10 @@
 receipts, request ids, the close sequence and the receipt re-check after `closed` (R5-13)."""
 from helpers import Env, cd  # noqa: F401 (first: offline guard)
 
+import contextlib
+import io
+import json
+import lzma
 import os
 import shutil
 import tempfile
@@ -249,6 +253,79 @@ class Commands(Env):
         code, res = self.send(rid, "--request-id", "s1")
         self.assertEqual((code, res["kind"], res["reason"]), (1, "internal", "error"), res)
         self.assertIn("TimeoutError: no answer", res["error"])
+
+
+class Show(Env):
+    """`show` and `models --picks` print files a caller could otherwise only read outside its working directory."""
+
+    def raw(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cd.main(list(argv))
+        return code, out.getvalue()
+
+    def test_answer_and_diff(self):
+        r = self.repo()
+        os.environ.update(FAKE_MODE="edit,replay", FAKE_EDIT="a.txt")
+        _, s = self.run_and_wait(cwd=r)
+        with open(s["answer_file"]) as f:
+            answer = f.read()
+        self.assertTrue(answer)
+        self.assertEqual(self.raw("show", s["run_id"], "answer"), (cd.EXIT_OK, answer))
+        code, diff = self.raw("show", s["run_id"], "diff")
+        self.assertEqual(code, cd.EXIT_OK)
+        self.assertIn("a.txt", diff)
+
+    def test_a_missing_patch_or_run_is_a_usage_error(self):
+        os.environ.update(FAKE_MODE="replay")
+        _, s = self.run_and_wait(cwd=self.repo())
+        code, out = self.raw("show", s["run_id"], "diff")
+        self.assertEqual((code, json.loads(out)["kind"]), (cd.EXIT_USAGE, "usage"))
+        self.assertIn("no patch", json.loads(out)["error"])
+        code, out = self.raw("show", "20990101-000000-abcdef", "answer")
+        self.assertEqual(code, cd.EXIT_USAGE)
+        self.assertIn("unknown run", json.loads(out)["error"])
+
+    def test_a_compressed_answer(self):
+        _, s = self.run_and_wait()
+        with open(s["answer_file"], "rb") as f:
+            answer = f.read()
+        with lzma.open(s["answer_file"] + ".xz", "wb") as f:
+            f.write(answer)
+        os.unlink(s["answer_file"])
+        self.assertEqual(self.raw("show", s["run_id"], "answer"), (cd.EXIT_OK, answer.decode()))
+
+    def test_a_session_turn(self):
+        code, out = self.cli("run", "--model", "m1", "--session", "s1", "--cwd", self.tmp, "--prompt-file",
+                             self.brief(), "--wait", "30")
+        out = self.quiet(out)
+        self.assertEqual(out["state"], "done")
+        with open(out["answer_file"]) as f:
+            self.assertEqual(self.raw("show", out["run_id"], "answer"), (cd.EXIT_OK, f.read()))
+
+    def test_max_bytes(self):
+        _, s = self.run_and_wait()
+        with open(s["answer_file"]) as f:
+            answer = f.read()
+        self.assertGreater(len(answer.encode()), 5)
+        code, out = self.raw("show", s["run_id"], "answer", "--max-bytes", "3")
+        head, size = answer.encode()[:3].decode(), len(answer.encode())
+        self.assertNotIn("\n", head)
+        self.assertEqual((code, out), (cd.EXIT_OK, f"{head}\n[truncated: showing 3 of {size} bytes]\n"))
+        self.assertEqual(self.raw("show", s["run_id"], "answer", "--max-bytes", "-1")[0], cd.EXIT_USAGE)
+
+    def test_model_picks(self):
+        home = os.path.join(self.tmp, "home")
+        os.environ["HOME"] = home
+        bundled = os.path.join(cd.engine_setup.PLUGIN, "skills", "delegate", "models.example.md")
+        code, out = self.raw("models", "--picks")
+        with open(bundled) as f:
+            self.assertEqual((code, out), (cd.EXIT_OK, f"<!-- source: {bundled} -->\n{f.read()}"))
+        own = os.path.join(home, ".config", "copilot-delegate", "models.md")
+        os.makedirs(os.path.dirname(own))
+        with open(own, "w") as f:
+            f.write("# mine\n")
+        self.assertEqual(self.raw("models", "--picks"), (cd.EXIT_OK, f"<!-- source: {own} -->\n# mine\n"))
 
 
 if __name__ == "__main__":

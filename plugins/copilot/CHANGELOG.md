@@ -14,6 +14,8 @@ runs for you.
   performs exactly the outward action the request grants, after verifying. It continues through `SendMessage`. The
   `delegate` skill is now a short guide to calling the agent; the CLI reference is the `delegate-cli` skill, which the
   agent preloads.
+- `show RUN_ID answer|diff [--max-bytes N]` prints a run's answer or patch, and `models --picks` prints the model
+  picks in effect (yours, else the bundled template), so the agent needs only the `Bash(copilot-delegate:*)` rule.
 - `read` with a shell (`--policy read-shell`) runs known local commands in any shell grammar without asking: loops,
   subshells, `VAR=val` prefixes, `sed`, `awk` without commands, pipes or redirects, reads outside the cwd. Inline
   code (`python3 -c`, `node -e`, a heredoc to an interpreter) always comes to you. The sandbox already blocks local writes. Known remote mutations (now also

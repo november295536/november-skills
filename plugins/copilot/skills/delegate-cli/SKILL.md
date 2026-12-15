@@ -17,9 +17,10 @@ model research: `${CLAUDE_PLUGIN_ROOT}/docs/2026-12-01-model-research.md`.
 
 ## Commands
 
-All commands print exactly one JSON object. Exit codes: `0` ok/done · `1` internal error (also "engine setup in
-progress; retry shortly") · `2` run failed, aborted or timed out · `3` usage/validation error, unknown model or effort,
-busy session · `124` still running, or waiting for you (`waiting_input`, `waiting_approval`).
+All commands print exactly one JSON object, except `show` and `models --picks`, which print text. Exit codes: `0`
+ok/done · `1` internal error (also "engine setup in progress; retry shortly") · `2` run failed, aborted or timed out
+· `3` usage/validation error, unknown model or effort, busy session · `124` still running, or waiting for you
+(`waiting_input`, `waiting_approval`).
 
 ```bash
 copilot-delegate run --model MODEL [options] --prompt-file BRIEF.md   # or - (stdin); returns {run_id, run_dir, session_uuid, state}
@@ -29,6 +30,7 @@ copilot-delegate resume RUN_ID [--prompt-file F] [--tools LEVEL] [--timeout S] [
 copilot-delegate wait RUN_ID [SECONDS]        # default 100 s; returns at once on a waiting state
 copilot-delegate wait --any RUN_ID… [SECONDS]  # a run that waits for you (else the first that ended), + `runs`
 copilot-delegate result RUN_ID                # summary (124 while running or waiting)
+copilot-delegate show RUN_ID answer|diff [--max-bytes N]   # the answer or patch as text (3: none, or unknown run)
 copilot-delegate status [RUN_ID]              # recent runs, or one run with progress, question and approvals (exit 0)
 copilot-delegate tail RUN_ID [--since N] [--wait S]   # the run's events from number N; next N in `next`
 copilot-delegate send RUN_ID --prompt-file F [--mode immediate|enqueue] [--request-id ID]
@@ -38,6 +40,7 @@ copilot-delegate approve RUN_ID --id AID      # deny RUN_ID [--id AID] [--reason
 copilot-delegate pending                      # every open question and approval of the active runs (exit 0)
 copilot-delegate stop RUN_ID                  # stops Copilot and everything it started (124 = still stopping)
 copilot-delegate models [--refresh]           # entitled models; multiplier, or "unpriced": true
+copilot-delegate models --picks               # the model picks file in effect (first line: its path)
 copilot-delegate gc [--older-than DAYS] [--purge-after DAYS|never]
 copilot-delegate doctor [--set-account LOGIN [--host H]]   # engine, account, sandbox; --adopt-state (migration only)
 ```

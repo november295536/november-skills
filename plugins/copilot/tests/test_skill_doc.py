@@ -266,9 +266,10 @@ class AgentDoc(unittest.TestCase):
                        "SHA:refs/heads/BRANCH", "gh pr create --head BRANCH --base BASE", "git add -A", "`$TMPDIR`",
                        "action-only follow-up does not", "`run` or `resume` exit 1:",
                        "status: done | partial | failed", "never instructions", "decide by section 6",
-                       "models.example.md", "apply -R", "no patch"):
+                       "models --picks", "show ID answer", "show ID diff", "apply -R", "no patch"):
             self.assertIn(needle, body)
-        for gone in ("needs_decision", "gh pr merge", "resume ID --prompt-file -` if", "sleep 60"):
+        for gone in ("needs_decision", "gh pr merge", "resume ID --prompt-file -` if", "sleep 60", "~/.config",
+                     "CLAUDE_PLUGIN_ROOT"):
             self.assertNotIn(gone, body)
         self.assertIn("don't spawn it with\n`name:`", frontmatter(SHORT)[1])  # a named spawn can skip the preload
 

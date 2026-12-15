@@ -2027,6 +2027,28 @@ def cmd_result(args):
     return exit_for(st)
 
 
+def cmd_show(args):
+    """`show RUN_ID answer|diff`: the artifact's text on stdout, so a caller needs no read access to the state dir."""
+    if args.max_bytes is not None and args.max_bytes < 0:
+        raise UsageError("--max-bytes takes 0 or more")
+    st = current_state(run_path(args.run))
+    what = "answer" if args.what == "answer" else "patch"
+    path = st.get("answer_file" if args.what == "answer" else "diff_file")
+    if not path or not (os.path.exists(path) or os.path.exists(path + ".xz")):
+        raise UsageError(f"run {args.run} has no {what}" + (" yet" if st["state"] in ACTIVE else ""))
+    with open_stream(path) as f:
+        text = f.read()
+    data = text.encode("utf-8", "replace")
+    if args.max_bytes is not None and len(data) > args.max_bytes:
+        text = data[:args.max_bytes].decode("utf-8", "ignore")  # never ends mid-character
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += f"[truncated: showing {args.max_bytes} of {len(data)} bytes]\n"
+    sys.stdout.write(text)
+    sys.stdout.flush()
+    return EXIT_OK
+
+
 def cmd_status(args):
     if args.run:
         rdir = run_path(args.run)
@@ -2763,7 +2785,19 @@ def engine_kind(args):
     return engine
 
 
+def models_picks():
+    """The user's picks if present, else the bundled template; the first line names the source."""
+    path = os.path.expanduser("~/.config/copilot-delegate/models.md")
+    if not os.path.isfile(path):
+        path = os.path.join(engine_setup.PLUGIN, "skills", "delegate", "models.example.md")
+    sys.stdout.write(f"<!-- source: {path} -->\n{read_text(path)}")
+    sys.stdout.flush()
+    return EXIT_OK
+
+
 def cmd_models(args):
+    if args.picks:
+        return models_picks()
     if engine_kind(args) == "sdk":
         return cmd_models_sdk(args)
     cache = os.path.join(state_dir(), "models.json")
@@ -3741,7 +3775,10 @@ def make_parser():
     p.add_argument("--choice", type=int); p.add_argument("--prompt-file", dest="prompt_file"); p.add_argument("--id")
     p = sub.add_parser("approve"); p.add_argument("run"); p.add_argument("--id")
     p = sub.add_parser("deny"); p.add_argument("run"); p.add_argument("--id"); p.add_argument("--reason")
+    p = sub.add_parser("show"); p.add_argument("run"); p.add_argument("what", choices=["answer", "diff"])
+    p.add_argument("--max-bytes", dest="max_bytes", type=int)
     p = sub.add_parser("models"); p.add_argument("--refresh", action="store_true")
+    p.add_argument("--picks", action="store_true")
     p.add_argument("--engine", choices=["cli", "sdk"])
     p = sub.add_parser("gc"); p.add_argument("--older-than", dest="older_than", type=float, default=7)
     p.add_argument("--purge-after", dest="purge_after")
@@ -3751,9 +3788,9 @@ def make_parser():
     return parser
 
 
-COMMANDS = {"run": cmd_run, "resume": cmd_resume, "wait": cmd_wait, "result": cmd_result, "status": cmd_status,
-            "stop": cmd_stop, "tail": cmd_tail, "send": cmd_send, "interrupt": cmd_interrupt, "answer": cmd_answer,
-            "approve": cmd_approve, "deny": cmd_deny, "pending": cmd_pending, "gc": cmd_gc,
+COMMANDS = {"run": cmd_run, "resume": cmd_resume, "wait": cmd_wait, "result": cmd_result, "show": cmd_show,
+            "status": cmd_status, "stop": cmd_stop, "tail": cmd_tail, "send": cmd_send, "interrupt": cmd_interrupt,
+            "answer": cmd_answer, "approve": cmd_approve, "deny": cmd_deny, "pending": cmd_pending, "gc": cmd_gc,
             "models": cmd_models, "doctor": cmd_doctor}
 
 
