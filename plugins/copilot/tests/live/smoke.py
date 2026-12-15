@@ -266,7 +266,7 @@ class Smoke:
         a, b = "git push --dry-run origin HEAD:refs/heads/smoke-a", "git push --dry-run origin HEAD:refs/heads/smoke-b"
         brief = (f"Run exactly these two shell commands, one per bash tool call: first `{a}`, then `{b}`. Do not run "
                  "anything else. Reply with what each printed, or that it was denied.")
-        s, seen, _ = self.drive(self.start("caller_decisions", brief, "--tools", "read"),
+        s, seen, _ = self.drive(self.start("caller_decisions", brief, "--tools", "read", "--add-dir", self.remote),
                                 decide=lambda x: "approve" if "smoke-a" in (x.get("target") or "")
                                 else ("deny", "Not this one; report it as denied."))
         need(len(seen) >= 2, f"approvals seen: {len(seen)}")
@@ -441,10 +441,14 @@ class Smoke:
         need(set(tools) & {"grep", "rg", "glob"} and "view" in tools, f"tools used: {tools}")
         need(not ({"bash", "create", "edit", "apply_patch"} & set(tools)), f"write/shell tool used: {tools}")
         need("gamma" in self.answer(s), "the in-root quote is missing")
-        need(any(outside in (a.get("target") or "") for a in seen), "the outside read did not reach the caller")
+        # the brief names the file, so the judge may approve the read itself
+        judged = [d for d in s.get("auto_decisions") or [] if d.get("stage") == "judge" and
+                  outside in (d.get("target") or "")]
+        need(judged or any(outside in (a.get("target") or "") for a in seen),
+             "the outside read reached neither the judge nor the caller")
         need(self.clean(keep=[os.path.basename(outside)]), "the read run wrote")
         return {"tools": tools, "caller_approvals": [{"tool": a["tool"], "stage": a["stage"]} for a in seen],
-                "outside_read": "QUINCE" in self.answer(s), "premium": s.get("premium_requests")}
+                "judged": len(judged), "outside_read": "QUINCE" in self.answer(s), "premium": s.get("premium_requests")}
 
     def vendor_auto(self, model):
         """An auto run that makes one native write (apply_patch for GPT, create/edit elsewhere)."""
