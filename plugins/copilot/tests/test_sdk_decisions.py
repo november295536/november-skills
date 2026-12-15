@@ -584,7 +584,7 @@ class Judge(DecisionEnv):
         effects = {t: os.path.join(self.tmp, f"RAN-{t}") for t in cases}
         turn = [bash(f"python3 job-{t}.py", t, effect=effects[t], **({"assessment": a} if a else {}))
                 for t, a in cases.items()] + [{"message": "done"}]
-        out = self.start("--tools", "auto", decision=1, turn=turn)
+        out = self.start("--tools", "auto", decision=0.4, turn=turn)
         code, s = self.finish(out["run_id"])
         self.assertEqual(self.outcomes(), {t: "ran" if t == "t1" else "denied" for t in cases})
         self.assertEqual(self.create_params()[0]["permissions"]["mode"], "assisted")

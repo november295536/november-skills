@@ -42,13 +42,15 @@ def stop_leftovers(path, grace=LEFTOVER_GRACE):
     def scan():
         """(pid, start time) of each process to stop, and start time by pid of every process."""
         # The C locale gives lstart its five fields ("Mon Nov  2 16:28:18 2026").
-        ps = subprocess.Popen(["ps", "-A", "-E", "-ww", "-o", "pid=,ppid=,lstart=,command="], stdout=subprocess.PIPE,
-                              text=True, env=dict(os.environ, LC_ALL="C"))
+        ps = subprocess.Popen(["ps", "-A", "-E", "-ww", "-o", "pid=,ppid=,stat=,lstart=,command="],
+                              stdout=subprocess.PIPE, text=True, env=dict(os.environ, LC_ALL="C"))
         starts, children, pending = {}, {}, []
         for line in ps.communicate()[0].splitlines():
-            fields = line.split(None, 7)
-            pid, ppid, command = int(fields[0]), int(fields[1]), fields[7] if len(fields) > 7 else ""
-            starts[pid] = " ".join(fields[2:7])
+            fields = line.split(None, 8)
+            if fields[2].startswith("Z"):  # already dead, waiting for its parent to reap it
+                continue
+            pid, ppid, command = int(fields[0]), int(fields[1]), fields[8] if len(fields) > 8 else ""
+            starts[pid] = " ".join(fields[3:8])
             children.setdefault(ppid, []).append(pid)
             if path in command and pid not in (os.getpid(), ps.pid):
                 pending.append(pid)

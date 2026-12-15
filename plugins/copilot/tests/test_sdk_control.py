@@ -188,6 +188,7 @@ class SdkControl(SdkRunEnv):
         self.assertEqual((code, again["interrupted"], again["continues"], again["state"]), (0, True, False, "aborted"))
         code, other = self.cli("interrupt", rid, "--request-id", "i2")
         self.assertEqual(code, 3, other)
+        self.save_scenario(turns=[[{"message": "resumed answer"}]])  # the resumed run's runtime starts its turns anew
         code, out = self.resume_and_wait(rid, wait=120)
         self.assertEqual((code, out["state"], self.answer(out)), (0, "done", "resumed answer"), out)
         self.assertEqual(out["session_uuid"], s["session_uuid"])
@@ -207,7 +208,7 @@ class SdkControl(SdkRunEnv):
             self.assertNotIn("session.idle", [e["type"] for e in self.main(rdir)], abort)  # the turn never ended
             self.assertLess(s["duration_s"], 60, abort)
             if abort == "hang":
-                self.assertIn("session.abort did not answer within 5 s", s["warnings"])
+                self.assertIn("session.abort did not answer within 1 s", s["warnings"])
             self.save_scenario(abort=None, hang=None)
 
     def test_a_failed_abort_leaves_the_run_taking_requests(self):

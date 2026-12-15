@@ -490,9 +490,8 @@ class Decisions(SdkRunEnv):
 class Lifecycle(SdkRunEnv):
     """Stop, timeout, crashes and hangs at each stage (M9): every run ends, and leaves no runtime behind."""
 
-    # The gate timeout also bounds the healthy gates before a hung one (starting the runtime included), so it must
-    # cover a loaded runner's start-up; SdkEnv's 10 s does.
-    GATE = 10
+    # The gate timeout also bounds the healthy gates before a hung one, starting the runtime included.
+    HUNG_GATE = 2
 
     def runtime_gone(self, s, recorded=True):
         """`recorded`: the runtime had started, so its pid must be in supervisor.json (C21: before the gates)."""
@@ -512,6 +511,7 @@ class Lifecycle(SdkRunEnv):
         self.assertTrue(self.wait_for(lambda: cd.proc_start(pid) is None, 30), pid)
 
     def test_hangs_at_each_gate_end_the_run(self):
+        os.environ["COPILOT_DELEGATE_SDK_TIMEOUT"] = str(self.HUNG_GATE)
         for method, stage in (("connect", "start"), ("status.get", "status"), ("auth.getStatus", "auth"),
                               ("models.list", "models"), ("sandbox.getHostSupport", "sandbox"),
                               ("session.create", "create"), ("session.send", "send")):
@@ -524,10 +524,11 @@ class Lifecycle(SdkRunEnv):
             self.assertIn(f"did not answer (at {stage})", " ".join(s["error"]), (method, s))
             # duration_s is the supervisor's own clock: the gate timeout, 2x plus slack for start-up and teardown
             # on a loaded runner; a gate that never timed out would run to the run's timeout.
-            self.assertLess(s["duration_s"], 2 * self.GATE + 40, method)
+            self.assertLess(s["duration_s"], 2 * self.HUNG_GATE + 40, method)
             self.runtime_gone(s, recorded=method != "connect")
 
     def test_metrics_that_hang_or_fail_leave_the_cost_unknown(self):
+        os.environ["COPILOT_DELEGATE_SDK_TIMEOUT"] = "3"  # also the baseline sample's bound
         for change in ({"hang": "session.usage.getMetrics"}, {"usage": "error"}):
             self.save_scenario(**change)
             code, s = self.run_sdk("--tools", "auto", wait=180)
@@ -538,7 +539,7 @@ class Lifecycle(SdkRunEnv):
 
     # The run's deadline counts from its creation, so a timeout test must leave time to reach the stage it times
     # out in: on a loaded runner, starting the supervisor and the runtime alone can take several seconds.
-    REACH = 20
+    REACH = 5
 
     def test_a_turn_that_never_ends_times_out(self):
         self.save_scenario(turn=[{"no_idle": True}])

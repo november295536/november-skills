@@ -118,8 +118,12 @@ class Environment(DecisionEnv):
         self.assertFalse(os.path.exists(os.path.join(s["run_dir"], cd.SHELL_WRAPPER)))
 
     def test_with_an_account_the_tokens_reach_only_the_shells(self):
-        out = self.start("--tools", "read", turn=[{"wait": 30}])
+        self.save_scenario(turn=[{"wait": 60}])
+        code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
+                             "--tools", "read")
+        self.assertEqual(code, 0, out)
         run_dir = out["run_dir"]
+        self.assertTrue(self.wait_for(lambda: "session.send" in self.methods()))
         env = self.runtime_env()
         self.assertFalse(set(env) & set(cd.TOKEN_VARS), env)
         self.assertEqual(env["CALLER_ONLY_VAR"], "from the caller")

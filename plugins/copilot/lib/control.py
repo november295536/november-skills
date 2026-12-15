@@ -14,6 +14,13 @@ import tempfile
 import time
 
 VERSION = 1
+
+
+def scaled(seconds):
+    """A run's shutdown and sampling bound; tests shorten them all with COPILOT_DELEGATE_TEST_SCALE."""
+    return seconds * float(os.environ.get("COPILOT_DELEGATE_TEST_SCALE") or 1)
+
+
 REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 REQUEST_FILE = re.compile(r"([0-9]{20})-([A-Za-z0-9._-]{1,64})\.json")
 POLL = 0.25          # the supervisor's inbox poll

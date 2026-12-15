@@ -241,16 +241,16 @@ async def operate(command, req):
 # Both levels: the judge (assisted) decides what the rules leave; `read` adds the sandbox.
 MODE = "assisted"
 GATE_TIMEOUT = 60
-SAMPLE_TIMEOUT = 10
-ABORT_TIMEOUT = 5
-STOP_TIMEOUT = 10
+SAMPLE_TIMEOUT = control.scaled(10)
+ABORT_TIMEOUT = control.scaled(5)
+STOP_TIMEOUT = control.scaled(10)
 # Our preToolUse answer is bounded whatever the policy does: the SDK turns a raising hook into "no decision".
 HOOK_BOUND = 30
 MONITOR_INTERVAL = 0.5
 # Both wordings seen from 1.0.122: an effort the model lacks, and a model without effort levels.
 UNSUPPORTED_EFFORT = re.compile(r"Reasoning effort \S+ is not supported|does not support reasoning effort", re.I)
 # How long a stop, interrupt or timeout waits for the handlers it resolved to send their answers to the runtime.
-DRAIN_TIMEOUT = 2
+DRAIN_TIMEOUT = control.scaled(2)
 WAITING = "waiting.json"
 
 
@@ -943,7 +943,7 @@ class Control:
         try:
             await asyncio.wait_for(self.session.abort(), ABORT_TIMEOUT)
         except asyncio.TimeoutError:
-            self.state["warnings"].append(f"session.abort did not answer within {ABORT_TIMEOUT} s")
+            self.state["warnings"].append(f"session.abort did not answer within {ABORT_TIMEOUT:g} s")
         except Exception:
             self.admitting = True  # the run goes on: later requests are still acted on
             raise

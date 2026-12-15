@@ -472,11 +472,11 @@ def marked_processes(table, run_id):
     return found
 
 
-def stop_processes(collect, grace=10):
+def stop_processes(collect, grace=None):
     """TERM what collect(table) returns (re-collected each round, so late children are caught), KILL whatever is
     left after `grace` seconds. A pid is signalled only while its start time still matches."""
     signalled = set()
-    deadline = time.time() + grace
+    deadline = time.time() + (control.scaled(10) if grace is None else grace)
     while True:
         table = ps_table()
         live = {(p, s) for p, s in collect(table) | signalled if p in table and table[p][2] == s}
@@ -1074,6 +1074,8 @@ def prepare_run(opts, brief, run_id, run_dir, created, sdk, resume=None):
 
 
 RUNTIME_ENV = "runtime-env.json"
+# How often `wait` reads its runs' state files: cheap, and how late it can report a run that ended.
+WAIT_POLL = 0.2
 
 
 def wait_for(run_dirs, seconds):
@@ -1092,7 +1094,7 @@ def wait_for(run_dirs, seconds):
                 st = dict(st, runs=[{"run_id": x["run_id"], "state": x["state"]} for x in states])
             emit(st)
             return EXIT_RUNNING if timed_out else exit_for(st)
-        time.sleep(min(1, max(0, deadline - time.time())))
+        time.sleep(min(WAIT_POLL, max(0, deadline - time.time())))
 
 
 def exit_for(summary):

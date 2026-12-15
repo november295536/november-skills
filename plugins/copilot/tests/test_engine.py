@@ -554,7 +554,7 @@ class Setup(EngineTest):
         self.assertEqual(mod.ensure_started(eng, spawn=self.fail), "failed")
 
     def test_a_killed_installer_keeps_the_lock_until_its_step_ends(self):
-        os.environ["FAKE_SDK_SLEEP"] = "4"
+        os.environ["FAKE_SDK_SLEEP"] = "2"
         plugin = self.plugin()
         mod = load_engine_setup(plugin)
         eng = mod.current()
@@ -575,7 +575,7 @@ class Setup(EngineTest):
         self.assertEqual(mod.install(eng)["status"], "installed")
 
     def test_two_concurrent_setups_install_once(self):
-        os.environ["FAKE_SDK_SLEEP"] = "3"
+        os.environ["FAKE_SDK_SLEEP"] = "1.5"
         plugin = self.plugin()
         procs = [subprocess.Popen([sys.executable, os.path.join(plugin, "lib", "engine_setup.py"), "install"])
                  for _ in range(2)]

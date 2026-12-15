@@ -687,7 +687,7 @@ class SdkGc(SdkConversationEnv):
                 for name in ("summary.json", "supervisor.json"):
                     os.unlink(os.path.join(src, name))
                 resume.append(self.spawn("resume", a["run_id"]))
-                waited.append(self.still_waiting(resume[0], 3))
+                waited.append(self.still_waiting(resume[0], 1.5))
                 waited.append(os.path.exists(os.path.join(src, "summary.json")))
             return rename(src, dst)
 
@@ -708,7 +708,7 @@ class SdkGc(SdkConversationEnv):
         def first_write(path, *args, **kw):
             if path == os.path.join(a["run_dir"], "run.json") and not resume:
                 resume.append(self.spawn("resume", a["run_id"]))
-                waited.append(self.still_waiting(resume[0], 3))
+                waited.append(self.still_waiting(resume[0], 1.5))
                 return dict(first)
             return read_json(path, *args, **kw)
 
@@ -1151,7 +1151,7 @@ class SdkWatchdog(SdkConversationEnv):
         # it has stopped the runtime, and its watchdog ends it at the deadline plus the margin. The run, which has no
         # result, is settled as lost, and a resume continues its conversation. The margin covers the bounded shutdown
         # after the timeout.
-        timeout, margin = 20, 10
+        timeout, margin = 5, 4
         os.environ["COPILOT_DELEGATE_WATCHDOG_SECONDS"] = str(margin)
         self.save_scenario(turn=[{"no_idle": True}])
         code, t1 = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp, "--tools",

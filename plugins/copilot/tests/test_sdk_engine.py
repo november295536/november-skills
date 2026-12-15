@@ -128,8 +128,8 @@ class Gates(SdkEnv):
                 self.save_scenario(hang=method)
                 # Timed inside the engine's process: the timeout bounds main(), not the interpreter's start-up or
                 # the SDK import. The margin covers writing the reply. A real hang meets the subprocess timeout.
-                reply, req, seconds = self.engine_request("models", timed=True, timeout=4)
-                self.assertLess(seconds, 4 + HANG_MARGIN)
+                reply, req, seconds = self.engine_request("models", timed=True, timeout=3)
+                self.assertLess(seconds, 3 + HANG_MARGIN)
                 if stage:
                     self.assertEqual((reply["failure_reason"], reply["stage"]), ("timeout", stage), reply)
                 else:

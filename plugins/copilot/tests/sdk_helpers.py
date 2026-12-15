@@ -107,6 +107,8 @@ class SdkEnv(Env):
         os.chmod(self.runtime, 0o755)
         os.environ["COPILOT_DELEGATE_RUNTIME"] = self.runtime
         os.environ["COPILOT_DELEGATE_SDK_TIMEOUT"] = "10"
+        # A fifth of each shutdown and sampling bound: the fake answers at once, so only a hang reaches one.
+        os.environ["COPILOT_DELEGATE_TEST_SCALE"] = "0.2"
 
     def save_scenario(self, **changes):
         self.scenario.update(changes)
