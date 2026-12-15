@@ -16,6 +16,9 @@ import time
 VERSION = 1
 
 
+STOP_SECONDS = 10  # the runtime's stop, then its force stop, each get this long
+
+
 def scaled(seconds):
     """A run's shutdown and sampling bound; tests shorten them all with COPILOT_DELEGATE_TEST_SCALE, which only ever
     shortens: any value outside (0, 1] is ignored."""

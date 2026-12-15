@@ -577,9 +577,8 @@ class Lifecycle(SdkRunEnv):
         code, s = self.run_sdk("--tools", "auto")
         self.assertIn("session.detach", self.methods(), "the run never reached the hung shutdown")
         self.assertEqual(s["state"], "done", s)
-        # Supervisor's clock: stop then force_stop, STOP_TIMEOUT each (control.scaled(10) in the supervisor, which
-        # imports the SDK), 2x plus slack; unbounded if a stage hung.
-        self.assertLess(s["duration_s"], 2 * 2 * cd.control.scaled(10) + 10)
+        # Supervisor's clock: stop then force_stop, STOP_TIMEOUT each, 2x plus slack; unbounded if a stage hung.
+        self.assertLess(s["duration_s"], 2 * 2 * cd.control.scaled(cd.control.STOP_SECONDS) + 10)
         self.runtime_gone(s)
 
     def test_a_process_the_runtime_started_is_stopped_at_the_end(self):

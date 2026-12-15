@@ -243,7 +243,7 @@ MODE = "assisted"
 GATE_TIMEOUT = 60
 SAMPLE_TIMEOUT = control.scaled(10)
 ABORT_TIMEOUT = control.scaled(5)
-STOP_TIMEOUT = control.scaled(10)
+STOP_TIMEOUT = control.scaled(control.STOP_SECONDS)
 # Our preToolUse answer is bounded whatever the policy does: the SDK turns a raising hook into "no decision".
 HOOK_BOUND = 30
 MONITOR_INTERVAL = 0.5
