@@ -688,12 +688,13 @@ class Cmd:
     """One simple command: `argv` with quoting removed; `dyn[k]` when word k is assembled at run time (an expansion,
     a substitution or a glob; "q" when every expansion in it is double-quoted, so it stays one word; "g" for a glob
     without expansions); `targets` its redirection targets; `stdin` its heredocs and here-strings; `assigns`
-    the assignments before it (a command of assignments only has an empty argv)."""
-    __slots__ = ("argv", "dyn", "targets", "stdin", "assigns")
+    the assignments before it (a command of assignments only has an empty argv); `tdyn[k]` when target k is
+    assembled at run time."""
+    __slots__ = ("argv", "dyn", "targets", "stdin", "assigns", "tdyn")
 
-    def __init__(self, argv, dyn, targets=(), stdin=(), assigns=()):
+    def __init__(self, argv, dyn, targets=(), stdin=(), assigns=(), tdyn=()):
         self.argv, self.dyn, self.targets, self.stdin = list(argv), list(dyn), list(targets), list(stdin)
-        self.assigns = list(assigns)
+        self.assigns, self.tdyn = list(assigns), list(tdyn)
 
     def __repr__(self):
         return f"Cmd({self.argv!r})"
@@ -978,13 +979,13 @@ class _Lexer:
 def _group(toks, funcs=None):
     """Simple commands of a token list: reserved words, for/select word lists, case subjects and patterns,
     assignments before the command and function definitions are left out (the names defined go to `funcs`)."""
-    cmds, words, dyns, targets, stdin, assigns = [], [], [], [], [], []
+    cmds, words, dyns, targets, stdin, assigns, tdyns = [], [], [], [], [], [], []
     mode, cases, k = None, 0, 0
 
     def flush():
         if words or assigns or targets:  # a compound command's or a lone redirection's targets count too
-            cmds.append(Cmd(words, dyns, targets, stdin, assigns))
-        for x in (words, dyns, targets, stdin, assigns):
+            cmds.append(Cmd(words, dyns, targets, stdin, assigns, tdyns))
+        for x in (words, dyns, targets, stdin, assigns, tdyns):
             x.clear()
 
     while k < len(toks):
@@ -1052,6 +1053,7 @@ def _group(toks, funcs=None):
             if k >= len(toks) or toks[k][0] != "w":
                 raise Undecidable("redirection without a target")
             targets.append(toks[k][1])
+            tdyns.append(bool(toks[k][2]) and op != "<<<")
             if op == "<<<":
                 stdin.append({"body": toks[k][1], "expand": False, "dyn": toks[k][2]})
             k += 1
@@ -2436,6 +2438,8 @@ class Policy:
                 break
         if any(w.startswith(("/dev/tcp/", "/dev/udp/")) for w in argv + cmd.targets):
             soft.append(Decision("caller", "a /dev/tcp or /dev/udp path reaches the network"))
+        if any(cmd.tdyn):  # it may name /dev/tcp
+            soft.append(Decision("caller", "a redirection target assembled at run time"))
         if not argv:
             return _worst(soft, "assignments")
         if dyn[0]:

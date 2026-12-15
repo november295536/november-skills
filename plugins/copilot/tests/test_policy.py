@@ -949,6 +949,16 @@ class CdTracking(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertNotEqual(V(cmd), "outward")
 
+    def test_a_redirection_target_built_at_run_time_is_not_rule_approved(self):
+        for cmd in ('cat a > "$T"', 'echo x > "$X"/dev/null', 'echo x > "$X"1', 'cat < "$f"', 'ls 2>"$LOG"',
+                    '{ ls; } > "$T"', "cat > out/$n.txt", 'ls >&"$fd"', 'cat a > "$(echo /dev/tcp/h/1)"'):
+            for level in ("read", "auto"):
+                with self.subTest(cmd=cmd, level=level):
+                    self.assertEqual(V(cmd, level), "caller" if level == "read" else "judge")
+        for cmd in ('cat <<< "$x"', 'cat a > "out.txt"', "ls 2>/dev/null"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd), "approve")
+
     def test_compound_redirections_reach_the_read_rules(self):
         for cmd in ("{ cat; } < /dev/tcp/127.0.0.1/80", "{ ls; } > /dev/tcp/127.0.0.1/80", "(ls) > /dev/udp/h/1",
                     "> /dev/tcp/h/1"):
@@ -1181,6 +1191,11 @@ class HandlerTable(unittest.TestCase):
         self.assertEqual(perm(self.p("read"), {"kind": "shell", "full_command_text": "python3 x"}), "reject")
         self.assertEqual(perm(self.p("auto"), {"kind": "shell", "full_command_text": "python3 x"}, JUDGE_OK),
                          "approve-once")
+
+    def test_a_dynamic_redirection_at_read_goes_to_the_judge(self):
+        req = {"kind": "shell", "full_command_text": 'cat a.txt > "$T"'}
+        self.assertEqual(perm(self.p("read"), req, JUDGE_OK), "approve-once")
+        self.assertEqual(perm(self.p("read"), req), "reject")  # no assessment: the caller, zero timeout
 
     def test_hook_bash_and_write_bash(self):
         req = {"kind": "hook", "tool_name": "bash", "tool_args": {"command": "cat a.txt"}}
