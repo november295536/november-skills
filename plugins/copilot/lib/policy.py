@@ -2829,13 +2829,30 @@ class Policy:
         plain simple command that is a known read."""
         name = outward_name(text)
         if name is None:
-            return None
+            why = self._git_verb_built(text)
+            return Decision("caller", f"{why}: it may be a remote verb", outward=True) if why else None
         words = _plain_argv(text)
         tool = words[0][0].casefold() if words else ""
         if words and all(not d or _dynamic_allowed(tool, words, k) for k, (_, d) in enumerate(words)) and \
                 self._known_read(tool, [w for w, _ in words]):
             return None
         return Decision("caller", f"names {name}: an outward action unless it is a known read", outward=True)
+
+    def _git_verb_built(self, text):
+        """A git command, also behind a wrapper, whose subcommand is built at run time."""
+        try:
+            cmds = extract(text, self.home)
+        except Undecidable:
+            return None
+        for c in cmds:
+            for i, (w, d) in enumerate(zip(c.argv, c.dyn)):
+                if not d and w.rsplit("/", 1)[-1].casefold() == "git":
+                    args, dyn = c.argv[i + 1:], c.dyn[i + 1:]
+                    sub, rest, _, _ = _git_head(args)
+                    k = len(args) - len(rest) - 1
+                    if sub is not None and 0 <= k < len(dyn) and dyn[k]:
+                        return "a git subcommand built at run time"
+        return None
 
     def _known_read(self, name, argv):
         """Whether one plain command is on the read allowlist: a literal verb path with options known for it."""

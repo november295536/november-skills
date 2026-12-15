@@ -509,9 +509,15 @@ class RemoteWrite(unittest.TestCase):
                 self.assertNotIn(V(cmd, "auto"), ("outward", "caller"))
                 self.assertNotEqual(V(cmd), "outward")
 
-    def test_a_git_verb_built_at_run_time_names_nothing(self):
-        self.assertEqual(V('git "$verb" origin main'), "caller")  # a word built at run time asks at read
-        self.assertEqual(V('git "$verb" origin main', "auto"), "judge")
+    def test_a_git_subcommand_built_at_run_time_is_outward(self):
+        for cmd in ('git "$verb" origin main', "git $v origin", 'git -C repo -c a=b "$v"', 'env X=1 git "${op}" x',
+                    'time git "$(echo p)ush"', 'cd sub && git "$v"'):
+            for level in ("read", "auto"):
+                with self.subTest(cmd=cmd, level=level):
+                    self.assertEqual(V(cmd, level), "outward")
+        for cmd in ('git log -- "$f"', 'git -C "$d" status', 'git show "$rev"'):
+            with self.subTest(cmd=cmd):
+                self.assertNotEqual(V(cmd, "auto"), "outward")
 
     def test_names_are_found_in_linear_time(self):
         start = time.monotonic()
@@ -942,7 +948,7 @@ class ReadByNameDetails(unittest.TestCase):
             ('gh pr view "$PR" --json title', "outward"),
             ("gh pr list -q '.[].number' | while read n; do gh pr view \"$n\"; done", "outward"),
             ('kubectl logs "$pod"', "outward"), ('npm ls "$pkg"', "outward"),
-            ('op=push; git "$op"', "outward"), ('git -c "$cfg" status', "caller"), ('git "$@" log', "caller"),
+            ('op=push; git "$op"', "outward"), ('git -c "$cfg" status', "caller"), ('git "$@" log', "outward"),
             ('gh api repos/x "${args[@]}"', "outward"), ('method=GET; gh api -X "$method" /user', "outward"),
             ('gh pr "$op" 1', "outward"), ('kubectl "$verb" pods', "outward"), ('git remote "$x"', "caller"),
             ('aws s3 ls "$b"', "outward"), ('git commit -m "$msg"', "caller"),
