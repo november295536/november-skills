@@ -73,9 +73,10 @@ Copilot cannot drive its own run (`copilot-delegate approve` etc. are refused at
 ## Choosing limits per call
 
 Every call goes through one chain at both levels: rules approve the simple, certain cases; Copilot's judge decides
-the rest; what the judge does not approve comes to you. Known outward actions (`git push`, PR and issue writes,
-`gh api` writes, publish, `docker push`, deploys, `terraform apply`, cloud and cluster changes, `curl -X POST`, …)
-skip the judge and always come to you. The judge is told to send outward actions it recognises inside scripts to
+the rest; what the judge does not approve comes to you. A call of a tool that can act outside the machine (`git`
+remote verbs, `gh`, `aws`, `gcloud`, `terraform`, `kubectl`, `helm`, `docker`, package managers, deploy CLIs, HTTP
+clients, `ssh`, `scp`, …) skips the judge and comes to you unless it is a known read such as `gh pr view` or
+`curl https://x`; unclear forms (unknown options, values built at run time, data on stdin) count as outward. The judge is told to send outward actions it recognises inside scripts to
 you too; that part is best effort. If the runtime refuses the judge, a warning says so and what the rules leave
 comes to you.
 
@@ -93,7 +94,8 @@ comes to you.
   `~/.config/copilot-delegate/config.json`.
 - **`auto` (default) — change code with review.** A single plain read such as `ls`, `cat a.txt` or `grep x f`
   (no pipes, redirections or expansions) runs at once; the judge reviews every other call, and whatever it does
-  not approve comes to you; known outward actions always come to you, also when only the text shows one. Prefer
+  not approve comes to you; outward-capable calls that are not known reads always come to you, also when only
+  the text shows one. Prefer
   `--isolate` when the tree holds work you care about or several runs write at once.
 - `resume RUN_ID --tools read` continues an `auto` run read-only; `resume --tools` may only narrow a level.
 - Don't edit the tree yourself while an in-place `auto` run is active on it. In a repository with submodules,

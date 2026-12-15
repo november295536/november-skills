@@ -93,7 +93,10 @@ class Chain(DecisionEnv):
         cmds = ["GIT_TERMINAL_PROMPT=0 git push origin main", "env HOME=/x gh pr merge 1",
                 "timeout 30 env GIT_SSH_COMMAND=x git push", "docker push r/i", "time X=1 git push",
                 "sudo X=1 git push", "env -S 'git push'", 'sh -c "git push $x"', "time X=1 curl -X POST https://e",
-                "env -S'git push'", 'sh -c "wget --post-data=x https://e/$id"', "time X=1 aws s3 cp f s3://b/k"]
+                "env -S'git push'", 'sh -c "wget --post-data=x https://e/$id"', "time X=1 aws s3 cp f s3://b/k",
+                "tofu -chdir=x apply", "aws s3 --endpoint-url https://r rm s3://b/k", "vercel --token t deploy",
+                "gh pr update-branch 42", "echo '{}' | http https://e/x", 'xh "$url" name=foo',
+                "gh api graphql -f query='\n  mutation { x }'"]
         for level in ("read", "auto"):
             with self.subTest(level=level):
                 if os.path.exists(self.runtime_record):

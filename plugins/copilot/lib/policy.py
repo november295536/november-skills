@@ -2,6 +2,7 @@
 the permission handler and pending caller approvals. Stdlib only: never imports the SDK, so it is testable on the
 system Python and the engine's adapters translate SDK objects to and from the plain values used here."""
 import asyncio
+import itertools
 import json
 import os
 import re
@@ -124,7 +125,7 @@ SKIP = {
     "aws": {"--profile": "arg", "--region": "arg", "--output": "arg", "--no-cli-pager": "flag", "--color": "arg",
             "--query": "arg"},
     "terraform": {"-chdir": "eq"},
-    "npm": _NPM_SKIP, "yarn": _NPM_SKIP, "pnpm": _NPM_SKIP,
+    "npm": _NPM_SKIP, "yarn": _NPM_SKIP, "pnpm": {**_NPM_SKIP, "-r": "flag", "--recursive": "flag"},
     "kubectl": {"-n": "arg", "--namespace": "arg", "--context": "arg"},
 }
 GH_TWO_WORDS = frozenset(["pr", "issue", "run", "release", "repo", "secret", "variable", "workflow", "auth", "gist",
@@ -1124,7 +1125,8 @@ GIT_GLOBAL_VALUES = frozenset(["-C", "-c", "--git-dir", "--work-tree", "--namesp
 # Local reads whose positional words may be built at run time: none takes a word that changes what it does.
 GIT_READS = frozenset("""blame cat-file describe diff diff-files diff-index diff-tree for-each-ref log ls-files ls-tree
     merge-base name-rev rev-list rev-parse shortlog show show-branch show-ref status""".split())
-GIT_REMOTE_WRITES = frozenset(["push", "send-email", "send-pack", "http-push", "imap-send"])
+GIT_REMOTE_WRITES = frozenset(["push", "send-email", "send-pack", "http-push", "imap-send", "request-pull"])
+GIT_REMOTE_PAIRS = {("svn", "dcommit"), ("p4", "submit")}
 GIT_NETWORK = frozenset(["fetch", "pull", "clone", "ls-remote", "fetch-pack", "request-pull", "svn", "p4", "lfs",
                          "credential", "daemon", "instaweb"])
 GIT_NETWORK_SUB = {"remote": {"update", "show", "prune"}, "submodule": {"update", "foreach", "sync"}}
@@ -1169,7 +1171,24 @@ HELM_READ_FLAGS = "-a --all -A --all-namespaces -o= --output= --revision= -m= --
 HELM_WRITES = frozenset(["install", "upgrade", "uninstall", "delete", "del", "un", "rollback", "push"])
 
 
-WRITE_WINDOW = 32  # words after a tool name the write classification looks at for a subcommand, and the backstop
+WRITE_WINDOW = 32  # later words the write classification tries as a subcommand's start
+# Tools that can act outside the machine. Unless the words after one are a known read, it is an outward action.
+OUTWARD_TOOLS = frozenset("""git gh aws gcloud az terraform tofu kubectl helm docker podman npm pnpm yarn bun npx pnpx
+    bunx vercel netlify fly flyctl firebase wrangler curl wget http https xh xhs scp rsync sftp ssh nc ncat
+    telnet""".split())
+TF_KNOWN_READS = frozenset("plan show validate output version providers graph fmt".split())
+TF_READ_PAIRS = {("state", "list"), ("state", "show"), ("workspace", "list"), ("workspace", "show")}
+DEPLOY_CLIS = frozenset(["vercel", "netlify", "fly", "flyctl", "firebase", "wrangler"])
+DEPLOY_READS = frozenset("help version whoami ls list logs status inspect info".split())
+CLOUD_READS = frozenset("list describe get get-value show info version help".split())
+ABOUT = (["--version"], ["-v"], ["-V"], ["--help"], ["-h"], ["version"], ["help"])
+# Package-manager verbs that stay on the machine (a script or package they run is checked by name).
+PKG_LOCAL = frozenset("""install i ci add remove rm uninstall un update up upgrade run run-script test t start build
+    init link unlink pack prune dedupe audit outdated view info show ls list ll la why root prefix config cache rebuild
+    version help explain doctor fund bin search exec dlx x create""".split())
+SHIPS = re.compile(r"deploy|publish|release|ship", re.I)
+NPX_FLAGS = frozenset(["-y", "--yes", "-q", "--quiet", "--no-install", "--ignore-existing", "--no"])
+MAX_TOOL_WORDS = 64  # more outward-capable names than this in one segment is not a known read
 # Tool names whose arguments the remote-write classification decides; the text backstop looks only at these.
 TEXT_TOOLS = frozenset("""git curl wget http https xh xhs helm kubectl docker podman gcloud vercel npx gh aws terraform
     tofu npm pnpm yarn""".split())
@@ -1312,12 +1331,12 @@ def _sed_scripts(args, dyn):
             break
         if a.startswith("--"):
             flag, eq, val = a.partition("=")
-            if len(flag) > 3 and "--file".startswith(flag):
+            if len(flag) > 2 and "--file".startswith(flag):
                 return None
-            if len(flag) > 3 and "--expression".startswith(flag):
+            if len(flag) > 2 and "--expression".startswith(flag):
                 scripts.append((val, dyn[k], False) if eq else (*nxt, False))
                 given, k = True, k + (1 if eq else 2)
-            elif len(flag) > 3 and "--line-length".startswith(flag):
+            elif len(flag) > 2 and "--line-length".startswith(flag):
                 k += 1 if eq else 2
             else:
                 k += 1
@@ -1537,6 +1556,71 @@ def _find_dynamic_predicate(args, dyn):
                 k += 1
         k += 2 if args[k:k + 1] and args[k] in FIND_VALUE else 1
     return None
+
+
+def _tool_name(word):
+    return word.rsplit("/", 1)[-1].casefold().lstrip("!").partition("@")[0]  # npx vercel@latest
+
+
+def _shell_segments(text):
+    """(words, stdin) of each simple command as the shell splits `text`: quoted text stays one word (newlines
+    included), `$` stays where an expansion is, and `stdin` is whether a pipe or an input redirection feeds it."""
+    segs, words, cur, quote, have, prev = [], [], [], None, False, ""
+    i, n = 0, len(text)
+
+    def end(delim):
+        nonlocal words, prev
+        if words:
+            segs.append((words, prev == "|" or delim == "<"))
+        words, prev = [], delim
+
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            else:
+                cur.append(ch)
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 1
+                cur.append(text[i])
+            elif ch == '"':
+                quote = None
+            else:
+                cur.append(ch)
+        elif ch in "'\"":
+            quote, have = ch, True
+        elif ch == "\\" and i + 1 < n:
+            i += 1
+            cur.append(text[i])
+        elif ch.isspace() or ch in ";&|()<>{}`":
+            if cur or have:
+                words.append("".join(cur))
+                cur, have = [], False
+            if not ch.isspace() or ch == "\n":
+                end(ch)
+        else:
+            cur.append(ch)
+        i += 1
+    if cur or have:
+        words.append("".join(cur))
+    end("")
+    return segs
+
+
+# Tools with options that run a program: a word built at run time must not be able to become an option.
+LITERAL_OPTIONS = frozenset(["fd", "rg", "diff", "split", "sort"])
+
+
+def _option_built(args, dyn):
+    """A word built at run time with no literal start, or starting with `-`, before any `--`."""
+    for a, d in zip(args, dyn):
+        if a == "--" and not d:
+            return False
+        if d and not a.startswith(("<(", ">(")) and (not a or a.startswith("-")):
+            return True
+    return False
 
 
 def _diff_paginates(args):
@@ -2454,6 +2538,8 @@ class Policy:
                 if why:
                     soft.append(Decision("caller", why))
                     break
+        if name in LITERAL_OPTIONS and _option_built(args, dyn[1:]):
+            soft.append(Decision("caller", f"{name} with a word built at run time that may be an option"))
         # what a wrapper runs is decided on its own: `time git push` is not a read because `time` is
         d = self._read_wrapped(name, args, dyn[1:], cmd, depth) or self._read_tool(name, seg, args, cmd, depth)
         return _worst(soft + [d], d.reason) if soft else d
@@ -2478,7 +2564,8 @@ class Policy:
     def _read_remote_write(self, name, seg, args):
         if name == "git":
             sub, rest, _, _ = _git_head(args)
-            if sub in GIT_REMOTE_WRITES or (sub == "lfs" and rest[:1] == ["push"]):
+            if sub in GIT_REMOTE_WRITES or (sub == "lfs" and rest[:1] == ["push"]) or \
+                    (sub, next((a for a in rest if not a.startswith("-")), None)) in GIT_REMOTE_PAIRS:
                 return f"git {sub}"
             return None
         if name in ("curl", "wget", "http", "https", "xh", "xhs"):
@@ -2721,16 +2808,13 @@ class Policy:
                       if w and not (maybe and w == SED_UNPARSED)), None)
             if why:
                 return Decision("caller", f"sed: {why}")
-        if name == "diff" and (_diff_paginates(args) or
-                               any(d and (not w or w.startswith("-")) for w, d in zip(args, cmd.dyn[1:]))):
-            return Decision("caller", "diff -l runs pr, and a word built at run time may be -l")
-        if name in PROGRAM_OPTIONS and any(cmd.dyn[1:]):
-            return Decision("caller", f"{name} with a word built at run time, which may name a program option")
+        if name == "diff" and _diff_paginates(args):
+            return Decision("caller", "diff -l runs pr")
         for a in args if name in PROGRAM_OPTIONS else ():
             if a == "--":
                 break
             flag = a.partition("=")[0]
-            if any(o == flag or (name != "rg" and len(flag) > 3 and o.startswith(flag)) for o in PROGRAM_OPTIONS[name]):
+            if any(o == flag or (name != "rg" and len(flag) > 2 and o.startswith(flag)) for o in PROGRAM_OPTIONS[name]):
                 return Decision("caller", f"{name} {flag} runs a program")
         if name in LOCAL_TOOLS:
             return Decision("approve", "local command")
@@ -2744,6 +2828,10 @@ class Policy:
         if configs:
             return Decision("caller", "git -c can run commands or reach a remote")
         ops = [a for a in rest if not a.startswith("-")]
+        flags = [a.partition("=")[0] for a in rest if a.startswith("-")]
+        if sub == "grep" and any("O" in f if f[1:2] != "-" else len(f) > 2 and "--open-files-in-pager".startswith(f)
+                                 for f in flags):
+            return Decision("caller", "git grep -O runs a pager")
         if sub in GIT_NETWORK or (sub in GIT_NETWORK_SUB and ops[:1] and ops[0] in GIT_NETWORK_SUB[sub]) or \
                 (sub == "archive" and any(a.startswith("--remote") for a in rest)):
             return Decision("caller", f"git {sub} can reach a remote")
@@ -2827,10 +2915,24 @@ class Policy:
         why = self._text_outward(text)
         return Decision("caller", f"{why} is an outward action", outward=True) if why else None
 
-    def _text_outward(self, text):
-        """A known outward command written anywhere in `text` as words, also inside quotes or behind any wrapper: the
-        remote-write classification at every tool word. A backstop that only escalates, so a false hit (a message
-        that mentions `git push`) only asks the caller."""
+    def _text_outward(self, text, depth=0):
+        """The backstop over the raw text, which only escalates. Every outward-capable tool name in it, also inside
+        quotes or behind any wrapper, must be followed by a known read; a quoted argument holding shell is read again
+        as text. Two looser readings (quotes as spaces, quotes removed) catch known writes split by quoting."""
+        for words, stdin in _shell_segments(text):
+            if sum(_tool_name(w) in OUTWARD_TOOLS for w in words) > MAX_TOOL_WORDS:
+                return "too many outward-capable commands to check"
+            for i, w in enumerate(words):
+                name = _tool_name(w)
+                if name in OUTWARD_TOOLS and not self._known_read(name, words[i + 1:], stdin):
+                    return f"{name} without a known read"
+            for w in words if depth < 4 else ():
+                if re.search(r"[\s;&|()<>{}`]", w):
+                    why = self._text_outward(w, depth + 1)
+                    if why:
+                        return why
+        if depth:
+            return None
         for flat in (re.sub(r"[\\'\"]", " ", text), re.sub(r"[\\'\"]", "", text)):
             for part in re.split(r"[;&|()<>{}`\n]", flat):
                 why = self._text_part(part.split())
@@ -2839,25 +2941,105 @@ class Policy:
         return None
 
     def _text_part(self, words):
+        """A known write in one loosely read segment."""
         for k in range(len(words) - 2, -1, -1):  # --opt="$v" became `--opt= $v`: one word again
             if words[k].startswith("-") and words[k].endswith("="):
                 words[k:k + 2] = [words[k] + words[k + 1]]
-        # a word that is only an expansion counts as GET, as in the structured path; a URL with one stays a URL
         plain = []
-        for w in words:
+        for w in words:  # a word that is only an expansion counts as GET, as in the structured path
             m = re.fullmatch(r"(--?[\w-]+=|-[A-Za-z]+)?\$(\w+|\{[^}]*\})", w)
             plain.append(_neutral(m.group(1) or "") if m else w)
         split = [x for w in plain for x in (w.split("=", 1) if w.startswith("-") else [w]) if x]
         for words in (plain, split):
+            if sum(_tool_name(w) in TEXT_TOOLS for w in words) > MAX_TOOL_WORDS:
+                return "too many outward-capable commands to check"
             for i, w in enumerate(words):
-                name = w.rsplit("/", 1)[-1].casefold().lstrip("!").partition("@")[0]  # npx vercel@latest
-                if name not in TEXT_TOOLS:
-                    continue
-                argv = [name] + words[i + 1:i + 1 + WRITE_WINDOW]
-                why = self._read_remote_write(name, self._read_seg(argv), argv[1:])
-                if why:
-                    return why
+                name = _tool_name(w)
+                if name in TEXT_TOOLS:
+                    argv = [name] + words[i + 1:]
+                    why = self._read_remote_write(name, self._read_seg(argv), argv[1:])
+                    if why:
+                        return why
         return None
+
+    def _package_local(self, name, args, stdin):
+        """A package-manager command that stays on the machine: a known local verb, and no script or package whose
+        name says it ships."""
+        if args[0].startswith("-") and (name == "bun" or self._read_seg([name, *args]) is None):
+            return False
+        ops = [a for a in args if not a.startswith("-")]
+        if not ops:
+            return True
+        if {"publish", "deploy"} & set(ops) or any(SHIPS.search(a) for a in ops[:3]):
+            return False
+        verb = ops[0]
+        if verb in ("exec", "dlx", "x", "create"):
+            return self._known_read("npx", args[args.index(verb) + 1:], stdin)
+        return verb in PKG_LOCAL or name != "npm"  # yarn, pnpm and bun run a script by its bare name
+
+    def _known_read(self, name, args, stdin=False):
+        """Whether an outward-capable tool with these arguments (as written: `$` marks an expansion) is a known read.
+        Anything else, unclear forms included, is treated as an outward action."""
+        if not args:
+            return name not in DEPLOY_CLIS  # a bare vercel deploys
+        if args in ABOUT:
+            return True
+        if name == "git":  # only its remote verbs are outward; the read rules decide the rest
+            return any("$" in a for a in args[:1]) or self._read_remote_write("git", None, args) is None
+        # a word built at run time with no literal start may be an option or a subcommand
+        if any(re.match(r"[$`]|-.*[$`]", a) for a in args):
+            return False
+        if name in ("curl", "wget", "http", "https", "xh", "xhs"):
+            # a URL with a literal scheme stays a URL whatever its expansions hold
+            if any(("$" in a or "`" in a) and not a.startswith(("http://", "https://")) for a in args):
+                return False
+            if name == "curl" and any("K" in a if a[1:2] != "-" else a.partition("=")[0] == "--config"
+                                      for a in args if a.startswith("-")):
+                return False
+            if name not in ("curl", "wget") and stdin and not {"--ignore-stdin", "-I"} & set(args):
+                return False
+            return _http_write(name, args) is None
+        if name in ("npx", "pnpx", "bunx"):
+            k = 0
+            while k < len(args) and args[k].startswith("-"):
+                if args[k] in ("-p", "--package"):
+                    k += 2
+                elif args[k] in NPX_FLAGS:
+                    k += 1
+                else:
+                    return False
+            pkg = _tool_name(args[k]) if k < len(args) else ""
+            return pkg not in OUTWARD_TOOLS or self._known_read(pkg, args[k + 1:], stdin)
+        if name in ("kubectl", "helm"):
+            return (self._read_kubectl if name == "kubectl" else self._read_helm)(args).verdict == "approve"
+        if name in ("docker", "podman"):
+            return not args[0].startswith("-") and not {"push", "login", "--push"} & set(args)
+        if name == "rsync":
+            return not any(":" in a for a in args if not a.startswith("-"))
+        if name in DEPLOY_CLIS:
+            return args[0] in DEPLOY_READS
+        if name in ("gcloud", "az"):
+            path = list(itertools.takewhile(lambda a: not a.startswith("-"), args))
+            return bool(path) and path[-1] in CLOUD_READS
+        if name in ("npm", "pnpm", "yarn", "bun"):
+            return self._package_local(name, args, stdin)
+        seg = self._read_seg([name, *args])
+        if seg is None:
+            return False
+        if seg.name == "terraform":
+            return bool(seg.sub) and (seg.sub[0] in TF_KNOWN_READS or tuple(seg.sub[:2]) in TF_READ_PAIRS or
+                                      tuple(seg.args[:1] and [seg.sub[0], seg.args[0]]) in TF_READ_PAIRS)
+        if name == "gh" and seg.sub[:1] == ["api"]:
+            scan, endpoint, method, fields = self._gh_api(seg.args)
+            if endpoint == "graphql":
+                return scan.ok and method in (None, "GET") and bool(fields) and all(
+                    "mutation" not in v.casefold() for _, v in fields) and any(
+                    v.partition("=")[0] == "query" and v.partition("=")[2].lstrip().startswith(("query", "{"))
+                    for _, v in fields)
+        if name in ("gh", "aws"):
+            chk = self.builtin(seg)
+            return bool(chk and chk["flags_ok"] and chk["form_ok"]) and self._read_remote_write(name, seg, args) is None
+        return False
 
     def decide_shell(self, text, level=None):
         level = level or self.level
