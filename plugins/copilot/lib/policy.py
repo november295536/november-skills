@@ -982,7 +982,7 @@ def _group(toks, funcs=None):
     mode, cases, k = None, 0, 0
 
     def flush():
-        if words or assigns:
+        if words or assigns or targets:  # a compound command's or a lone redirection's targets count too
             cmds.append(Cmd(words, dyns, targets, stdin, assigns))
         for x in (words, dyns, targets, stdin, assigns):
             x.clear()
@@ -1092,11 +1092,9 @@ LOCAL_TOOLS = frozenset("""
     shift shopt shuf sleep sort split stat strings sum sw_vers tac tail tee test times touch tr tree
     true truncate tsort tty type typeset ulimit umask uname unexpand uniq unset unxz unzip uptime wait wc whence
     which whoami xxd xz xzcat yes yq zcat""".split())
-# Local tools with no option or operand that writes a file or runs a program; at auto the rules approve these alone.
-SELF_READ = frozenset("""
-    [ basename cat cksum cmp column comm cut df diff dirname du echo egrep expr false fgrep fold getconf grep groups
-    head hexdump id jq ls md5 md5sum nl nproc od paste printenv printf pwd readlink realpath rev rg seq sha1sum
-    sha256sum sha512sum shasum stat strings sum tac tail test tr true tty type uname wc which whoami""".split())
+# Tools that cannot write, run a program or reach the network whatever their options (bar the ones _auto_read
+# refuses); at auto the rules approve a single plain command of one of these alone.
+AUTO_READ = frozenset("""basename cat df diff dirname du file grep head ls pwd realpath stat tail wc which""".split())
 # Variables that make a command load code or run another program, or point git, a pager or a loader elsewhere.
 RISKY_ENV = re.compile(r"GIT_\w*|\w*PAGER|EDITOR|VISUAL|\w*BROWSER|PATH|LD_\w+|DYLD_\w+|BASH_ENV|ENV|PROMPT_COMMAND"
                        r"|PS4|SHELLOPTS|BASHOPTS|ZDOTDIR|HOME|XDG_CONFIG_HOME|NODE_OPTIONS|PYTHON\w*|RUBYOPT|RUBYLIB"
@@ -1166,6 +1164,70 @@ HELM_GLOBAL_VALUES = frozenset(t[:-1] for t in (HELM_GLOBALS + " " + HELM_GLOBAL
 HELM_READS = frozenset(["list", "ls", "status", "history", "version"])
 HELM_READ_FLAGS = "-a --all -A --all-namespaces -o= --output= --revision= -m= --max= -q --short"
 HELM_WRITES = frozenset(["install", "upgrade", "uninstall", "delete", "del", "un", "rollback", "push"])
+
+
+def _text_outward(text):
+    """A known outward command written anywhere in `text` as literal words, also inside quotes or behind any wrapper:
+    a backstop that only escalates, so a false hit (a message that mentions `git push`) only asks the caller."""
+    flat = re.sub(r"[\\'\"]", "", text)
+    for part in re.split(r"[;&|()<>{}`\n]", flat):
+        words = part.split()
+        for i, w in enumerate(words):
+            tool = w.rsplit("/", 1)[-1].casefold().partition("@")[0]  # npx vercel@latest
+            after = words[i + 1:]
+            verbs = [a for a in after if not a.startswith("-")]
+            why = _text_verb(tool, verbs[:3], verbs, after)
+            if why:
+                return why
+    return None
+
+
+def _text_verb(tool, verbs, every, after):
+    pairs = list(zip(verbs, verbs[1:]))
+    if tool == "git":
+        return next((f"git {v}" for v in verbs if v in GIT_REMOTE_WRITES), None)
+    if tool == "gh":
+        hit = next((f"gh {g} {v}" for g, v in pairs if v in GH_WRITES.get(g, ())), None)
+        if hit or "api" not in verbs:
+            return hit
+        method = None  # the last one wins
+        for a, nxt in zip(after, after[1:] + [""]):
+            if a == "--method":
+                method = nxt
+            elif a.startswith("--method="):
+                method = a.partition("=")[2]
+            elif a[:1] == "-" and a[1:2] != "-":
+                for j, ch in enumerate(a[1:], 2):
+                    if ch == "X":
+                        method = a[j:].lstrip("=") or nxt
+                    if ch in "XHfFqtp":  # the rest of the cluster is this option's value
+                        break
+        fields = any(a in ("-f", "-F", "--field", "--raw-field", "--input") or
+                     a.startswith(("-f", "-F", "--field=", "--raw-field=", "--input=")) for a in after)
+        if method is not None and "$" not in method and method.upper() not in HTTP_READ_METHODS or \
+                fields and method is None and "graphql" not in verbs:
+            return "gh api with a write method or fields"
+        return None
+    if tool in ("docker", "podman"):
+        return f"{tool} push" if "push" in verbs or "--push" in after else None
+    if tool in ("npm", "pnpm", "yarn"):
+        return f"{tool} publish" if "publish" in verbs else None
+    if tool in ("terraform", "tofu"):
+        hit = next((v for v in verbs if (v,) in TF_WRITES), None) or \
+            next((f"{g} {v}" for g, v in pairs if (g, v) in TF_WRITES), None)
+        return f"terraform {hit}" if hit else None
+    if tool == "kubectl":
+        hit = next((v for v in verbs if v in KUBECTL_WRITES), None) or \
+            next((f"rollout {v}" for g, v in pairs if g == "rollout" and v in KUBECTL_ROLLOUT_WRITES), None)
+        return f"kubectl {hit}" if hit else None
+    if tool == "helm":
+        return next((f"helm {v}" for v in verbs if v in HELM_WRITES), None)
+    if tool == "aws":
+        return next((f"aws {g} {v}" for g, v in pairs if v.casefold().startswith(AWS_WRITE_PREFIXES) or
+                     g == "s3" and v in ("rm", "rb", "mb", "mv")), None)
+    if tool in ("gcloud", "vercel"):
+        return _deploy_write(tool, every if tool == "gcloud" else after)
+    return None
 HTTP_READ_METHODS = frozenset(["GET", "HEAD"])
 CURL_VALUE_SHORT = frozenset("AbcCDeEHKmoPQrtuUwxyYz")
 HTTPIE_DATA = re.compile(r"[^=:@]*(:=@|:=|=@|@|=(?!=))")
@@ -1494,7 +1556,7 @@ def _deploy_write(name, args):
         k = 0
         while k < len(args) and args[k].startswith("-"):
             k += 2 if args[k] in ("-p", "--package", "-c", "--call") else 1
-        return _deploy_write(args[k].rsplit("/", 1)[-1], args[k + 1:]) if k < len(args) else None
+        return _deploy_write(args[k].rsplit("/", 1)[-1].partition("@")[0], args[k + 1:]) if k < len(args) else None
     words = [a for a in args if not a.startswith("-")]
     if name in ("docker", "podman") and ("push" in words[:3] or "--push" in args):
         return f"{name} push"
@@ -2326,7 +2388,8 @@ class Policy:
     def decide_shell_read(self, text):
         """Known local commands and shell grammar run: the sandbox blocks local writes. A known remote mutation is
         denied, a known read of a remote tool approved, anything else goes to the caller."""
-        return self._deny_checks(text) or self._read_text(text, 0)
+        d = self._deny_checks(text) or self._read_text(text, 0)
+        return d if d.verdict == "deny" else self._outward(text, d) or d
 
     def _read_text(self, text, depth):
         funcs = set()
@@ -2371,12 +2434,12 @@ class Policy:
             if why:
                 soft.append(Decision("caller", why))
                 break
+        if any(w.startswith(("/dev/tcp/", "/dev/udp/")) for w in argv + cmd.targets):
+            soft.append(Decision("caller", "a /dev/tcp or /dev/udp path reaches the network"))
         if not argv:
             return _worst(soft, "assignments")
         if dyn[0]:
             return Decision("caller", "the command name is assembled at run time")
-        if any(w.startswith(("/dev/tcp/", "/dev/udp/")) for w in argv + cmd.targets):
-            soft.append(Decision("caller", "a /dev/tcp or /dev/udp path reaches the network"))
         name, args, seg = argv[0].rsplit("/", 1)[-1].casefold(), argv[1:], self._read_seg(argv)
         # the expanded part of a word counts as GET: a write that holds whatever it expands to is denied, one that
         # depends on it asks below
@@ -2646,6 +2709,8 @@ class Policy:
                       if w and not (maybe and w == SED_UNPARSED)), None)
             if why:
                 return Decision("caller", f"sed: {why}")
+        if name in PROGRAM_OPTIONS and any(cmd.dyn[1:]):
+            return Decision("caller", f"{name} with a word built at run time, which may name a program option")
         for a in args if name in PROGRAM_OPTIONS else ():
             if a == "--":
                 break
@@ -2710,30 +2775,41 @@ class Policy:
         d = self._deny_checks(text) or self._outward(text)
         if d:
             return d
+        if self._auto_read(text) and self._read_text(text, 0).verdict == "approve":
+            return Decision("approve", "a read-only command")
+        return Decision("judge", "not decided by the rules")
+
+    def _auto_read(self, text):
+        """One plain command from AUTO_READ: no shell grammar, redirection, assignment or expansion at all."""
+        if re.search(r"[;&|()<>{}`$*?\[\]~!\n\\]", text):
+            return False
         try:
             cmds = extract(text, self.home)
         except Undecidable:
-            cmds = None
-        if cmds and all(self._self_read(c) for c in cmds) and self._read_text(text, 0).verdict == "approve":
-            return Decision("approve", "read-only commands")
-        return Decision("judge", "not decided by the rules")
-
-    def _self_read(self, cmd):
-        """A command that cannot write or run another program whatever the sandbox allows."""
-        argv = cmd.argv
-        if not argv or cmd.assigns or cmd.dyn[0] or "/" in argv[0]:
             return False
-        if any(t != "/dev/null" and not t.isdigit() for t in cmd.targets):
+        if len(cmds) != 1 or cmds[0].assigns or cmds[0].targets or any(cmds[0].dyn) or not cmds[0].argv:
             return False
-        if argv[0] == "git":
-            sub, rest, configs, why = _git_head(argv[1:])
-            return sub in GIT_READS and not configs and not why and \
-                not any(a.startswith(("--output", "--ext-diff", "--textconv")) for a in rest)
-        return argv[0] in SELF_READ
+        name, args = cmds[0].argv[0], cmds[0].argv[1:]
+        if name not in AUTO_READ:
+            return False
+        longs = [a.partition("=")[0] for a in args if a.startswith("--") and len(a) > 2]
+        if name == "diff":
+            return not any(a.startswith("-o") or "--output".startswith(a) for a in args + longs if a.startswith("-"))
+        if name == "grep":
+            return not any(not a.startswith("--") and a.startswith("-") and set(a) & set("rRd") for a in args) \
+                and not any(o.startswith(a) for a in longs for o in ("--recursive", "--dereference-recursive",
+                                                                      "--include", "--directories"))
+        if name == "file":
+            return not any(a == "-C" or "--compile".startswith(a) or a.startswith("-") and not a.startswith("--")
+                           and "C" in a for a in args + longs if a.startswith("-"))
+        return True
 
-    def _outward(self, text):
-        d = self._read_text(text, 0)
-        return d if d.outward else None
+    def _outward(self, text, d=None):
+        d = d or self._read_text(text, 0)
+        if d.outward:
+            return d
+        why = _text_outward(text)
+        return Decision("caller", f"{why} is an outward action", outward=True) if why else None
 
     def decide_shell(self, text, level=None):
         level = level or self.level

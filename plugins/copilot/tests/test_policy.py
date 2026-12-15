@@ -324,9 +324,10 @@ class RemoteWrite(unittest.TestCase):
                 self.assertEqual(V(cmd), "approve")
 
     def test_mentions_are_not_mutations(self):  # R6-08
-        for cmd in ('rg "git push"', 'rg "aws s3 cp"', "aws s3 cp s3://b/k -", "rg '/api/v1'"):
+        for cmd in ('rg "aws s3 cp"', "aws s3 cp s3://b/k -", "rg '/api/v1'"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(V(cmd), "approve")
+        self.assertEqual(V('rg "git push"'), "outward")  # the text backstop errs towards asking
 
     def test_per_segment(self):
         self.assertEqual(V("ls; aws s3 ls"), "approve")
@@ -459,22 +460,22 @@ class ReadByName(unittest.TestCase):
             "uvx foo", "mytool", "sqlite3 db '.shell ls'", "tar -cf - . --to-command=x", "less a.txt")])
 
     def test_environment_runners_go_to_the_caller(self):
-        self.table([(c, "caller") for c in (
-            "aws-vault exec prod -- aws s3 rm s3://b/k", "mise exec -- git push", "rtx exec -- git push",
-            "direnv exec . git push", "asdf exec git push", "dotenv -- git push", "doppler run -- git push",
-            "chamber exec svc -- git push", "envchain ns git push", "saml2aws exec -- git push",
-            "granted exec git push", "assume prod", "nix-shell --run 'git push'", "nix run nixpkgs#hello",
-            "devbox run deploy", "uvx tool")])
+        self.table([(c, "caller") for c in ("assume prod", "nix run nixpkgs#hello", "devbox run deploy", "uvx tool")] +
+                   [(c, "outward") for c in (  # the text backstop sees the outward action they run
+                       "aws-vault exec prod -- aws s3 rm s3://b/k", "mise exec -- git push", "rtx exec -- git push",
+                       "direnv exec . git push", "asdf exec git push", "dotenv -- git push", "doppler run -- git push",
+                       "chamber exec svc -- git push", "envchain ns git push", "saml2aws exec -- git push",
+                       "granted exec git push", "nix-shell --run 'git push'")])
 
     def test_wrappers(self):
         self.table([
             ("echo x | xargs -J % git push origin %", "outward"), ("arch -arm64 git push", "outward"),
             ("arch -x86_64 cat a.txt", "approve"), ("arch", "approve"),
-            ("env -S\"git push\"", "caller"), ("env -S'git push'", "caller"), ("env -iS 'git push'", "caller"),
+            ("env -S\"git push\"", "caller"), ("env -S'git push'", "caller"), ("env -iS 'git push'", "outward"),
             ("env --split-string='git push'", "caller"), ("env -u X cat a.txt", "approve"),
             ("env -uX cat a.txt", "approve"), ("env GIT_PAGER=cat git log", "approve"),
             ("env GIT_SSH_COMMAND=x git status", "caller"),
-            ("printf '%s\\n' 'git push' | xargs -I '{}' sh -c '{}'", "caller"),
+            ("printf '%s\\n' 'git push' | xargs -I '{}' sh -c '{}'", "outward"),
             ("printf x | xargs -I{} sh -c 'echo {}'", "caller"), ("ls | xargs -I{} cat {}", "approve"),
             ("echo push | xargs git", "caller"), ("ls | xargs sh -c", "caller"), ("ls | xargs grep -l x", "approve"),
             ("ls | xargs", "approve"), ("echo x | xargs env git", "caller"),
@@ -522,7 +523,7 @@ class ReadByName(unittest.TestCase):
             "python3 -c 'import aiohttp'", "python3 -c 'import paramiko'", "python3 -c 'import smtplib'",
             "python3 -c 'import urllib.request'", "python3 -c 'from http import client'",
             "python3 -c 'import subprocess; subprocess.run([\"git\", \"push\"])'",
-            "python3 -c 'import os; os.system(\"git push\")'", "python3 -c 'import os as o; o.popen(\"x\")'",
+            "python3 -c 'import os as o; o.popen(\"x\")'",
             "python3 -c 'from os import system; system(\"x\")'", "python3 -c 'from os import *'",
             "python3 -c '__import__(\"socket\")'", "python3 -c 'exec(\"x\")'", "python3 -c 'eval(\"1\")'",
             "python3 -c 'import importlib'", "python3 -c 'getattr(__builtins__, \"exec\")(\"x\")'",
@@ -538,7 +539,8 @@ class ReadByName(unittest.TestCase):
             "python3 -c 'import sqlite3; sqlite3.connect(\"a.db\").execute(\"select 1\")'",
             "python3 -B -c 'print(1)'", "python3 -Bc 'print(1)'", "python3 - <<'EOF'\nprint(1)\nEOF")] +
             [(c, "approve") for c in ("python3 --version", "python3 -V", "python3 -m json.tool a.json")] +
-            [(c, "caller") for c in ('python3 -m json.tool"$s" f.json', 'python3 "--version$x"')])
+            [(c, "caller") for c in ('python3 -m json.tool"$s" f.json', 'python3 "--version$x"')] +
+            [("python3 -c 'import os; os.system(\"git push\")'", "outward")])
 
     def test_inline_node_ruby_perl_php(self):
         self.table([(c, "caller") for c in (
@@ -547,13 +549,14 @@ class ReadByName(unittest.TestCase):
             "node -e '1' --eval='fetch(\"https://x\")'", "node --eval='require(\"net\")'", "node -r ./x -e 1",
             "node --inspect -e 1", "node -e 'const r = require; r(\"child_process\")'",
             "node -e '[].constructor.constructor(\"x\")()'", "node -e 'process.binding(\"spawn_sync\")'",
-            "perl -e 'use strict' -e 'system(\"git push\")'", "ruby -e 'x=1' -e 'system(\"git push\")'",
-            "perl -e 'print `git push`'", "perl -MLWP::Simple -e 'get(\"u\")'", "ruby -rnet/http -e 'p 1'",
+            "perl -MLWP::Simple -e 'get(\"u\")'", "ruby -rnet/http -e 'p 1'",
             "php -r 'system(\"x\");'", "perl -pe 's/a/b/' a.txt", "perl script.pl", "php -S localhost:8000",
             "node -e 'console.log(`hello ${1}`)'", "node --eval='console.log(1)'", "node -p '1+1'",
             "node -e 'require(\"fs\").readFileSync(\"a.txt\")'", "node -e 'require(\"node:path\")'",
             "node -e 'console.log(\"https://x\")'", "perl -ne 'print' a.txt",
-            "perl -e 'print \"hi\\n\"'", "ruby -e 'puts \"hi\"'", "php -r 'echo 1;'")] + [(c, "approve") for c in (
+            "perl -e 'print \"hi\\n\"'", "ruby -e 'puts \"hi\"'", "php -r 'echo 1;'")] + [(c, "outward") for c in (
+            "perl -e 'use strict' -e 'system(\"git push\")'", "ruby -e 'x=1' -e 'system(\"git push\")'",
+            "perl -e 'print `git push`'")] + [(c, "approve") for c in (
             "node --version", "ruby -v", "perl -v", "php -v")])
 
     def test_curl_transfers_and_graphql(self):
@@ -586,7 +589,7 @@ class ReadByName(unittest.TestCase):
 
     def test_git_config_and_subcommands(self):
         self.table([
-            ("git -calias.x='!git push' x", "caller"), ("git -ccore.fsmonitor='git push' status", "caller"),
+            ("git -calias.x='!git push' x", "outward"), ("git -ccore.fsmonitor='git push' status", "outward"),
             ("git -c core.fsmonitor=x status", "caller"), ("git -c core.pager=x log", "caller"),
             ("git -c diff.external=x diff", "caller"), ("git --config-env=core.sshCommand=X status", "caller"),
             ("git -c color.ui=never log", "caller"), ("git -c user.name=x log", "caller"),
@@ -600,7 +603,7 @@ class ReadByName(unittest.TestCase):
 
     def test_awk_and_sed_that_run_commands(self):
         self.table([
-            ("awk 'BEGIN{system(\"git push\")}'", "caller"), ("awk '{print | \"sh\"}' a.txt", "caller"),
+            ("awk 'BEGIN{system(\"git push\")}'", "outward"), ("awk '{print | \"sh\"}' a.txt", "caller"),
             ("awk '{ \"date\" | getline d }' a.txt", "caller"), ("awk -f prog.awk a.txt", "caller"),
             ("awk '{print > \"out\"}' a.txt", "caller"), ("awk '/x/ {print NR}' a.txt", "approve"),
             ("sed 'e date' a.txt", "caller"), ("sed 's/a/date/e' a.txt", "caller"), ("sed -n '1,5p' a.txt", "approve"),
@@ -643,16 +646,16 @@ class ReadByNameDetails(unittest.TestCase):
             ("sed -i '' 's/a/b/e' f", "caller"), ("sed --expression='e date' f", "caller"),
             # brackets hold the delimiter
             ("sed 's/[^/]*$//' a.txt", "approve"), ("sed 's/[/]/_/g' f", "approve"),
-            ("sed 's/[[:space:]/]//' f", "approve"), ("sed '/[a/b]/e git push' a.txt", "caller"),
+            ("sed 's/[[:space:]/]//' f", "approve"), ("sed '/[a/b]/e git push' a.txt", "outward"),
             # but not in a replacement or a y string
-            ("sed 's/(/[/g;1e git push;s/)/]/g' f", "caller"), ("sed 's/a/[/e;s/x/]/' f", "caller"),
+            ("sed 's/(/[/g;1e git push;s/)/]/g' f", "outward"), ("sed 's/a/[/e;s/x/]/' f", "caller"),
             ("sed 's/old/[new/w logs/[2026]/out' f", "caller"), ("sed 's/^/[/' f", "approve"),
             ("sed 'y/()/[]/' f", "approve"),
             ("sed -n '1,10p' -- ./notes.txt", "approve"), ("sed -n -- '1,10p' -notes.txt", "approve"),
             ("sed -n '1,10p' f -e '1e date'", "caller"), ("sed -n '1,10p' f -f prog.sed", "caller"),
             ('sed -e"$x" p', "caller"),
             # BSD -i SUFFIX -- SCRIPT; a built word is never --
-            ("sed -i '' -- '1w out' f", "caller"), ("sed -i bak -- '1e git push' f", "caller"),
+            ("sed -i '' -- '1w out' f", "caller"), ("sed -i bak -- '1e git push' f", "outward"),
             ("sed -I '' -- '1w out' f", "caller"), ("sed -i '' -- 's/a/b/' f", "approve"),
             ("opt=expression; sed -n 'p' f --\"$opt\" 'w out'", "caller"),
             ("opt=file=rules.sed; sed --\"$opt\" -e 'p' f", "caller"), ('sed -"$o" p f', "caller"),
@@ -671,10 +674,10 @@ class ReadByNameDetails(unittest.TestCase):
 
     def test_awk_programs(self):
         self.table([
-            ("awk -v n=1 'BEGIN{system(\"git push\")}'", "caller"),
-            ("awk -F ',' '{system(\"gh pr merge \" $1)}' prs.csv", "caller"),
+            ("awk -v n=1 'BEGIN{system(\"git push\")}'", "outward"),
+            ("awk -F ',' '{system(\"gh pr merge \" $1)}' prs.csv", "outward"),
             ("awk -F '\\t' '{print $1 | \"sh\"}' f", "caller"), ("awk -F : 'BEGIN{system(\"date\")}' a.txt", "caller"),
-            ("gawk -e '1' -e 'BEGIN{system(\"git push\")}' a.txt", "caller"), ("awk -f prog.awk a", "caller"),
+            ("gawk -e '1' -e 'BEGIN{system(\"git push\")}' a.txt", "outward"), ("awk -f prog.awk a", "caller"),
             ("awk '{print > \"out\"}' a", "caller"), ("awk '\"date\" | getline d' a", "caller"),
             ("awk '{print NR, length($0) > 80}' a.txt", "caller"),  # awk writes the file "80"
             ("awk -F '|' '{print $2}' f", "approve"), ("awk '{a = b / c / d; print a}' a", "approve"),
@@ -689,8 +692,8 @@ class ReadByNameDetails(unittest.TestCase):
             ('gawk --source="$p" f', "caller"), ('awk -F "$sep" \'{print $1}\' f', "approve"),
             ("gawk -W source='BEGIN{system(\"date\")}' f", "caller"), ("gawk --fil=rules.awk f", "caller"),
             ("gawk --sou='BEGIN{system(\"date\")}' f", "caller"), ("gawk -bf prog.awk f", "caller"),
-            ("gawk -nF : 'BEGIN{system(\"git push\")}' a.txt", "caller"),
-            ('gawk -e"$p" f', "caller"), ('awk -F"$sep" \'{system("git push")}\' f', "caller"),
+            ("gawk -nF : 'BEGIN{system(\"git push\")}' a.txt", "outward"),
+            ('gawk -e"$p" f', "caller"), ('awk -F"$sep" \'{system("git push")}\' f', "outward"),
             ('awk -F"$sep" \'{print $1}\' f', "approve"),
             # a ; or } inside a string does not end the print
             ("awk '{printf \"%s;%s\\n\", $1, $2 > \"out.csv\"}' f", "caller"),
@@ -775,7 +778,7 @@ class ReadByNameDetails(unittest.TestCase):
             ("node -e 'console.log(typeof process.getBuiltinModule(\"node:child_process\"))'", "caller"),
             ("node -e 'console.log(typeof process.getBuiltinModule(\"node:fs\"))'", "caller"),
             ("node -e 'process.getBuiltinModule(m)'", "caller"),
-            ("node -pe 'require(\"child_process\").execSync(\"git push\")'", "caller"),
+            ("node -pe 'require(\"child_process\").execSync(\"git push\")'", "outward"),
             ("node -pe 'fetch(\"https://api.example.com\", {method:\"POST\"})'", "caller"),
             ("node -pe '1+1'", "caller"), ("node -ep '1+1'", "caller"), ("node -r x -e 1", "caller"),
             ("node -e 'console.log(new Date().constructor.name)'", "caller"),
@@ -913,15 +916,44 @@ class CdTracking(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(V(cmd, "auto"), "judge")
 
-    def test_auto_rules_approve_only_self_read_commands(self):
-        for cmd in ("git log -1", "ls -la 2>&1 | head", "grep -r x . 2>/dev/null", "wc -l a.txt", "git diff HEAD~1"):
+    def test_auto_rules_approve_only_single_plain_reads(self):
+        for cmd in ("cat a.txt", "ls -la", "grep -n x a.txt", "wc -l a.txt", "diff a.txt b.txt", "head -5 'a b.txt'"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(V(cmd, "auto"), "approve")
-        # approved at read only because the sandbox blocks the write, or a program may run
-        for cmd in ("rm x", "cat a > b", "sort -o x y", "sed -i s/a/b/ x", "find . -delete", "echo $(touch x)",
-                    "git log --output=x", "git diff --ext-diff", "git branch -D x", "X=1 ls", "./ls", "tee x"):
+        for cmd in (
+                # shell grammar or redirections of any kind
+                "ls | head", "ls; ls", "ls && ls", "(ls)", "{ ls; }", "if true; then ls; fi", "ls 2>&1",
+                "ls 2>/dev/null", "cat a > b", "{ echo x; } > evil.txt", "(echo x) > evil.txt",
+                "if true; then echo x; fi > evil.txt", "> evil.txt; echo hi", "echo x > 1", "echo x >> 123",
+                "echo x &> 1", 'echo x > "$X"/dev/null', 'echo x > "$X"1', "{ cat; } < /dev/tcp/127.0.0.1/80",
+                # dynamic words, assignments, qualified names
+                "cat $X", 'cat "$X"', "cat *.txt", "cat ~/x", "X=1 ls", "/bin/ls", "./ls",
+                # tools that may write, run a program or recurse
+                "rm x", "echo x", "tee x", "sort -o x y", "sed -n 1p f", "find . -delete", "rg --pre sh x",
+                'rg "$OPT" x', "rg --hostname-bin=x y", "git status", "git log -1", "git log --show-signature",
+                "git cat-file --filters HEAD:x", "git diff HEAD~1", "grep -r x .", "grep -Rn x .",
+                "grep --include=*.py x", "grep -d recurse x .", "diff -o x a b", "diff --out=x a b",
+                "file -C -m x"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(V(cmd, "auto"), "judge")
+
+    def test_text_backstop_marks_outward_whatever_the_wrapper(self):
+        for cmd in ("time X=1 git push", "sudo X=1 git push", "env -S 'git push'", 'sh -c "git push $x"',
+                    "npx vercel@latest deploy --prod"):
+            for level in ("read", "auto"):
+                with self.subTest(cmd=cmd, level=level):
+                    self.assertEqual(V(cmd, level), "outward")
+        # a mention only asks the caller, and reads stay reads
+        self.assertEqual(V('git commit -m "before git push"'), "outward")
+        for cmd in ("gh api -X GET /x", "gh api graphql -f query=x", "gh pr view 1", "docker images"):
+            with self.subTest(cmd=cmd):
+                self.assertNotEqual(V(cmd), "outward")
+
+    def test_compound_redirections_reach_the_read_rules(self):
+        for cmd in ("{ cat; } < /dev/tcp/127.0.0.1/80", "{ ls; } > /dev/tcp/127.0.0.1/80", "(ls) > /dev/udp/h/1",
+                    "> /dev/tcp/h/1"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd), "caller")
 
     def test_outward_behind_env_wrappers_and_qualified_names(self):
         cmds = ["GIT_TERMINAL_PROMPT=0 git push origin main", "PAGER=less git push", "GIT_SSH_COMMAND=x git push",

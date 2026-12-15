@@ -39,7 +39,7 @@ class Chain(DecisionEnv):
             with self.subTest(level=level):
                 if os.path.exists(self.runtime_record):
                     os.unlink(self.runtime_record)
-                turn = [bash("git log -1", "rule", assessment=APPROVE), bash("make lint", "judged", assessment=APPROVE),
+                turn = [bash("ls", "rule", assessment=APPROVE), bash("make lint", "judged", assessment=APPROVE),
                         bash("make deploy-docs", "asked", assessment=REQUIRE), {"message": "done"}]
                 s, asked = self.run_denying(level, turn)
                 decided = self.decided(s)
@@ -65,7 +65,7 @@ class Chain(DecisionEnv):
         self.assertEqual(params["assistedApprovalInstructions"], cd.policy.JUDGE_INSTRUCTIONS)
 
     def test_a_refused_judge_falls_back_to_rules_then_caller(self):
-        turn = [bash("git log -1", "rule"), bash("make lint", "judged", assessment=APPROVE), {"message": "done"}]
+        turn = [bash("ls", "rule"), bash("make lint", "judged", assessment=APPROVE), {"message": "done"}]
         for level in ("read", "auto"):
             with self.subTest(level=level):
                 s, asked = self.run_denying(level, turn, mode_result={"success": False, "mode": "manual"})
@@ -90,7 +90,8 @@ class Chain(DecisionEnv):
 
     def test_outward_actions_behind_env_and_wrappers_reach_the_caller(self):
         cmds = ["GIT_TERMINAL_PROMPT=0 git push origin main", "env HOME=/x gh pr merge 1",
-                "timeout 30 env GIT_SSH_COMMAND=x git push", "docker push r/i"]
+                "timeout 30 env GIT_SSH_COMMAND=x git push", "docker push r/i", "time X=1 git push",
+                "sudo X=1 git push", "env -S 'git push'", 'sh -c "git push $x"']
         for level in ("read", "auto"):
             with self.subTest(level=level):
                 if os.path.exists(self.runtime_record):
@@ -134,6 +135,21 @@ class Environment(DecisionEnv):
         self.assertEqual((env["PAGER"], env["GIT_PAGER"], env["GH_PAGER"]), ("cat", "cat", "cat"))
         self.assertEqual(env["COPILOT_BASH_PATH"], "/bin/bash")
         self.assertFalse(os.path.exists(os.path.join(s["run_dir"], cd.SHELL_WRAPPER)))
+
+    def test_a_supervisor_that_fails_to_start_leaves_no_token_files(self):
+        real = subprocess.Popen
+
+        def popen(argv, *a, **kw):
+            return real(["/bin/sh", "-c", "exit 3"] if "_supervise" in argv else argv, *a, **kw)
+
+        with mock.patch.object(cd.subprocess, "Popen", popen):
+            code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
+                                 "--tools", "read")
+        self.assertNotEqual(code, 0, out)
+        [run_dir] = [os.path.join(cd.runs_dir(), r) for r in os.listdir(cd.runs_dir())]
+        self.assertTrue(os.path.exists(os.path.join(run_dir, "run.json")))
+        for name in (cd.SHELL_WRAPPER, cd.RUNTIME_ENV):
+            self.assertFalse(os.path.exists(os.path.join(run_dir, name)), name)
 
     def test_with_an_account_the_tokens_reach_only_the_shells(self):
         self.save_scenario(turn=[{"wait": 60}])

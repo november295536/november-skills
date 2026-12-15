@@ -91,10 +91,10 @@ comes to you.
   Web fetches are not reviewed. The brief starts with a line telling Copilot not to change anything remote. Extra
   read-only paths for the sandbox (default `~/.config/gh`, `~/.aws`) are `sandbox_read_paths` in
   `~/.config/copilot-delegate/config.json`.
-- **`auto` (default) — change code with review.** Commands that cannot write by themselves (`ls`, `cat`, `grep`,
-  `git log`, …) run at once; the judge reviews every other call, and whatever it does not approve comes to you;
-  known outward actions always come to you. Prefer `--isolate` when the tree holds work you
-  care about or several runs write at once.
+- **`auto` (default) — change code with review.** A single plain read such as `ls`, `cat a.txt` or `grep x f`
+  (no pipes, redirections or expansions) runs at once; the judge reviews every other call, and whatever it does
+  not approve comes to you; known outward actions always come to you, also when only the text shows one. Prefer
+  `--isolate` when the tree holds work you care about or several runs write at once.
 - `resume RUN_ID --tools read` continues an `auto` run read-only; `resume --tools` may only narrow a level.
 - Don't edit the tree yourself while an in-place `auto` run is active on it. In a repository with submodules,
   give `--cwd` inside the submodule when the work happens there.

@@ -959,6 +959,8 @@ def start_run(opts, brief, sdk, resume=None, held=None):
             if isinstance(e, Exception) and os.path.exists(ready):
                 raise RuntimeError(f"run {run_id} had already started, so it is stopped: "
                                    f"{e}") from e
+            if not os.path.exists(os.path.join(run_dir, "supervisor.json")):
+                drop_secrets(run_dir)  # no supervisor will finalize it; this launcher still holds the lock
         else:
             shutil.rmtree(run_dir, ignore_errors=True)
         raise
