@@ -1101,6 +1101,27 @@ class SdkLaunch(SdkConversationEnv):
         s = cd.read_json(os.path.join(run_dir, "summary.json"))
         self.assertEqual((s["state"], written), ("failed", [True]))
 
+    def test_a_launcher_killed_after_writing_the_token_wrapper_leaves_no_wrapper(self):
+        rid = "20200101-000000-aaaaaa"
+        rdir = os.path.join(cd.runs_dir(), rid)
+        os.makedirs(rdir)
+        lock = os.path.join(rdir, "lock")
+        launcher = subprocess.Popen([sys.executable, "-c", "import fcntl, sys, time; f = open(sys.argv[1], 'w'); "
+                                     "fcntl.flock(f, fcntl.LOCK_EX); print(flush=True); time.sleep(60)", lock],
+                                    stdout=subprocess.PIPE)
+        self.addCleanup(launcher.stdout.close)
+        self.addCleanup(launcher.kill)
+        launcher.stdout.readline()
+        cd.write_json_atomic(os.path.join(rdir, "run.json"), {"run_id": rid, "created": 1,
+                                                              "format_version": cd.FORMAT_VERSION, "engine": "sdk"})
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "dummy-token"}):
+            cd.write_shell_wrapper(os.path.join(rdir, cd.SHELL_WRAPPER))
+        self.assertIsNone(cd.settle(rdir))  # its launcher holds the lock
+        launcher.kill()
+        launcher.wait(timeout=5)
+        self.assertEqual(cd.settle(rdir)["failure_reason"], "launch_failed")
+        self.assertFalse(os.path.exists(os.path.join(rdir, cd.SHELL_WRAPPER)))
+
     def test_launch_failed_and_gc(self):
         def made(name, run_json=None, lock=None):
             rdir = os.path.join(cd.runs_dir(), name)

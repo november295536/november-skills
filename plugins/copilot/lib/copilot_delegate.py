@@ -523,17 +523,22 @@ def tree_result(run_dir, top, pre, post_tree, warnings):
     return files_changed, diff_file, post_tree
 
 
+def drop_secrets(run_dir):
+    """Remove the files that may hold the caller's tokens; every terminal path calls it under the run lock."""
+    for name in (RUNTIME_ENV, SHELL_WRAPPER):
+        try:
+            os.unlink(os.path.join(run_dir, name))
+        except OSError:
+            pass
+
+
 def finalize(run_dir, stopped=False, timed_out=False, lost=False):
     """Write messages/answer, the post-run snapshot and summary.json from events.jsonl. Callers hold the run lock
     (finalize_once, settle)."""
     meta = read_json(os.path.join(run_dir, "run.json"))
     sup = read_json(os.path.join(run_dir, "supervisor.json"), {})
     o = meta["options"]
-    for name in (RUNTIME_ENV, SHELL_WRAPPER):  # every terminal path ends here
-        try:
-            os.unlink(os.path.join(run_dir, name))
-        except OSError:
-            pass
+    drop_secrets(run_dir)
     events_file = os.path.join(run_dir, "events.jsonl")
     if not os.path.exists(events_file) and os.path.exists(events_file + ".xz"):
         events_file += ".xz"
@@ -749,6 +754,7 @@ def settle(run_dir):
         if meta is None and time.time() - os.path.getmtime(run_dir) < 60:
             return None  # `run` has created its lock but not taken it yet (flock opens the file, then locks it)
         if "options" not in (meta or {}):  # it never started a supervisor: nothing to stop or record
+            drop_secrets(run_dir)
             return launch_failed
         # Also when no Copilot pid was recorded: the supervisor may have died right after starting it.
         root = (sup.get("copilot_pid"), sup.get("copilot_start"))
