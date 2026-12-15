@@ -1080,6 +1080,15 @@ async def resolve_pending(state, halted):
         state["policy"].approvals.end(why, "run stopped")
 
 
+async def stop_settles(host):
+    """Whether a stop is wanted, given 0.5 s: a TERM sent to the runtime and to us may reach us second."""
+    for _ in range(10):
+        if host.stop_wanted():
+            return True
+        await asyncio.sleep(0.05)
+    return host.stop_wanted()
+
+
 async def supervise(req, host):
     """One run's session. `req`: everything the run needs (built by copilot_delegate.supervise_sdk). `host`: the
     supervisor's callbacks (runtime_started(pid), stop_wanted(), alive(pid), poll(), and followup_check(): "send",
@@ -1115,10 +1124,8 @@ async def supervise(req, host):
                 await asyncio.wait_for(body, STOP_TIMEOUT)
             except BaseException:  # noqa: BLE001
                 pass
-            for _ in range(10 if halted == "runtime_exited" else 0):  # a TERM to both may reach us second
-                if host.stop_wanted():
-                    break
-                await asyncio.sleep(0.05)
+            if halted == "runtime_exited":
+                await stop_settles(host)
             if halted == "runtime_exited" and host.stop_wanted():
                 halted = "stop"  # a stop that took the runtime down first is still a stop
             elif halted == "runtime_exited":
@@ -1131,7 +1138,7 @@ async def supervise(req, host):
                 halted = h.why
                 await resolve_pending(state, halted)
             except Exception:  # noqa: BLE001 - re-raised unless a stop explains it
-                if not host.stop_wanted():
+                if not await stop_settles(host):
                     raise
                 halted = "stop"
                 await resolve_pending(state, halted)
