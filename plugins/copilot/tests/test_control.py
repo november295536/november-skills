@@ -112,6 +112,14 @@ class Protocol(unittest.TestCase):
         self.assertEqual(written, [])
 
 
+class TestScale(unittest.TestCase):
+    def test_only_a_shortening_scale_is_honoured(self):
+        for value, want in (("0.2", 2.0), ("1", 10.0), ("", 10.0), ("0", 10.0), ("-1", 10.0), ("5", 10.0),
+                            ("nan", 10.0), ("inf", 10.0), ("x", 10.0)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"COPILOT_DELEGATE_TEST_SCALE": value}):
+                self.assertEqual(cd.control.scaled(10), want)
+
+
 class Commands(SdkEnv):
     def setUp(self):
         super().setUp()

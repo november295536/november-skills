@@ -17,8 +17,13 @@ VERSION = 1
 
 
 def scaled(seconds):
-    """A run's shutdown and sampling bound; tests shorten them all with COPILOT_DELEGATE_TEST_SCALE."""
-    return seconds * float(os.environ.get("COPILOT_DELEGATE_TEST_SCALE") or 1)
+    """A run's shutdown and sampling bound; tests shorten them all with COPILOT_DELEGATE_TEST_SCALE, which only ever
+    shortens: any value outside (0, 1] is ignored."""
+    try:
+        scale = float(os.environ.get("COPILOT_DELEGATE_TEST_SCALE") or 1)
+    except ValueError:
+        scale = 1
+    return seconds * (scale if 0 < scale <= 1 else 1)
 
 
 REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
