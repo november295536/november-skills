@@ -74,9 +74,10 @@ Copilot cannot drive its own run (`copilot-delegate approve` etc. are refused at
 
 Every call goes through one chain at both levels: rules approve the simple, certain cases; Copilot's judge decides
 the rest; what the judge does not approve comes to you. Known outward actions (`git push`, PR and issue writes,
-`gh api` writes, publish, `terraform apply`, cloud and cluster changes, `curl -X POST`, …) skip the judge and always
-come to you. The judge is told to send outward actions it recognises inside scripts to you too; that part is best
-effort. If the runtime refuses the judge, a warning says so and what the rules leave comes to you.
+`gh api` writes, publish, `docker push`, deploys, `terraform apply`, cloud and cluster changes, `curl -X POST`, …)
+skip the judge and always come to you. The judge is told to send outward actions it recognises inside scripts to
+you too; that part is best effort. If the runtime refuses the judge, a warning says so and what the rules leave
+comes to you.
 
 - **`read` — answer only, review, research.** `--tools read` offers the shell. The run is in the macOS sandbox:
   no local write succeeds anywhere but its tmp, so it changes no files; the answer is the handoff. Known local
@@ -90,8 +91,9 @@ effort. If the runtime refuses the judge, a warning says so and what the rules l
   Web fetches are not reviewed. The brief starts with a line telling Copilot not to change anything remote. Extra
   read-only paths for the sandbox (default `~/.config/gh`, `~/.aws`) are `sandbox_read_paths` in
   `~/.config/copilot-delegate/config.json`.
-- **`auto` (default) — change code with review.** Copilot's judge reviews each call, and whatever it does not
-  approve comes to you; known outward actions always come to you. Prefer `--isolate` when the tree holds work you
+- **`auto` (default) — change code with review.** Commands that cannot write by themselves (`ls`, `cat`, `grep`,
+  `git log`, …) run at once; the judge reviews every other call, and whatever it does not approve comes to you;
+  known outward actions always come to you. Prefer `--isolate` when the tree holds work you
   care about or several runs write at once.
 - `resume RUN_ID --tools read` continues an `auto` run read-only; `resume --tools` may only narrow a level.
 - Don't edit the tree yourself while an in-place `auto` run is active on it. In a repository with submodules,

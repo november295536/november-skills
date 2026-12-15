@@ -1092,6 +1092,11 @@ LOCAL_TOOLS = frozenset("""
     shift shopt shuf sleep sort split stat strings sum sw_vers tac tail tee test times touch tr tree
     true truncate tsort tty type typeset ulimit umask uname unexpand uniq unset unxz unzip uptime wait wc whence
     which whoami xxd xz xzcat yes yq zcat""".split())
+# Local tools with no option or operand that writes a file or runs a program; at auto the rules approve these alone.
+SELF_READ = frozenset("""
+    [ basename cat cksum cmp column comm cut df diff dirname du echo egrep expr false fgrep fold getconf grep groups
+    head hexdump id jq ls md5 md5sum nl nproc od paste printenv printf pwd readlink realpath rev rg seq sha1sum
+    sha256sum sha512sum shasum stat strings sum tac tail test tr true tty type uname wc which whoami""".split())
 # Variables that make a command load code or run another program, or point git, a pager or a loader elsewhere.
 RISKY_ENV = re.compile(r"GIT_\w*|\w*PAGER|EDITOR|VISUAL|\w*BROWSER|PATH|LD_\w+|DYLD_\w+|BASH_ENV|ENV|PROMPT_COMMAND"
                        r"|PS4|SHELLOPTS|BASHOPTS|ZDOTDIR|HOME|XDG_CONFIG_HOME|NODE_OPTIONS|PYTHON\w*|RUBYOPT|RUBYLIB"
@@ -1480,6 +1485,25 @@ def _awk_programs(args, dyn):
     if not given and k < len(args):
         progs.append((args[k], dyn[k]))
     return progs
+
+
+def _deploy_write(name, args):
+    """A push or deploy by a tool outside the remote tables. Option values are not known, so any early positional
+    word counts: a wrong hit only asks the caller."""
+    if name == "npx":
+        k = 0
+        while k < len(args) and args[k].startswith("-"):
+            k += 2 if args[k] in ("-p", "--package", "-c", "--call") else 1
+        return _deploy_write(args[k].rsplit("/", 1)[-1], args[k + 1:]) if k < len(args) else None
+    words = [a for a in args if not a.startswith("-")]
+    if name in ("docker", "podman") and ("push" in words[:3] or "--push" in args):
+        return f"{name} push"
+    if name == "gcloud" and "deploy" in words:
+        return "gcloud deploy"
+    if name == "vercel" and (words[:1] == ["deploy"] or "--prod" in args or
+                             not words and not {"-h", "--help", "-v", "--version"} & set(args)):
+        return "vercel deploy"
+    return None
 
 
 def _risky_assignment(name, value):
@@ -2338,18 +2362,21 @@ class Policy:
         argv, dyn = cmd.argv, cmd.dyn
         if depth > 8:
             return Decision("caller", "commands nested too deeply")
+        # a reason to ask does not end the check: an outward action further on must still carry its mark
+        soft = []
         for text, d in cmd.assigns:
             name, _, value = text.partition("=")
             why = "an assignment assembled at run time to " + name if d and RISKY_ENV.fullmatch(name.rstrip("+")) \
                 else _risky_assignment(name.rstrip("+"), value)
             if why:
-                return Decision("caller", why)
+                soft.append(Decision("caller", why))
+                break
         if not argv:
-            return Decision("approve", "assignments")
+            return _worst(soft, "assignments")
         if dyn[0]:
             return Decision("caller", "the command name is assembled at run time")
         if any(w.startswith(("/dev/tcp/", "/dev/udp/")) for w in argv + cmd.targets):
-            return Decision("caller", "a /dev/tcp or /dev/udp path reaches the network")
+            soft.append(Decision("caller", "a /dev/tcp or /dev/udp path reaches the network"))
         name, args, seg = argv[0].rsplit("/", 1)[-1].casefold(), argv[1:], self._read_seg(argv)
         # the expanded part of a word counts as GET: a write that holds whatever it expands to is denied, one that
         # depends on it asks below
@@ -2359,26 +2386,25 @@ class Policy:
             return Decision("caller", f"{why} is an outward action", outward=True)
         why = self._dynamic_why(name, args, dyn[1:])
         if why:
-            return Decision("caller", why)
+            soft.append(Decision("caller", why))
         why = self._secret_op(self._kubectl_seg(args) if name == "kubectl" else seg) if seg or name == "kubectl" \
             else None
         if why:
-            return Decision("caller", why)
+            soft.append(Decision("caller", why))
         if "/" in argv[0] and not (argv[0].startswith("/") and self._which_real(name) == os.path.realpath(argv[0])):
-            return Decision("caller", f"{argv[0]} runs a script")
+            soft.append(Decision("caller", f"{argv[0]} runs a script"))
         if name in ASSIGNING:
             if name == "printf" and any(a.startswith("-v") or PRINTF_ASSIGN.search(a) for a in args):
-                return Decision("caller", "printf that may assign a variable")
+                soft.append(Decision("caller", "printf that may assign a variable"))
             names = [a for a in args if not a.startswith("-")] if name != "printf" else []
             for a in names:
                 why = _risky_assignment(*a.partition("=")[::2])
                 if why:
-                    return Decision("caller", why)
+                    soft.append(Decision("caller", why))
+                    break
         # what a wrapper runs is decided on its own: `time git push` is not a read because `time` is
-        d = self._read_wrapped(name, args, dyn[1:], cmd, depth)
-        if d:
-            return d
-        return self._read_tool(name, seg, args, cmd, depth)
+        d = self._read_wrapped(name, args, dyn[1:], cmd, depth) or self._read_tool(name, seg, args, cmd, depth)
+        return _worst(soft + [d], d.reason) if soft else d
 
     @staticmethod
     def _dynamic_why(name, args, dyn):
@@ -2422,6 +2448,8 @@ class Policy:
             if verb == "rollout" and ops[:1] and ops[0] in KUBECTL_ROLLOUT_WRITES:
                 return f"kubectl rollout {ops[0]}"
             return None
+        if name in ("docker", "podman", "gcloud", "vercel", "npx"):
+            return _deploy_write(name, args)
         return self.remote_write(seg) if seg is not None else None
 
     def _read_wrapped(self, name, args, dyn, cmd, depth):
@@ -2449,14 +2477,16 @@ class Policy:
                         break
                 k += 1
             k += args[k:k + 1] == ["--"]
+            soft = []
             while k < len(args) and ASSIGNMENT.match(args[k]):
                 why = _risky_assignment(args[k].partition("=")[0].rstrip("+"), args[k].partition("=")[2])
-                if why or dyn[k]:
-                    return Decision("caller", why or "env with an assignment assembled at run time")
+                if (why or dyn[k]) and not soft:
+                    soft.append(Decision("caller", why or "env with an assignment assembled at run time"))
                 k += 1
             if k >= len(args):
-                return Decision("approve", "env without a command")
-            return self._read_cmd(Cmd(args[k:], dyn[k:], (), cmd.stdin), depth + 1)
+                return _worst(soft, "env without a command")
+            inner = self._read_cmd(Cmd(args[k:], dyn[k:], (), cmd.stdin), depth + 1)
+            return _worst(soft + [inner], inner.reason) if soft else inner
         if name in WRAPPERS:
             k = _after_options(args, WRAPPERS[name])
             k += name == "timeout"
@@ -2675,9 +2705,31 @@ class Policy:
         return Decision("approve", f"helm {verb}")
 
     def decide_shell_auto(self, text):
-        """At auto the rules only deny self-control and send known outward actions to the caller; the judge decides
-        the rest."""
-        return self._deny_checks(text) or self._outward(text) or Decision("judge", "not decided by the rules")
+        """At auto the rules deny self-control, send known outward actions to the caller and approve commands that
+        are read-only by themselves; the judge decides the rest."""
+        d = self._deny_checks(text) or self._outward(text)
+        if d:
+            return d
+        try:
+            cmds = extract(text, self.home)
+        except Undecidable:
+            cmds = None
+        if cmds and all(self._self_read(c) for c in cmds) and self._read_text(text, 0).verdict == "approve":
+            return Decision("approve", "read-only commands")
+        return Decision("judge", "not decided by the rules")
+
+    def _self_read(self, cmd):
+        """A command that cannot write or run another program whatever the sandbox allows."""
+        argv = cmd.argv
+        if not argv or cmd.assigns or cmd.dyn[0] or "/" in argv[0]:
+            return False
+        if any(t != "/dev/null" and not t.isdigit() for t in cmd.targets):
+            return False
+        if argv[0] == "git":
+            sub, rest, configs, why = _git_head(argv[1:])
+            return sub in GIT_READS and not configs and not why and \
+                not any(a.startswith(("--output", "--ext-diff", "--textconv")) for a in rest)
+        return argv[0] in SELF_READ
 
     def _outward(self, text):
         d = self._read_text(text, 0)

@@ -913,6 +913,36 @@ class CdTracking(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(V(cmd, "auto"), "judge")
 
+    def test_auto_rules_approve_only_self_read_commands(self):
+        for cmd in ("git log -1", "ls -la 2>&1 | head", "grep -r x . 2>/dev/null", "wc -l a.txt", "git diff HEAD~1"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd, "auto"), "approve")
+        # approved at read only because the sandbox blocks the write, or a program may run
+        for cmd in ("rm x", "cat a > b", "sort -o x y", "sed -i s/a/b/ x", "find . -delete", "echo $(touch x)",
+                    "git log --output=x", "git diff --ext-diff", "git branch -D x", "X=1 ls", "./ls", "tee x"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd, "auto"), "judge")
+
+    def test_outward_behind_env_wrappers_and_qualified_names(self):
+        cmds = ["GIT_TERMINAL_PROMPT=0 git push origin main", "PAGER=less git push", "GIT_SSH_COMMAND=x git push",
+                "GIT_TRACE=1 gh pr create", "KUBECONFIG=prod.yaml kubectl apply -f x.yaml",
+                "AWS_CONFIG_FILE=c aws s3 rm s3://b/k", "env HOME=/x gh pr merge 1", 'env FOO="$bar" git push',
+                "timeout 30 env GIT_SSH_COMMAND=x git push", "git push < /dev/tcp/h/1", "./bin/x; git push",
+                "docker push r/i", "podman push r/i", "gcloud run deploy svc", "gcloud app deploy",
+                "npx vercel deploy", "npx -y vercel --prod", "vercel --prod", "vercel"]
+        for cmd in cmds:
+            for level in ("read", "auto"):
+                with self.subTest(cmd=cmd, level=level):
+                    self.assertEqual(V(cmd, level), "outward")
+        with tempfile.TemporaryDirectory() as d:
+            os.symlink("/bin/sh", os.path.join(d, "bash"))
+            for level in ("read", "auto"):
+                with self.subTest(level=level):
+                    self.assertEqual(V('/bin/bash -c "git push"', level, path=f"{d}:{T.bin}"), "outward")
+        for cmd in ("docker images", "gcloud config list", "vercel --help", "npx tsc"):
+            with self.subTest(cmd=cmd):
+                self.assertNotEqual(V(cmd), "outward")
+
     def test_bases(self):
         p = parse("cd sub && cat x | wc; cat y")
         self.assertEqual([s.base for s in p.segments], [T.cwd, f"{T.cwd}/sub", f"{T.cwd}/sub", None])
@@ -1057,7 +1087,8 @@ class HookTable(unittest.TestCase):
         self.assertIsNone(hook(pol("read"), "bash", {"command": "cat a.txt"}))
         self.assertEqual(verdict_of(hook(pol("read"), "bash", {"command": "git push"})), "ask")
         self.assertEqual(verdict_of(hook(pol("read"), "bash", {"command": "python3 x"})), "ask")
-        self.assertEqual(verdict_of(hook(pol("auto"), "bash", {"command": "cat a.txt"})), "ask")
+        self.assertIsNone(hook(pol("auto"), "bash", {"command": "cat a.txt"}))
+        self.assertEqual(verdict_of(hook(pol("auto"), "bash", {"command": "make lint"})), "ask")
 
     def test_row6_write_bash(self):  # R5-08
         self.assertIsNone(hook(pol("read"), "write_bash", {"input": "cat a.txt"}))
@@ -1122,6 +1153,8 @@ class HandlerTable(unittest.TestCase):
     def test_hook_bash_and_write_bash(self):
         req = {"kind": "hook", "tool_name": "bash", "tool_args": {"command": "cat a.txt"}}
         self.assertEqual(perm(self.p("read"), req), "approve-once")
+        self.assertEqual(perm(self.p("auto"), req), "approve-once")  # read-only by itself: the rules approve
+        req = {"kind": "hook", "tool_name": "bash", "tool_args": {"command": "make lint"}}
         self.assertEqual(perm(self.p("auto"), req, JUDGE_OK), "approve-once")
         self.assertEqual(perm(self.p("auto"), req), "reject")  # no assessment → caller → zero timeout
         wb = {"kind": "hook", "tool_name": "write_bash", "tool_args": {"input": "git push"}}

@@ -5,6 +5,7 @@ from sdk_helpers import AUTH, cd  # noqa: F401 (first: offline guard)
 import os
 import stat
 import subprocess
+from unittest import mock
 
 from test_sdk_decisions import DecisionEnv, bash
 from test_sdk_resume import SdkConversationEnv
@@ -44,8 +45,7 @@ class Chain(DecisionEnv):
                 decided = self.decided(s)
                 self.assertEqual(decided["judged"], ("approve", "judge"))
                 self.assertEqual(asked, ["asked"])
-                # at auto only the judge approves reads
-                self.assertEqual(decided["rule"], ("approve", "rule" if level == "read" else "judge"))
+                self.assertEqual(decided["rule"], ("approve", "rule"))
                 self.assertEqual(self.create_params()[0]["permissions"]["mode"], "assisted")
 
     def test_known_outward_actions_reach_the_caller_whatever_the_judge_says(self):
@@ -69,7 +69,7 @@ class Chain(DecisionEnv):
         for level in ("read", "auto"):
             with self.subTest(level=level):
                 s, asked = self.run_denying(level, turn, mode_result={"success": False, "mode": "manual"})
-                self.assertEqual(asked, ["judged"] if level == "read" else ["rule", "judged"])
+                self.assertEqual(asked, ["judged"])
                 self.assertTrue(any("the judge is off" in w for w in s["warnings"]), s["warnings"])
                 self.assertNotIn("session.permissions.configure", self.methods())
 
@@ -80,6 +80,24 @@ class Chain(DecisionEnv):
                 code, s = self.finish(out["run_id"])
                 self.assertEqual((code, s["state"]), (0, "done"), s)
                 self.assertTrue(any("judge's instructions could not be set" in w for w in s["warnings"]))
+
+    def test_judge_instructions_that_hang_only_warn(self):
+        with mock.patch.dict(os.environ, {"COPILOT_DELEGATE_SDK_TIMEOUT": "2"}):
+            out = self.start("--tools", "auto", turn=[{"message": "done"}], hang="session.permissions.configure")
+            code, s = self.finish(out["run_id"])
+        self.assertEqual((code, s["state"]), (0, "done"), s)
+        self.assertTrue(any("judge's instructions could not be set (TimeoutError)" in w for w in s["warnings"]))
+
+    def test_outward_actions_behind_env_and_wrappers_reach_the_caller(self):
+        cmds = ["GIT_TERMINAL_PROMPT=0 git push origin main", "env HOME=/x gh pr merge 1",
+                "timeout 30 env GIT_SSH_COMMAND=x git push", "docker push r/i"]
+        for level in ("read", "auto"):
+            with self.subTest(level=level):
+                if os.path.exists(self.runtime_record):
+                    os.unlink(self.runtime_record)
+                turn = [bash(c, f"o{i}", assessment=APPROVE) for i, c in enumerate(cmds)] + [{"message": "done"}]
+                s, asked = self.run_denying(level, turn)
+                self.assertEqual(asked, [f"o{i}" for i in range(len(cmds))])
 
 
 class ChainOnResume(SdkConversationEnv):

@@ -669,7 +669,7 @@ async def run_session(client, req, started, rec, state, host):
                                state["warnings"])
     if pol.judge:
         stage[0] = "judge"
-        await asyncio.wait_for(instruct_judge(session, state["warnings"]), gt)
+        await instruct_judge(session, state["warnings"], gt)
     await sample(session, rec, "baseline", gt)
     ctl = state["control"] = Control(req.get("run_dir"), rec, session, state, gt, req.get("schema"))
     stage[0] = "send"
@@ -990,12 +990,12 @@ def check_mode(got, success, warnings):
     return True
 
 
-async def instruct_judge(session, warnings):
+async def instruct_judge(session, warnings, timeout):
     """Tell the judge to pass outward actions to the caller (best effort: the rules still catch the known ones)."""
     from copilot.rpc import PermissionsConfigureParams
     try:
-        ok = (await session.rpc.permissions.configure(
-            PermissionsConfigureParams(assisted_approval_instructions=policy_mod.JUDGE_INSTRUCTIONS))).success
+        ok = (await asyncio.wait_for(session.rpc.permissions.configure(
+            PermissionsConfigureParams(assisted_approval_instructions=policy_mod.JUDGE_INSTRUCTIONS)), timeout)).success
     except Exception as e:  # noqa: BLE001 - the run goes on without the instructions
         ok, why = False, type(e).__name__
     else:

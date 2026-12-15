@@ -60,13 +60,14 @@ nothing = lambda *_: None
 create = sdk_engine.session_options(req, nothing, nothing)
 resume = sdk_engine.session_options(req, nothing, nothing, resume=True)
 # The resume path's mode calls (plan §1 Migration).
-from copilot.rpc import PermissionsSetModeRequest
+from copilot.rpc import PermissionsConfigureParams, PermissionsSetModeRequest
 from copilot.session_events import PermissionMode
 from copilot._generated.rpc import PermissionsApi
 out["mode_api"] = {"methods": {m: inspect.iscoroutinefunction(getattr(PermissionsApi, m, None))
-                               for m in ("clear_resume_escalation", "set_mode", "get_mode")},
+                               for m in ("clear_resume_escalation", "set_mode", "get_mode", "configure")},
                    "modes": sorted(m.value for m in PermissionMode),
                    "set_request": PermissionsSetModeRequest(mode=PermissionMode("manual")).to_dict(),
+                   "configure_request": PermissionsConfigureParams(assisted_approval_instructions="x").to_dict(),
                    "continue_pending_work": "continue_pending_work" in inspect.signature(
                        CopilotClient.resume_session).parameters}
 # The control channel (phase 8, V5): send's delivery mode, abort, and the user.message fields that confirm a message.
@@ -99,7 +100,7 @@ FAKE_METHODS = ["connect", "ping", "status.get", "auth.getStatus", "models.list"
                 "session.send", "session.abort", "session.detach",
                 "session.permissions.handlePendingPermissionRequest", "session.resume",
                 "session.permissions.clearResumeEscalation", "session.permissions.setMode",
-                "session.permissions.getMode",
+                "session.permissions.getMode", "session.permissions.configure",
                 # what the fake sends: a server request and the event notification
                 "hooks.invoke", "session.event"]
 
@@ -163,7 +164,9 @@ class Contract(unittest.TestCase):
 
     def test_the_resume_mode_calls(self):
         m = self.got["mode_api"]
-        self.assertEqual(m["methods"], dict.fromkeys(("clear_resume_escalation", "set_mode", "get_mode"), True))
+        self.assertEqual(m["methods"], dict.fromkeys(("clear_resume_escalation", "set_mode", "get_mode", "configure"),
+                                                     True))
+        self.assertEqual(m["configure_request"], {"assistedApprovalInstructions": "x"})
         self.assertEqual(m["modes"], ["allow-all", "assisted", "manual"])
         self.assertEqual(m["set_request"], {"mode": "manual"})
         self.assertTrue(m["continue_pending_work"])
