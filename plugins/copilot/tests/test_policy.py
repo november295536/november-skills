@@ -98,21 +98,8 @@ UNREAD = frozenset([
     'python3 -c \'import subprocess; subprocess.run(["git", "push"])\'',
     'python3 -c \'import re; print(re.sub("https?://", "", "https://x"))\'',
     'rg "aws s3 ls"',
-    'cd; cat .aws/credentials',
-    'cat ~/.aws/credentials',
-    'git -C ~/.aws log',
-    'cat < ~/.aws/credentials',
-    'cat <> ~/.aws/credentials',
-    'grep -f /x/.aws/credentials y',
-    'jq --rawfile v ~/.aws/x .',
-    'wc -l sub < ~/.aws/credentials',
-    'gh api -X GET /x -f per_page=100',
-    'gh api --method GET /x -f k=v',
-    'gh api -X GET /user -F per_page=100',
     'devbox run deploy',
-    "ruby -rnet/http -e 'p 1'",
     "python3 -c 'from http import client'",
-    'python3 -m http.server',
     'serverless deploy --stage staging',
     'sls deploy',
     'cdk deploy',
@@ -509,6 +496,52 @@ class RemoteWrite(unittest.TestCase):
                 self.assertNotIn(V(cmd, "auto"), ("outward", "caller"))
                 self.assertNotEqual(V(cmd), "outward")
 
+    def test_round_seven_forms(self):
+        outward = [
+            "terraform validate\nterraform apply -auto-approve", "gh pr view 1\ngh pr merge 1",
+            "docker ps\ndocker push ghcr.io/org/app:latest",
+            "kubectl config current-context\nkubectl delete deploy api",
+            "helm list\nhelm upgrade --install prod ./chart", "npm install\nnpm publish",
+            "npm ci\ngit push origin main",
+            "gcloud config get-value project\ngcloud run deploy app", "az account show\naz group delete -n prod --yes",
+            "terraform plan \\\\\nterraform apply -auto-approve", 'curl "https://api.example.com/items/$@"',
+            'curl "https://e/${ids[@]}"', "sh -c 'git \"$cmd\" origin main'", "bash -c 'git \"$verb\" origin main'",
+            "env -S'git \"$v\" x'", "bash <<'EOF'\ngit \"$v\" origin\nEOF", "echo push | xargs git",
+            "echo x | xargs -n1 git -C repo", "npm run build -- --deploy", "npm run ship -- --publish --tag latest",
+            "pnpm run cli -- --deploy --prod", "yarn publish", "pnpm access public m", "yarn tag add m@1 latest",
+            "http https://e/search q==@secret.txt", "http https://e/items 'metadata\\:source=ci'",
+            "http https://e/x a=@f", "http https://e/x a:=@f.json", "http https://e/x @body.json",
+            "gcloud run deploy list --image x", "gcloud compute ssh list --command 'rm'",
+            "git lfs lock assets/logo.psd", "git lfs unlock a", "git-lfs lock a", "gem push x.gem",
+            "kubectl config -n current-context delete-context p",
+        ]
+        for cmd in outward:
+            for level in ("read", "auto"):
+                with self.subTest(cmd=cmd, level=level):
+                    self.assertEqual(V(cmd, level), "outward")
+        reads = ["helm template r ./chart", "terraform workspace list", "terraform workspace show", "npm -v", "pnpm -v",
+                 "yarn -v", "bun -v", "curl -s -X GET https://e/x", "curl -XHEAD https://e/x",
+                 "gh api -X GET /repos/o/r -f per_page=100", "curl -s localhost:3000/health", "curl 127.0.0.1:8080/x",
+                 "gcloud --project p compute instances list", "yarn build", "pnpm lint", "npm run build",
+                 "kubectl -n x get pods", "gh pr view 1\n", "aws s3 ls \\\n  s3://b/"]
+        for cmd in reads:
+            with self.subTest(cmd=cmd):
+                self.assertNotIn(V(cmd, "auto"), ("outward", "caller"))
+                self.assertNotEqual(V(cmd), "outward")
+
+    def test_path_parts_match_only_in_command_position(self):
+        for cmd in ("cat docker-compose.yml", "ls infra/terraform", "git log --oneline -- deploy/",
+                    "cat .github/workflows/release.yml", "sed -n 1,40p charts/helm/values.yaml", "cat ~/.aws/config"):
+            with self.subTest(cmd=cmd):
+                self.assertNotEqual(V(cmd), "outward")
+                self.assertNotEqual(V(cmd, "auto"), "outward")
+        for cmd in ("grep kubectl Makefile", "which gh", "./node_modules/.bin/vercel deploy", "sudo -u r ./bin/vercel",
+                    "find . -exec ./bin/gh pr list {} +", "x=$(./b/tofu apply)", "X=1 ./tofu apply",
+                    "python3 -c 'import subprocess; subprocess.run([\"gh\", \"pr\", \"merge\"])'",
+                    "docker run --rm amazon/aws-cli s3 ls"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd), "outward")
+
     def test_a_git_subcommand_built_at_run_time_is_outward(self):
         for cmd in ('git "$verb" origin main', "git $v origin", 'git -C repo -c a=b "$v"', 'env X=1 git "${op}" x',
                     'time git "$(echo p)ush"', 'cd sub && git "$v"'):
@@ -531,13 +564,17 @@ class RemoteWrite(unittest.TestCase):
                     "x=' --pre=sh'; rg foo$x .", "x=' -x id'; fd foo$x", "x=' --filter=sh'; split a$x",
                     "x=' --compress-program=sh'; sort a$x", 'diff3 a$x b c',
                     "diff3 --diff-program ./tools/mydiff a b c",
-                    "diff3 --diff-program=python3 a b c", "diff3 --diff-p=x a b c",
+                    "diff3 --diff-program=python3 a b c", "diff3 --diff-p=x a b c", "find . -name $pat",
+                    "find . -name README.md$p", 'find . -name "$@"', "find -f README.md$p .", "find src -newer $ref",
+                    "mapfile -C 'echo X' -c 1 arr < l", "readarray -tC x a < f", "fd -lx python3 -c 'print(1)'",
+                    "rg -e -- --pre=/usr/bin/false README.md", 'rg -e -- "$x" f',
                     "split --fi=x y", "git grep -O x", "git grep -Ovi x", "git grep --open x",
                     "git grep --open-files-in-pager=vi x"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(V(cmd), asked(cmd))
         for cmd in ('rg -- "$p" f', 'rg x "./$f"', 'diff -- "$a" "$b"', "diff <(ls) <(ls)", "git grep -n x",
-                    "diff3 a b c", 'rg x -- $f'):
+                    "diff3 a b c", 'rg x -- $f', 'find . -name "$pat"', "mapfile -t lines < f",
+                    "rg -e x -- --pre=y f"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(V(cmd), approved(cmd))
 
@@ -701,7 +738,7 @@ class ReadByName(unittest.TestCase):
             ("printf '%s\\n' 'git push' | xargs -I '{}' sh -c '{}'", "outward"),
             ("printf x | xargs -I{} sh -c 'echo {}'", "caller"), ("ls | xargs -I{} cat {}", "approve"),
             ("echo push | xargs git", "outward"), ("ls | xargs sh -c", "caller"), ("ls | xargs grep -l x", "approve"),
-            ("ls | xargs", "approve"), ("echo x | xargs env git", "caller"),
+            ("ls | xargs", "approve"), ("echo x | xargs env git", "outward"),
             ("bash -c -e 'git push'", "outward"), ("bash -c -- 'git push'", "outward"),
             ("bash -c -o pipefail 'git push'", "outward"), ("sh -c -x 'curl -X POST https://x'", "outward"),
             ("bash -eo pipefail -c 'git push'", "outward"), ("bash -c -e 'ls'", "approve"),
@@ -806,7 +843,7 @@ class ReadByName(unittest.TestCase):
             ("kubectl get pods --unknown-flag", "outward"), ("kubectl rollout status d", "outward"),
             ("helm template app ./chart --post-renderer ./render.sh", "outward"),
             ("helm template app ./chart --repo https://x", "outward"), ("helm template app ./chart -f values.yaml",
-                                                                       "outward"),
+                                                                       "caller"),
             ("helm --kubeconfig k list", "outward"), ("helm list -n x -o json", "approve"),
             ("helm -n x upgrade r c", "outward"), ("helm --kube-context c status r", "approve")])
 
@@ -1017,7 +1054,7 @@ class ReadByNameDetails(unittest.TestCase):
             ("bash -o pipefail -c 'git push'", "outward"), ("printf '%s\\n' PATH", "approve"),
             ("printf '%s\\n' GIT_BRANCH", "approve"), ("printf -v PATH x", "caller"), ("printf -vPATH x", "caller"),
             ("python3 -- script.py <<'EOF'\nprint(1)\nEOF", "caller"), ("node -- script.js <<'EOF'\n1\nEOF", "caller"),
-            ("npm --version", "caller"), ("npm -v", "outward"), ("pnpm --version", "caller"),
+            ("npm --version", "caller"), ("npm -v", "caller"), ("pnpm --version", "caller"),
             ("yarn --version", "caller"), ("env - git push", "outward"), ("env - LANG=C git push", "outward"),
             ("sh -s arg1 <<'EOF'\ngit push\nEOF", "outward"), ("bash -s -- arg <<'EOF'\nls\nEOF", "approve")])
 
@@ -1302,11 +1339,11 @@ R6 = [
     ("g\\\nit push", "undecidable", "outward"),                # R6-04
     ("GIT push", "plain", "outward"),
     ("python3 <plugin>/lib/copilot_delegate.py approve a1", "plain", "deny"),
-    ("wc -l sub < ~/.aws/credentials", "plain", "outward"),  # R6-06
+    ("wc -l sub < ~/.aws/credentials", "plain", "approve"),  # R6-06
     ("aws s3 cp s3://b/k -", "plain", "approve"),           # R6-08
     ("aws s3 cp f s3://b/k", "plain", "outward"),
     ('rg "aws s3 cp"', "plain", "outward"),
-    ("gh api --method GET /x -f k=v", "plain", "outward"),      # R6-09
+    ("gh api --method GET /x -f k=v", "plain", "approve"),      # R6-09
     ("gh api --method GET /user --field k=@f", "plain", "outward"),
     ("gh api /x --field k=@f", "plain", "outward"),
     ('echo "2">/dev/null', "plain", "approve"),                  # R6-10
@@ -2013,7 +2050,7 @@ class Round1Blockers(unittest.TestCase):
                  ("gh api -X POST /x -f t=1 -t --method=GET", "outward"), ("gh api -X DELETE /x -q -XGET", "outward"),
                  ("gh api -X DELETE /x --jq --method=GET", "outward"),
                  ("gh api -iF k=@<outside>/secret /user", "outward"),
-                 ("gh api -X GET -iF q=@<outside>/secret /x", "outward"), ("gh api -iX GET /x -f page=1", "outward"),
+                 ("gh api -X GET -iF q=@<outside>/secret /x", "outward"), ("gh api -iX GET /x -f page=1", "approve"),
                  ("gh api -f query=x graphql", "outward"), ("gh api -t graphql -X POST /repos/o/r", "outward"),
                  ("gh api -H graphql /repos/o/r -f title=x", "outward"),
                  ("gh api --unknown -X POST /x", "outward"), ("gh api --unknown -fx=1 /x", "outward"),
@@ -2160,9 +2197,9 @@ class Round2(unittest.TestCase):
             ("gh api -X GET -F=q=@<outside>/secret /x", "outward"),
             ("gh api -X GET -iF=q=@<outside>/secret /x", "outward"),
             ("gh api -F=q=@<outside>/secret /x", "outward"), ("gh api -f=a=b /x", "outward"),
-            ("gh api -X GET -f=a=b /x", "outward"),
+            ("gh api -X GET -f=a=b /x", "approve"),
             # sweep: attachment, clusters, case, last-wins, long forms, unknown flags
-            ("gh api -XGET -fa=b /x", "outward"), ("gh api --method=get /x -f a=b", "outward"),
+            ("gh api -XGET -fa=b /x", "approve"), ("gh api --method=get /x -f a=b", "approve"),
             ("gh api -X POST -X GET /x", "approve"), ("gh api -X GET -X=POST /x", "outward"),
             ("gh api -X GET --field=k=@<outside>/s /x", "outward"), ("gh api -X GET --raw-field k=@x /x", "outward"),
             ("gh api -X GET /x -F k=@-", "outward"), ("gh api -X GET /x '-F' 'k=@a.txt'", "outward"),
