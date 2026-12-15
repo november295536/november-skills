@@ -293,6 +293,19 @@ class Env(unittest.TestCase):
         return self.gate("ps", f'"{shutil.which("ps")}" -o command= -p $PPID | grep -q -- " _supervise "')
 
     @staticmethod
+    def waiting_on_lock(proc, path, seconds=20):
+        """Whether `proc` reached the lock file `path` and still waits there: it has the file open (flock opens it,
+        then blocks while this process holds the lock) and has not ended."""
+        want, deadline = os.path.realpath(path), time.monotonic() + seconds
+        while proc.poll() is None and time.monotonic() < deadline:
+            listed = subprocess.run(["/usr/sbin/lsof", "-a", "-p", str(proc.pid), "-Fn"], capture_output=True,
+                                    text=True).stdout
+            if any(line[1:] == want for line in listed.splitlines() if line.startswith("n")):
+                return proc.poll() is None
+            time.sleep(0.05)
+        return False
+
+    @staticmethod
     def still_waiting(proc, seconds):
         try:
             proc.wait(timeout=seconds)

@@ -666,7 +666,7 @@ class SdkGc(SdkConversationEnv):
 
         def gc_meanwhile(run_id):
             gc.append(self.spawn("gc", "--older-than", "0", "--purge-after", "0"))
-            waited.append(self.still_waiting(gc[0], 2))
+            waited.append(self.waiting_on_lock(gc[0], cd.gc_lock_path()))
             return source(run_id)
 
         with mock.patch.object(cd, "resume_source", gc_meanwhile):
@@ -687,7 +687,7 @@ class SdkGc(SdkConversationEnv):
                 for name in ("summary.json", "supervisor.json"):
                     os.unlink(os.path.join(src, name))
                 resume.append(self.spawn("resume", a["run_id"]))
-                waited.append(self.still_waiting(resume[0], 1.5))
+                waited.append(self.waiting_on_lock(resume[0], cd.gc_lock_path()))
                 waited.append(os.path.exists(os.path.join(src, "summary.json")))
             return rename(src, dst)
 
@@ -708,7 +708,7 @@ class SdkGc(SdkConversationEnv):
         def first_write(path, *args, **kw):
             if path == os.path.join(a["run_dir"], "run.json") and not resume:
                 resume.append(self.spawn("resume", a["run_id"]))
-                waited.append(self.still_waiting(resume[0], 1.5))
+                waited.append(self.waiting_on_lock(resume[0], cd.gc_lock_path()))
                 return dict(first)
             return read_json(path, *args, **kw)
 
@@ -1436,7 +1436,7 @@ class SdkLostAndResumed(SdkConversationEnv):
 
         def c_meanwhile(*args):
             other.append(self.spawn("resume", a["run_id"]))
-            waited.append(self.still_waiting(other[0], 2))
+            waited.append(self.waiting_on_lock(other[0], cd.gc_lock_path()))
             return prepare(*args)
 
         with mock.patch.object(cd, "prepare_run", c_meanwhile):
