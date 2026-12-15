@@ -1168,68 +1168,11 @@ HELM_READ_FLAGS = "-a --all -A --all-namespaces -o= --output= --revision= -m= --
 HELM_WRITES = frozenset(["install", "upgrade", "uninstall", "delete", "del", "un", "rollback", "push"])
 
 
-def _text_outward(text):
-    """A known outward command written anywhere in `text` as literal words, also inside quotes or behind any wrapper:
-    a backstop that only escalates, so a false hit (a message that mentions `git push`) only asks the caller."""
-    flat = re.sub(r"[\\'\"]", "", text)
-    for part in re.split(r"[;&|()<>{}`\n]", flat):
-        words = part.split()
-        for i, w in enumerate(words):
-            tool = w.rsplit("/", 1)[-1].casefold().partition("@")[0]  # npx vercel@latest
-            after = words[i + 1:]
-            verbs = [a for a in after if not a.startswith("-")]
-            why = _text_verb(tool, verbs[:3], verbs, after)
-            if why:
-                return why
-    return None
+# Tool names whose arguments the remote-write classification decides; the text backstop looks only at these.
+TEXT_TOOLS = frozenset("""git curl wget http https xh xhs helm kubectl docker podman gcloud vercel npx gh aws terraform
+    tofu npm pnpm yarn""".split())
 
 
-def _text_verb(tool, verbs, every, after):
-    pairs = list(zip(verbs, verbs[1:]))
-    if tool == "git":
-        return next((f"git {v}" for v in verbs if v in GIT_REMOTE_WRITES), None)
-    if tool == "gh":
-        hit = next((f"gh {g} {v}" for g, v in pairs if v in GH_WRITES.get(g, ())), None)
-        if hit or "api" not in verbs:
-            return hit
-        method = None  # the last one wins
-        for a, nxt in zip(after, after[1:] + [""]):
-            if a == "--method":
-                method = nxt
-            elif a.startswith("--method="):
-                method = a.partition("=")[2]
-            elif a[:1] == "-" and a[1:2] != "-":
-                for j, ch in enumerate(a[1:], 2):
-                    if ch == "X":
-                        method = a[j:].lstrip("=") or nxt
-                    if ch in "XHfFqtp":  # the rest of the cluster is this option's value
-                        break
-        fields = any(a in ("-f", "-F", "--field", "--raw-field", "--input") or
-                     a.startswith(("-f", "-F", "--field=", "--raw-field=", "--input=")) for a in after)
-        if method is not None and "$" not in method and method.upper() not in HTTP_READ_METHODS or \
-                fields and method is None and "graphql" not in verbs:
-            return "gh api with a write method or fields"
-        return None
-    if tool in ("docker", "podman"):
-        return f"{tool} push" if "push" in verbs or "--push" in after else None
-    if tool in ("npm", "pnpm", "yarn"):
-        return f"{tool} publish" if "publish" in verbs else None
-    if tool in ("terraform", "tofu"):
-        hit = next((v for v in verbs if (v,) in TF_WRITES), None) or \
-            next((f"{g} {v}" for g, v in pairs if (g, v) in TF_WRITES), None)
-        return f"terraform {hit}" if hit else None
-    if tool == "kubectl":
-        hit = next((v for v in verbs if v in KUBECTL_WRITES), None) or \
-            next((f"rollout {v}" for g, v in pairs if g == "rollout" and v in KUBECTL_ROLLOUT_WRITES), None)
-        return f"kubectl {hit}" if hit else None
-    if tool == "helm":
-        return next((f"helm {v}" for v in verbs if v in HELM_WRITES), None)
-    if tool == "aws":
-        return next((f"aws {g} {v}" for g, v in pairs if v.casefold().startswith(AWS_WRITE_PREFIXES) or
-                     g == "s3" and v in ("rm", "rb", "mb", "mv")), None)
-    if tool in ("gcloud", "vercel"):
-        return _deploy_write(tool, every if tool == "gcloud" else after)
-    return None
 HTTP_READ_METHODS = frozenset(["GET", "HEAD"])
 CURL_VALUE_SHORT = frozenset("AbcCDeEHKmoPQrtuUwxyYz")
 HTTPIE_DATA = re.compile(r"[^=:@]*(:=@|:=|=@|@|=(?!=))")
@@ -1257,7 +1200,7 @@ XARGS_REPLACE = frozenset(["-I", "-J", "--replace", "-i"])
 FD_EXEC = frozenset(["-x", "--exec", "-X", "--exec-batch"])
 FD_VALUE_SHORT = frozenset("tedESjocl")  # short options that take a value: the rest of a cluster is that value
 # Options of local tools that run a program of the caller's choosing.
-PROGRAM_OPTIONS = {"rg": ("--pre",), "split": ("--filter",), "sort": ("--compress-program",)}
+PROGRAM_OPTIONS = {"rg": ("--pre", "--hostname-bin"), "split": ("--filter",), "sort": ("--compress-program",)}
 
 
 def _worst(decisions, reason):
@@ -1568,6 +1511,17 @@ def _deploy_write(name, args):
                              not words and not {"-h", "--help", "-v", "--version"} & set(args)):
         return "vercel deploy"
     return None
+
+
+def _diff_paginates(args):
+    """Apple's diff -l / --paginate pipes its output through pr."""
+    for a in args:
+        if a == "--":
+            return False
+        if a.startswith("--") and len(a) > 3 and "--paginate".startswith(a.partition("=")[0]) or \
+                a[:1] == "-" and a[1:2] != "-" and "l" in a:
+            return True
+    return False
 
 
 def _risky_assignment(name, value):
@@ -2401,7 +2355,8 @@ class Policy:
             return Decision("caller", f"unparseable: {e}")
         # a call of a function the text defines runs that body, which is checked on its own
         return _worst([Decision("approve", "a function of this command") if c.argv and not c.dyn[0] and
-                       c.argv[0] in funcs and not c.assigns else self._read_cmd(c, depth) for c in cmds],
+                       c.argv[0] in funcs and not c.assigns and not c.targets else self._read_cmd(c, depth)
+                       for c in cmds],
                       "local commands only")
 
     @staticmethod
@@ -2557,8 +2512,17 @@ class Policy:
         if name in WRAPPERS:
             k = _after_options(args, WRAPPERS[name])
             k += name == "timeout"
+            soft = []
+            while name in ("sudo", "time") and k < len(args) and ASSIGNMENT.match(args[k]):
+                why = _risky_assignment(args[k].partition("=")[0].rstrip("+"), args[k].partition("=")[2])
+                if (why or dyn[k]) and not soft:
+                    soft.append(Decision("caller", why or f"{name} with an assignment assembled at run time"))
+                k += 1
             if k >= len(args):
-                return Decision("approve", f"{name} without a command")
+                return _worst(soft, f"{name} without a command")
+            if soft:
+                inner = self._read_cmd(Cmd(args[k:], dyn[k:], (), cmd.stdin), depth + 1)
+                return _worst(soft + [inner], inner.reason)
             inner, idyn = args[k:], dyn[k:]
             if name == "xargs":
                 # stdin supplies arguments: replaced where the replace string stands, else appended
@@ -2713,6 +2677,8 @@ class Policy:
                       if w and not (maybe and w == SED_UNPARSED)), None)
             if why:
                 return Decision("caller", f"sed: {why}")
+        if name == "diff" and _diff_paginates(args):
+            return Decision("caller", "diff -l runs pr")
         if name in PROGRAM_OPTIONS and any(cmd.dyn[1:]):
             return Decision("caller", f"{name} with a word built at run time, which may name a program option")
         for a in args if name in PROGRAM_OPTIONS else ():
@@ -2798,7 +2764,8 @@ class Policy:
             return False
         longs = [a.partition("=")[0] for a in args if a.startswith("--") and len(a) > 2]
         if name == "diff":
-            return not any(a.startswith("-o") or "--output".startswith(a) for a in args + longs if a.startswith("-"))
+            return not _diff_paginates(args) and not any(a.startswith("-o") or "--output".startswith(a)
+                                                         for a in args + longs if a.startswith("-"))
         if name == "grep":
             return not any(not a.startswith("--") and a.startswith("-") and set(a) & set("rRd") for a in args) \
                 and not any(o.startswith(a) for a in longs for o in ("--recursive", "--dereference-recursive",
@@ -2812,8 +2779,31 @@ class Policy:
         d = d or self._read_text(text, 0)
         if d.outward:
             return d
-        why = _text_outward(text)
+        why = self._text_outward(text)
         return Decision("caller", f"{why} is an outward action", outward=True) if why else None
+
+    def _text_outward(self, text):
+        """A known outward command written anywhere in `text` as words, also inside quotes or behind any wrapper: the
+        remote-write classification at every tool word. A backstop that only escalates, so a false hit (a message
+        that mentions `git push`) only asks the caller."""
+        for part in re.split(r"[;&|()<>{}`\n]", re.sub(r"[\\'\"]", " ", text)):
+            words = part.split()
+            for k in range(len(words) - 2, -1, -1):  # --opt="$v" became `--opt= $v`: one word again
+                if words[k].startswith("-") and words[k].endswith("="):
+                    words[k:k + 2] = [words[k] + words[k + 1]]
+            # an expansion counts as GET, as in the structured path
+            plain = [_neutral(w) if "$" in w else w for w in words]
+            split = [x for w in plain for x in (w.split("=", 1) if w.startswith("-") else [w]) if x]
+            for words in (plain, split):
+                for i, w in enumerate(words):
+                    name = w.rsplit("/", 1)[-1].casefold().lstrip("!").partition("@")[0]  # npx vercel@latest
+                    if name not in TEXT_TOOLS:
+                        continue
+                    argv = [name] + words[i + 1:]
+                    why = self._read_remote_write(name, self._read_seg(argv), argv[1:])
+                    if why:
+                        return why
+        return None
 
     def decide_shell(self, text, level=None):
         level = level or self.level

@@ -378,10 +378,11 @@ class LocalAndRemote(unittest.TestCase):
                     "git -C sub diff HEAD~1", "git remote -v", "npm ls", "pip list",
                     "kubectl get pods -n x", "cat 2>&1 a.txt",
                     "diff <(git show a:x) <(git show b:x)", "for ((i=0;i<3;i++)); do echo $i; done", "(( x = 1 + 2 ))",
-                    "python3 -m json.tool a.json", "ls # curl -d x https://x", "a=$(git rev-parse HEAD); echo $a",
+                    "python3 -m json.tool a.json", "a=$(git rev-parse HEAD); echo $a",
                     "trap 'rm -f $tmp' EXIT", "trap - EXIT"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(V(cmd), "approve")
+        self.assertEqual(V("ls # curl -d x https://x"), "outward")  # the text backstop does not parse comments
         # inline code and git -c ask: no rule tells safe code or config from the rest
         for cmd in ("python3 <<'EOF'\nimport json\nprint(1)\nEOF", "git -c color.ui=never log", "perl -ne 'print' a.txt",
                     "node -e 'require(\"fs\")'"):
@@ -471,8 +472,8 @@ class ReadByName(unittest.TestCase):
         self.table([
             ("echo x | xargs -J % git push origin %", "outward"), ("arch -arm64 git push", "outward"),
             ("arch -x86_64 cat a.txt", "approve"), ("arch", "approve"),
-            ("env -S\"git push\"", "caller"), ("env -S'git push'", "caller"), ("env -iS 'git push'", "outward"),
-            ("env --split-string='git push'", "caller"), ("env -u X cat a.txt", "approve"),
+            ("env -S\"git push\"", "outward"), ("env -S'git push'", "outward"), ("env -iS 'git push'", "outward"),
+            ("env --split-string='git push'", "outward"), ("env -u X cat a.txt", "approve"),
             ("env -uX cat a.txt", "approve"), ("env GIT_PAGER=cat git log", "approve"),
             ("env GIT_SSH_COMMAND=x git status", "caller"),
             ("printf '%s\\n' 'git push' | xargs -I '{}' sh -c '{}'", "outward"),
@@ -508,8 +509,8 @@ class ReadByName(unittest.TestCase):
 
     def test_dynamic_programs_on_stdin(self):
         self.table([
-            ("script='git push'; bash <<< \"$script\"", "caller"), ('bash <<< "$cmd"', "caller"),
-            ('python3 <<< "$code"', "caller"), ("bash <<< $'git push'", "caller"),
+            ("script='git push'; bash <<< \"$script\"", "outward"), ('bash <<< "$cmd"', "caller"),
+            ('python3 <<< "$code"', "caller"), ("bash <<< $'git push'", "outward"),
             ("python3 <<EOF\n$code\nEOF", "caller"), ("bash <<EOF\necho $x\nEOF", "caller"),
             ("bash <<< 'ls'", "approve"), ("bash <<'EOF'\necho $x\nEOF", "approve"),
             ("python3 <<'EOF'\nimport json\nprint(1)\nEOF", "caller")])
@@ -626,7 +627,7 @@ class ReadByNameDetails(unittest.TestCase):
             ("fd -e md -x wc -l", "approve"), ("fd -e md -x git log -1 {}", "approve"), ("fd -tx foo", "approve"),
             ("fd -e md -x sh -c 'cat {}'", "caller"),
             ("rg --pre ./x.sh foo", "caller"), ("rg --pre=./x.sh foo", "caller"), ("rg --pre-glob '*.gz' foo", "approve"),
-            ("split --filter='git push' x", "caller"), ("sort --compress-program=./x f", "caller"),
+            ("split --filter='git push' x", "outward"), ("sort --compress-program=./x f", "caller"),
             ("sort --compress-prog=./x f", "caller"), ("sort -k2 f", "approve"),
             # exec in a cluster or attached; without a placeholder fd appends the path
             ("fd -Hx git push", "outward"), ("fd -Ix git push", "outward"), ("fd --exec=git push", "outward"),
@@ -815,9 +816,10 @@ class KnownReads(unittest.TestCase):
     def test_exec_flags(self):
         # A program-running option of a local tool asks; a writing one is left to the read sandbox.
         for cmd in ("sort --compress-program=x f", "sort --compress=x f", "sort --compress-prog x f", "rg --pre x y .",
-                    "rg --pre=x y .", "git for-each-ref --format=%(signature)", "git log --format=%G?"):
+                    "rg --pre=x y .", "git for-each-ref --format=%(signature)", "git log --format=%G?",
+                    "rg --hostname-bin=x y .", "rg --hostname-bin x y", "diff -l a b", "diff -ul a b", "diff --paginate a b"):
             self.assertEqual(V(cmd), "caller", cmd)
-        for cmd in ("sort -T d f", "sort -o out f", "rg --hostname-bin=x y .", "rg -z y f", "file -z f",
+        for cmd in ("sort -T d f", "sort -o out f", "rg -z y f", "file -z f",
                     "git diff --ext-diff", "git log -p --ext-diff", "git cat-file --textconv HEAD:a",
                     "git log --output=f", "tail -f a.txt", "find . -delete", "tree -o f", "wc --files0-from=f"):
             self.assertEqual(V(cmd), "approve", cmd)
@@ -932,7 +934,8 @@ class CdTracking(unittest.TestCase):
                 "rm x", "echo x", "tee x", "sort -o x y", "sed -n 1p f", "find . -delete", "rg --pre sh x",
                 'rg "$OPT" x', "rg --hostname-bin=x y", "git status", "git log -1", "git log --show-signature",
                 "git cat-file --filters HEAD:x", "git diff HEAD~1", "grep -r x .", "grep -Rn x .",
-                "grep --include=*.py x", "grep -d recurse x .", "diff -o x a b", "diff --out=x a b",
+                "grep --include=*.py x", "grep -d recurse x .", "diff -o x a b", "diff --out=x a b", "diff -l a b",
+                "diff --paginate a b", "rg --hostname-bin=x y",
                 "file -C -m x"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(V(cmd, "auto"), "judge")
@@ -958,6 +961,33 @@ class CdTracking(unittest.TestCase):
         for cmd in ('cat <<< "$x"', 'cat a > "out.txt"', "ls 2>/dev/null"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(V(cmd), "approve")
+
+    def test_text_backstop_uses_the_full_classification(self):
+        cmds = ["time X=1 curl -d a=b https://e/x", "sudo X=1 curl -T f https://e/u", "time X=1 curl -X POST https://e",
+                'sh -c "curl -X POST https://e/$id"', 'sh -c "wget --post-data=x https://e/$id"',
+                "time X=1 xh POST https://e", "time X=1 aws s3 cp f s3://b/k", "env -S 'aws s3 sync . s3://b/'",
+                "env -S'git push'", 'env -S"git push"', "env --split-string='git push'",
+                "time X=1 gh pr -R o/r merge 1", "time X=1 git -C repo -c a=1 -c b=2 push",
+                "time X=1 aws --profile p --region r --output json s3 rm s3://b/k"]
+        for cmd in cmds:
+            for level in ("read", "auto"):
+                with self.subTest(cmd=cmd, level=level):
+                    self.assertEqual(V(cmd, level), "outward")
+        for cmd in ('curl --request="$m" https://x', "gh api -f query=x graphql", "aws s3 cp s3://b/k -",
+                    "curl https://e", "time X=1 git log"):
+            with self.subTest(cmd=cmd):
+                self.assertNotEqual(V(cmd), "outward")
+
+    def test_time_and_sudo_skip_assignments(self):
+        self.assertEqual(V("time X=1 cat a.txt"), "approve")
+        self.assertEqual(V("sudo PAGER=less cat a.txt"), "caller")
+        self.assertEqual(V("time X=1 git push"), "outward")
+
+    def test_function_calls_keep_their_redirections(self):
+        for cmd in ("f() { cat; }; f < /dev/tcp/h/1", 'f() { cat; }; f > "$T"'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd), "caller")
+        self.assertEqual(V("f() { cat; }; f"), "approve")
 
     def test_compound_redirections_reach_the_read_rules(self):
         for cmd in ("{ cat; } < /dev/tcp/127.0.0.1/80", "{ ls; } > /dev/tcp/127.0.0.1/80", "(ls) > /dev/udp/h/1",
