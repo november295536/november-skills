@@ -147,20 +147,24 @@ class SessionOptions(SdkEnv):
                 "sandbox": None}
 
     def test_mode_and_result_at_each_level(self):
-        for level, mode in (("read", "manual"), ("auto", "assisted")):
+        for level in ("read", "auto"):
             out = probe("options", {"req": self.request(level)})
-            self.assertEqual(out, {"mode": mode, "success": True}, level)
+            self.assertEqual(out, {"mode": "assisted", "success": True}, level)
         modes = [e["params"]["permissions"]["mode"] for e in self.runtime_calls()
                  if e.get("method") == "session.create"]
-        self.assertEqual(modes, ["manual", "assisted"])
+        self.assertEqual(modes, ["assisted", "assisted"])
 
-    def test_a_mode_the_runtime_did_not_apply_fails_the_run(self):
+    def test_allow_all_fails_the_run_and_another_mode_only_turns_the_judge_off(self):
         self.install_engine()
-        self.save_scenario(mode_result={"success": False, "mode": "manual", "reason": "managed_policy"})
+        self.save_scenario(mode_result={"success": True, "mode": "allow-all"})
         code, s = self.run_and_wait("--tools", "read")
         self.assertEqual((code, s["failure_reason"], s["premium_requests"]), (cd.EXIT_RUN_FAILED, "engine_mismatch",
                                                                             0), s)
         self.assertNotIn("session.send", self.methods())
+        self.save_scenario(mode_result={"success": False, "mode": "manual", "reason": "managed_policy"})
+        code, s = self.run_and_wait("--tools", "read")
+        self.assertEqual((code, s["state"]), (cd.EXIT_OK, "done"), s)
+        self.assertTrue(any("the judge is off" in w for w in s["warnings"]), s["warnings"])
 
 
 if __name__ == "__main__":

@@ -48,7 +48,7 @@ class GateFailed(Exception):
 
 
 def check_env(env):
-    """No token variable may reach the runtime: each replaces Copilot's stored login."""
+    """With `account` set no token variable may reach the runtime: each replaces Copilot's stored login."""
     final = set(env) | set(SDK_ADDED)
     leaked = [name for name in TOKEN_VARS if name in final]
     if leaked:
@@ -62,7 +62,8 @@ def make_client(req, env_file=None):
         raise GateFailed("engine_mismatch", f"the pinned Copilot runtime {runtime} is missing or not executable; "
                                             "run copilot-delegate-setup --wait")
     env = dict(req["env"])
-    check_env(env)
+    if req.get("expected"):
+        check_env(env)
     env_file = env_file or write_env_file(req, env)
     conn = RuntimeConnection.for_spawned_stdio(
         path=sys.executable, args=["-I", SHIM, req["pid_file"], req["stderr_log"], env_file, runtime], env=env,
@@ -237,7 +238,8 @@ async def operate(command, req):
 
 # --- runs (plan §3 Run lifecycle) -------------------------------------------------------------------------------
 
-MODES = {"read": "manual", "auto": "assisted"}
+# Both levels: the judge (assisted) decides what the rules leave; `read` adds the sandbox.
+MODE = "assisted"
 GATE_TIMEOUT = 60
 SAMPLE_TIMEOUT = 10
 ABORT_TIMEOUT = 5
@@ -258,7 +260,7 @@ def session_options(req, on_request, on_pre_tool_use, resume=False, on_user_inpu
     level = req["level"]
     permissions = {"on_request": on_request}
     if not resume:
-        permissions["mode"] = MODES[level]
+        permissions["mode"] = MODE
     if req.get("sandbox"):
         permissions["sandbox"] = SandboxConfig.from_dict(req["sandbox"])
     inference = {}
@@ -658,13 +660,16 @@ async def run_session(client, req, started, rec, state, host):
                                             f"{session.session_id}, not {req['session_id']}")
     if req.get("resume"):
         stage[0] = "mode"
-        await asyncio.wait_for(resume_mode(session, req["level"], state["warnings"], rec), gt)
+        pol.judge = await asyncio.wait_for(resume_mode(session, state["warnings"], rec), gt)
     else:
         result = session.permission_mode_result
         rec.own(sdk_events.MODE, {"on": "create", "mode": mode_value(getattr(result, "mode", None)),
                                   "success": getattr(result, "success", None)})
-        check_mode(req["level"], mode_value(getattr(result, "mode", None)), getattr(result, "success", None),
-                   state["warnings"])
+        pol.judge = check_mode(mode_value(getattr(result, "mode", None)), getattr(result, "success", None),
+                               state["warnings"])
+    if pol.judge:
+        stage[0] = "judge"
+        await asyncio.wait_for(instruct_judge(session, state["warnings"]), gt)
     await sample(session, rec, "baseline", gt)
     ctl = state["control"] = Control(req.get("run_dir"), rec, session, state, gt, req.get("schema"))
     stage[0] = "send"
@@ -973,23 +978,35 @@ def mode_value(mode):
     return getattr(mode, "value", mode)
 
 
-def check_mode(level, got, success, warnings):
-    """The mode the runtime applied: `read` needs manual; at `auto`, allow-all fails
-    the run and any other mode than assisted only warns (every call then goes to the caller)."""
-    want = MODES[level]
-    if level == "auto":
-        if got == "allow-all":
-            raise GateFailed("engine_mismatch", "the runtime left the session in permission mode allow-all")
-        if got != want or success is False:
-            warnings.append(f"the runtime did not apply permission mode {want} (it reports {got}): every undecided "
-                            "call goes to the caller")
-        return
-    if got != want or success is not True:
-        raise GateFailed("engine_mismatch", f"the runtime did not apply permission mode {want} (it reports {got}, "
-                                            f"success {success})")
+def check_mode(got, success, warnings):
+    """Whether the judge is on: allow-all fails the run; any other mode than assisted warns, and what the rules
+    leave then goes straight to the caller."""
+    if got == "allow-all":
+        raise GateFailed("engine_mismatch", "the runtime left the session in permission mode allow-all")
+    if got != MODE or success is False:
+        warnings.append(f"the runtime did not apply permission mode {MODE} (it reports {got}): the judge is off, so "
+                        "every call the rules do not decide goes to the caller")
+        return False
+    return True
 
 
-async def resume_mode(session, level, warnings, rec):
+async def instruct_judge(session, warnings):
+    """Tell the judge to pass outward actions to the caller (best effort: the rules still catch the known ones)."""
+    from copilot.rpc import PermissionsConfigureParams
+    try:
+        ok = (await session.rpc.permissions.configure(
+            PermissionsConfigureParams(assisted_approval_instructions=policy_mod.JUDGE_INSTRUCTIONS))).success
+    except Exception as e:  # noqa: BLE001 - the run goes on without the instructions
+        ok, why = False, type(e).__name__
+    else:
+        why = "it reports no success"
+    if not ok:
+        warnings.append(f"the judge's instructions could not be set ({why}): outward actions inside scripts may be "
+                        "approved by the judge")
+    return ok
+
+
+async def resume_mode(session, warnings, rec):
     """A resumed history may restore allow-all or assisted: clear that, set the level's mode, and check both results
     and the mode the runtime then reports."""
     from copilot.rpc import PermissionsSetModeRequest
@@ -1001,14 +1018,15 @@ async def resume_mode(session, level, warnings, rec):
         if not record["cleared"]:
             raise GateFailed("engine_mismatch", "the runtime did not clear the permissions the resumed history "
                                                 "restored")
-        result = await perms.set_mode(PermissionsSetModeRequest(mode=PermissionMode(MODES[level])))
+        result = await perms.set_mode(PermissionsSetModeRequest(mode=PermissionMode(MODE)))
         record.update(mode=mode_value(result.mode), success=result.success)
-        check_mode(level, record["mode"], result.success, warnings)
+        judge = check_mode(record["mode"], result.success, warnings)
         record["reported"] = mode_value((await perms.get_mode()).mode)
         before = len(warnings)
-        check_mode(level, record["reported"], True, warnings)
+        judge = check_mode(record["reported"], True, warnings) and judge
         if len(warnings) > before and warnings[-1] in warnings[:before]:  # the same fallback, already warned
             warnings.pop()
+        return judge
     finally:
         rec.own(sdk_events.MODE, record)
 

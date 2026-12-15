@@ -242,7 +242,7 @@ class Approvals(DecisionEnv):
         self.assertEqual({k: a[k] for k in ("id", "tool_call_id", "tool", "target", "command", "stage", "judge",
                                             "agent_id")},
                          {"id": "a1", "tool_call_id": "t1", "tool": "bash", "target": "curl https://example.com",
-                          "command": "curl https://example.com", "stage": "rule", "judge": None, "agent_id": None})
+                          "command": "curl https://example.com", "stage": "judge", "judge": None, "agent_id": None})
         self.assertEqual(set(a), {"id", "tool_call_id", "tool", "target", "command", "detail", "agent_id", "stage",
                                   "rule_reason", "judge", "deadline"})
         self.assertIn("not on the local command list", a["rule_reason"])
@@ -645,7 +645,7 @@ class ResumeLevels(DecisionEnv):
         self.assertEqual((code, r2["state"]), (0, "done"), r2)
         self.assertEqual(cd.read_json(os.path.join(r2["run_dir"], "run.json"))["options"]["tools"], "read")
         set_mode = [c["params"] for c in self.runtime_calls() if c.get("method") == "session.permissions.setMode"]
-        self.assertEqual(set_mode[-1]["mode"], "manual")
+        self.assertEqual(set_mode[-1]["mode"], "assisted")
         for tools in ("auto", "all", "edit"):
             code, out = self.cli("resume", r2["run_id"], "--tools", tools, "--prompt-file", self.brief())
             self.assertEqual((code, out["kind"]), (3, "usage"), out)
@@ -674,7 +674,7 @@ class DeniedCalls(DecisionEnv):
         ran = {t: os.path.join(self.tmp, f"RAN-{t}") for t in ("t1", "t2", "t3")}
         bypass = dict(SHELL_REQUEST, fullCommandText="git log --oneline", requestSandboxBypass=True)
         out = self.start("--tools", "read", cwd=repo,
-                         turn=[bash("git push origin main", "t1", effect=ran["t1"]),
+                         turn=[bash("copilot-delegate stop 20990101-000000-abcdef", "t1", effect=ran["t1"]),
                                bash("git log --oneline", "t2", effect=ran["t2"], typed=bypass),
                                bash("curl https://example.com", "t3", effect=ran["t3"]), {"message": "done"}])
         rid = out["run_id"]
@@ -692,7 +692,7 @@ class DeniedCalls(DecisionEnv):
         self.assertIn("sandbox-bypass", to_model["t2"])
         self.assertEqual(to_model["t3"], "Not now.")
         self.assertEqual([(d["tool"], d["target"], d["reason"]) for d in s["denied"]],
-                         [("bash", "git push origin main", to_model["t1"]),
+                         [("bash", "copilot-delegate stop 20990101-000000-abcdef", to_model["t1"]),
                           ("bash", "git log --oneline", to_model["t2"]),
                           ("bash", "curl https://example.com", to_model["t3"])])
         self.assertIn("3 tool call(s) denied", s["warnings"])

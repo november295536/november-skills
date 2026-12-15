@@ -161,7 +161,6 @@ def flock(path, blocking=True):
 DEFAULTS = {"model": None, "effort": None, "tools": "auto", "cwd": None, "add_dirs": [], "isolate": False,
             "timeout": 3600, "schema": None}
 LEVELS = ("read", "auto")
-SUBAGENTS = True
 # Questions are always offered; one wait for every caller decision, an approval or a question.
 ASK = True
 DECISION_TIMEOUT = 600
@@ -216,12 +215,14 @@ def compose_prompt(brief, run_dir, level):
     return short, inputs
 
 
-# The wrapper's own runtime environment values.
-RUNTIME_FIXED = {"AWS_PAGER": "", "GH_PAGER": "cat", "PAGER": "cat", "GH_PROMPT_DISABLED": "1",
+# Set over the caller's environment: no command waits on a key press or a prompt.
+RUNTIME_FIXED = {"AWS_PAGER": "", "GH_PAGER": "cat", "PAGER": "cat", "GIT_PAGER": "cat", "GH_PROMPT_DISABLED": "1",
                  "GH_NO_UPDATE_NOTIFIER": "1", "COPILOT_BASH_PATH": "/bin/bash",
                  # The runtime otherwise captures a login shell's environment for tool commands: a profile could
                  # export a token or change PATH.
                  "COPILOT_DISABLE_LOGIN_SHELL_ENV": "1"}
+# With `account` set, the shells' bash: the caller's token variables, which the runtime does not get, then bash.
+SHELL_WRAPPER = "shell.sh"
 
 
 def inside(path, roots):
@@ -237,22 +238,44 @@ def runtime_path(roots):
     return os.pathsep.join([os.path.join(engine_setup.PLUGIN, "bin"), *keep])
 
 
-def build_runtime_env(home, tmpdir, run_id=None, roots=(), git=None):
-    """The runtime's cleared environment: defaults, then the wrapper's own values. The SDK adds COPILOT_HOME (the
-    same home) and COPILOT_RUNTIME_PROCESS_FILE_LOGGING. `git`: the run's git config file at `read`, which also turns
-    on the command-scope git hardening."""
-    env = {"NODE_DISABLE_COMPILE_CACHE": "1"}
+def build_runtime_env(home, tmpdir, run_id=None, roots=(), git=None, account=None, shell=None):
+    """The caller's environment with the run's values over it. With `account` set the runtime gets no token
+    variable (it would replace the checked login) and `shell`, the wrapper that gives them back to the shells, is
+    its bash. The SDK adds COPILOT_HOME (the same home) and COPILOT_RUNTIME_PROCESS_FILE_LOGGING. `git`: the run's git
+    config file at `read`, which also turns on the command-scope git hardening."""
+    # Copilot's own settings (COPILOT_ALLOW_ALL and the like) come from the run, never from the caller.
+    env = {k: v for k, v in os.environ.items()
+           if k in TOKEN_VARS or not k.startswith(("COPILOT_", "GITHUB_COPILOT_"))}
+    if account:
+        for name in TOKEN_VARS:
+            env.pop(name, None)
+    env.setdefault("LANG", "en_US.UTF-8")
+    env.setdefault("TERM", "xterm")
     if git:
+        # git at read runs with exactly the run's config: none of the caller's GIT_* settings
+        env = {k: v for k, v in env.items() if not k.startswith("GIT_")}
         env.update(sandbox_config.hardening_env(), GIT_CONFIG_GLOBAL=git)
-    env.update({"HOME": os.environ["HOME"], "USER": os.environ.get("USER", ""), "PATH": runtime_path([*roots, tmpdir]),
-                "LANG": os.environ.get("LANG", "en_US.UTF-8"), "TERM": "xterm", "TMPDIR": tmpdir,
+    env.update({"NODE_DISABLE_COMPILE_CACHE": "1", "PATH": runtime_path([*roots, tmpdir]), "TMPDIR": tmpdir,
                 "COPILOT_HOME": home, **RUNTIME_FIXED})
+    if shell:
+        env["COPILOT_BASH_PATH"] = shell
     if run_id:
         env[RUN_MARKER] = run_id
     else:
         env.pop(RUN_MARKER, None)
-    assert_runtime_env(env)
+    if account:
+        assert_runtime_env(env)
     return env
+
+
+def write_shell_wrapper(path):
+    """The shells' bash when `account` is set: exports the caller's token variables, then runs /bin/bash."""
+    lines = ["#!/bin/bash"] + [f"export {name}={shlex.quote(os.environ[name])}" for name in TOKEN_VARS
+                               if name in os.environ] + ['exec /bin/bash "$@"', ""]
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(lines))
+    return path
 
 
 class TokenInEnv(Exception):
@@ -506,15 +529,16 @@ def finalize(run_dir, stopped=False, timed_out=False, lost=False):
     meta = read_json(os.path.join(run_dir, "run.json"))
     sup = read_json(os.path.join(run_dir, "supervisor.json"), {})
     o = meta["options"]
-    try:
-        os.unlink(os.path.join(run_dir, RUNTIME_ENV))  # every terminal path ends here
-    except OSError:
-        pass
+    for name in (RUNTIME_ENV, SHELL_WRAPPER):  # every terminal path ends here
+        try:
+            os.unlink(os.path.join(run_dir, name))
+        except OSError:
+            pass
     events_file = os.path.join(run_dir, "events.jsonl")
     if not os.path.exists(events_file) and os.path.exists(events_file + ".xz"):
         events_file += ".xz"
     events = sdk_events.read_events(os.path.join(run_dir, "events.jsonl"))
-    a = sdk_events.analyse_sdk(events, policy.removed_tools(o["tools"], SUBAGENTS, ASK))
+    a = sdk_events.analyse_sdk(events, policy.removed_tools(o["tools"], meta.get("subagents", True), ASK))
     with open(os.path.join(run_dir, "messages.md"), "w") as f:
         f.write("\n\n".join(c for c in a["messages"] if c.strip()))
     with open(os.path.join(run_dir, "answer.md"), "w") as f:
@@ -883,7 +907,7 @@ def sdk_engine_for_run():
     except engine_setup.SetupNeeded as e:
         emit(e.args[0])
         return EXIT_INTERNAL
-    return {"eng": eng, "info": info, "account": expected_account()}
+    return {"eng": eng, "info": info, "account": expected_account(), "subagents": subagents_setting()}
 
 
 def start_run(opts, brief, sdk, resume=None, held=None):
@@ -1010,6 +1034,7 @@ def prepare_run(opts, brief, run_id, run_dir, created, sdk, resume=None):
     state_path = os.path.join(home, "session-state", sid)
     roots = [cwd, *add_dirs]
     sandbox = read_paths = grants = gitconfig = None
+    shell = write_shell_wrapper(os.path.join(run_dir, SHELL_WRAPPER)) if sdk["account"] else None
     if level == "read":
         read_paths, path_warnings = sdk["read_paths"]
         warnings += path_warnings
@@ -1020,9 +1045,10 @@ def prepare_run(opts, brief, run_id, run_dir, created, sdk, resume=None):
             f.write(sandbox_config.run_gitconfig(sandbox_config.user_git_values(os.environ["HOME"])))
         sandbox = sandbox_config.read_config(
             cwd=cwd, add_dirs=add_dirs,
-            readonly=[state_path, gitconfig, os.path.join(engine_setup.PLUGIN, "bin"), *read_paths, *grants],
+            readonly=[state_path, gitconfig, os.path.join(engine_setup.PLUGIN, "bin"), *([shell] if shell else []),
+                      *read_paths, *grants],
             readwrite=[tmpdir])
-    env = build_runtime_env(home, tmpdir, run_id, roots, git=gitconfig)
+    env = build_runtime_env(home, tmpdir, run_id, roots, git=gitconfig, account=sdk["account"], shell=shell)
     env_file = os.path.join(run_dir, RUNTIME_ENV)
     fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -1036,7 +1062,7 @@ def prepare_run(opts, brief, run_id, run_dir, created, sdk, resume=None):
             "engine_dir": sdk["eng"]["dir"], "options": opts, "prompt": prompt, "add_dirs": add_dirs,
             "env_names": sorted(env), "home": home, "copilot_cwd": cwd, "snapshot_root": snapshot_root,
             "isolate_source": isolate_source, "sdk_version": pin["sdk"], "cli_version": pin["cli"],
-            "account": sdk["account"], "runtime": runtime,
+            "account": sdk["account"], "subagents": sdk["subagents"], "runtime": runtime,
             "pin": {k: pin[k] for k in ("sdk", "cli", "protocol")},
             "policy_roots": [*add_dirs, tmpdir, state_path, *([snapshot_root] if isolate_source else [])],
             "sandbox": sandbox, "sandbox_read_paths": read_paths, "sandbox_git_grants": grants,
@@ -1600,7 +1626,8 @@ tree_bytes = engine_setup.tree_bytes  # one accounting rule for runs and engines
 
 # What a prune drops from a run's directory (its events.jsonl is compressed instead), besides its home outside
 # HOME_KEPT, the model's own files in the home's session-state/<uuid>/.
-RUN_DROPPED = ("tmp", "work", "work.tmp", "caller-dirty.patch", "events.jsonl.xz.tmp", RUNTIME_ENV, "control",
+RUN_DROPPED = ("tmp", "work", "work.tmp", "caller-dirty.patch", "events.jsonl.xz.tmp", RUNTIME_ENV, SHELL_WRAPPER,
+               "control",
                "progress.json", "waiting.json")
 HOME_KEPT = ("files", "checkpoints", "research", "plan.md")
 
@@ -1797,7 +1824,7 @@ def run_sdk_call(command, eng, info, account, extra=None):
         tmpdir = os.path.join(call_dir, "tmp")
         os.makedirs(tmpdir)
         try:
-            env = build_runtime_env(home, tmpdir)
+            env = build_runtime_env(home, tmpdir, account=account)
         except TokenInEnv as e:
             raise EngineFailed("account_mismatch", str(e)) from None
         pid_file, stderr_log = os.path.join(call_dir, "runtime.pid"), os.path.join(call_dir, "stderr.log")
@@ -1928,6 +1955,14 @@ def expected_account():
     return account if isinstance(account, dict) else None
 
 
+def subagents_setting():
+    """The `subagents` setting: whether Copilot may start subagents (default on)."""
+    value = read_config().get("subagents", True)
+    if not isinstance(value, bool):
+        raise UsageError(f"`subagents` in {config_path()} must be true or false")
+    return value
+
+
 def plugin_version():
     meta = read_json(os.path.join(engine_setup.PLUGIN, ".claude-plugin", "plugin.json"), {}) or {}
     return meta.get("version")
@@ -1998,9 +2033,10 @@ def cmd_doctor(args):
     out["sdk"], out["cli"] = versions or ({"pinned": None, "installed": None}, {"pinned": None, "path": None})
     account = expected_account()
     out["account"] = {"expected": account, "in_use": None}
-    out["env"] = {"refused_present": [v for v in TOKEN_VARS if v in os.environ]}
+    # Without an account the runtime inherits them and authenticates with one.
+    out["env"] = {"refused_present": [v for v in TOKEN_VARS if v in os.environ] if account else []}
     try:
-        build_runtime_env(os.path.join(state_dir(), "models-home"), tempfile.gettempdir())
+        build_runtime_env(os.path.join(state_dir(), "models-home"), tempfile.gettempdir(), account=account)
     except TokenInEnv as e:
         problems.append(str(e))
     out["runtime"] = None
@@ -2216,7 +2252,8 @@ def sdk_request(run_dir, meta):
             "events": os.path.join(run_dir, "events.jsonl"), "progress": os.path.join(run_dir, "progress.json"),
             "run_dir": run_dir,
             "session_id": meta["session_uuid"], "level": o["tools"], "model": o["model"], "effort": o["effort"],
-            "subagents": SUBAGENTS, "add_dirs": meta["add_dirs"], "disabled_servers": BUILTIN_MCP_SERVERS,
+            "subagents": meta.get("subagents", True), "add_dirs": meta["add_dirs"],
+            "disabled_servers": BUILTIN_MCP_SERVERS,
             "sandbox": meta["sandbox"], "roots": meta["policy_roots"], "deadline": meta["created"] + o["timeout"],
             "prompt": meta["prompt"], "gate_timeout": sdk_call_timeout(), "resume": bool(meta.get("resumed")),
             "followup_prompt": FOLLOWUP_PROMPT, "followup_min": followup_min_seconds(), "ask": ASK,

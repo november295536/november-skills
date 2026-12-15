@@ -59,31 +59,40 @@ Copilot started are stopped with it (a macOS system binary detached with `nohup 
 | `--schema F` | — | JSON Schema for the final answer (`type properties required items enum additionalProperties`) |
 | `--timeout SECS` | 3600 | wall clock; waiting for you counts |
 
-Always on: subagents, questions to you (`waiting_input`), and a follow-up in the same conversation after an empty
-answer. A question or an approval waits up to 600 s for you.
+Always on: questions to you (`waiting_input`) and a follow-up in the same conversation after an empty answer.
+Subagents are on unless `"subagents": false` is set in `~/.config/copilot-delegate/config.json`. A question or an
+approval waits up to 600 s for you.
 
-Always applied: a cleared environment (no tokens or cloud keys reach Copilot), Copilot's own login checked against
-the account in the config when one is set, no `Co-authored-by` trailer, repo hooks/MCP servers/skills not loaded, no `skill` tool, and
+Environment: Copilot and its shells inherit yours (pagers set to `cat`; Copilot's own `COPILOT_*` settings are not
+passed). With `account` set in the config, Copilot itself gets no `GH_TOKEN`, `GITHUB_TOKEN`, `COPILOT_GITHUB_TOKEN`
+or `COPILOT_SDK_AUTH_TOKEN`, so it uses its `copilot login`, checked against that account; its shells still get them.
+
+Always applied: no `Co-authored-by` trailer, repo hooks/MCP servers/skills not loaded, no `skill` tool, and
 Copilot cannot drive its own run (`copilot-delegate approve` etc. are refused at `read` and `auto`).
 
 ## Choosing limits per call
+
+Every call goes through one chain at both levels: rules approve the simple, certain cases; Copilot's judge decides
+the rest; what the judge does not approve comes to you. Known outward actions (`git push`, PR and issue writes,
+`gh api` writes, publish, `terraform apply`, cloud and cluster changes, `curl -X POST`, …) skip the judge and always
+come to you. The judge is told to send outward actions it recognises inside scripts to you too; that part is best
+effort. If the runtime refuses the judge, a warning says so and what the rules leave comes to you.
 
 - **`read` — answer only, review, research.** `--tools read` offers the shell. The run is in the macOS sandbox:
   no local write succeeds anywhere but its tmp, so it changes no files; the answer is the handoff. Known local
   commands (coreutils and text tools, `jq`, `rg`, git's local subcommands, `sed`, `awk` without commands, pipes or
   redirects, shell builtins) in any shell grammar (pipes, loops, `$(…)`) and `gh`, `aws`, `terraform`, `kubectl` and
-  `helm` reads of a known shape (with the machine's logins; run `aws sso login` first) run at once; known remote
-  writes (`git push`, `gh pr comment`, `curl -X POST`, `aws … delete-*`, …) are denied; **every other command comes
-  to you** (`waiting_approval`): inline code (`python3 -c`, `node -e`, a heredoc to an interpreter), `curl`, `ssh`,
+  `helm` reads of a known shape (with the machine's logins; run `aws sso login` first) run at once; every other
+  command goes to the judge, and comes to you (`waiting_approval`) unless it approves: inline code (`python3 -c`,
+  `node -e`, a heredoc to an interpreter), `curl`, `ssh`,
   `git fetch`, `git commit`, deploy CLIs, `aws-vault exec`, secret reads, package installs, `make`, `npm run`,
   scripts, words built at run time in remote tools (`gh pr view "$n"`; `git show "$sha"` runs).
   Web fetches are not reviewed. The brief starts with a line telling Copilot not to change anything remote. Extra
   read-only paths for the sandbox (default `~/.config/gh`, `~/.aws`) are `sandbox_read_paths` in
   `~/.config/copilot-delegate/config.json`.
 - **`auto` (default) — change code with review.** Copilot's judge reviews each call, and whatever it does not
-  approve comes to you. There is no built-in remote-write deny here: the judge approves what the brief names, a
-  push, publish or comment included, and that call runs without you. Name only what you mean. Prefer `--isolate`
-  when the tree holds work you care about or several runs write at once.
+  approve comes to you; known outward actions always come to you. Prefer `--isolate` when the tree holds work you
+  care about or several runs write at once.
 - `resume RUN_ID --tools read` continues an `auto` run read-only; `resume --tools` may only narrow a level.
 - Don't edit the tree yourself while an in-place `auto` run is active on it. In a repository with submodules,
   give `--cwd` inside the submodule when the work happens there.
@@ -113,8 +122,8 @@ Copilot cannot drive its own run (`copilot-delegate approve` etc. are refused at
   message").
 - Put large inputs in files and name them; files outside `--cwd` need `--add-dir`.
 - Word security topics neutrally; Copilot's content filter can drop answers about attacks or exfiltration.
-- Work that needs your identities (publishing, pushing, commenting): at `read` the known remote writes are denied;
-  at `auto` the judge may approve one the brief names.
+- Work that needs your identities (publishing, pushing, commenting): the known outward actions come to you to approve
+  or deny at both levels; one hidden in a script is left to the judge.
 
 ## Reading the result
 

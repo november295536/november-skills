@@ -59,9 +59,10 @@ class SdkConversationEnv(SdkRunEnv):
         # The SDK's own session.options.update may come in between.
         after = [m for m in methods[methods.index("session.resume") + 1:methods.index("session.send")]
                  if m != "session.options.update"]
-        self.assertEqual(after, MODE_CALLS + ["session.usage.getMetrics"])  # the mode reset, then the baseline
+        # the mode reset, the judge's instructions again, then the baseline
+        self.assertEqual(after, MODE_CALLS + ["session.permissions.configure", "session.usage.getMetrics"])
         [set_mode] = self.params_of(run, "session.permissions.setMode")
-        self.assertEqual(set_mode["mode"], "assisted" if self.meta(run)["options"]["tools"] == "auto" else "manual")
+        self.assertEqual(set_mode["mode"], "assisted")
         self.assertEqual((run["resumed"], run["session_uuid"]), (True, sid))
         return p
 
@@ -236,18 +237,17 @@ class SdkResumes(SdkConversationEnv):
         self.assertEqual((code, r2["state"]), (0, "done"), r2)
         self.assert_resumed(r2, r1["session_uuid"], self.meta(r1)["home"])
         [mode] = [e["data"] for e in self.events(r2["run_dir"]) if e["type"] == cd.sdk_events.MODE]
-        self.assertEqual(mode, {"on": "resume", "restored": "allow-all", "cleared": True, "mode": "manual",
-                                "success": True, "reported": "manual"})
+        self.assertEqual(mode, {"on": "resume", "restored": "allow-all", "cleared": True, "mode": "assisted",
+                                "success": True, "reported": "assisted"})
         [create] = [e["data"] for e in self.events(r1["run_dir"]) if e["type"] == cd.sdk_events.MODE]
-        self.assertEqual(create, {"on": "create", "mode": "manual", "success": True})
+        self.assertEqual(create, {"on": "create", "mode": "assisted", "success": True})
 
     def test_mode_checks_on_resume(self):
         _, r1 = self.run_sdk("--tools", "read")
         _, a1 = self.run_sdk("--tools", "auto")
         cases = [({"clear_result": {"success": False}}, r1),
                  ({"set_mode_result": {"success": True, "mode": "allow-all"}}, r1),
-                 ({"set_mode_result": {"success": False, "mode": "manual"}}, r1),
-                 ({"get_mode": {"mode": "assisted"}}, r1),
+                 ({"get_mode": {"mode": "allow-all"}}, r1),
                  ({"set_mode_result": {"success": True, "mode": "allow-all"}}, a1)]
         for change, run in cases:
             with self.subTest(change):
@@ -265,7 +265,7 @@ class SdkResumes(SdkConversationEnv):
         self.assertEqual((code, out["kind"]), (3, "usage"), out)
         self.assertIn("may only narrow", out["error"])
         # Never sent: the runtime made the state directory but saved no conversation.
-        self.save_scenario(mode_result={"success": False, "mode": "manual"})
+        self.save_scenario(mode_result={"success": True, "mode": "allow-all"})
         _, never = self.run_sdk("--tools", "read")
         self.assertEqual(never["failure_reason"], "engine_mismatch")
         code, out = self.resume(never)

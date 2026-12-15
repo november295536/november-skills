@@ -33,12 +33,11 @@ class Options(Env):
         self.assertEqual((o["tools"], o["timeout"], o["isolate"], o["add_dirs"]), ("auto", 3600, False, [self.tmp]))
         self.assertEqual(cd.resolve_options(args(model="m", tools="read", cwd=self.tmp))["tools"], "read")
 
-    def test_runtime_env_is_clean(self):
+    def test_runtime_env_inherits_the_callers(self):
         os.environ.update(GH_TOKEN="secret", AWS_SECRET_ACCESS_KEY="secret", KEEP_ME="1", COPILOT_HOME="/real")
         env = cd.build_runtime_env("/home", "/tmpdir", run_id="r1")
-        self.assertNotIn("GH_TOKEN", env)
-        self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
-        self.assertNotIn("KEEP_ME", env)
+        self.assertEqual((env["GH_TOKEN"], env["AWS_SECRET_ACCESS_KEY"], env["KEEP_ME"]), ("secret", "secret", "1"))
+        self.assertNotIn("GH_TOKEN", cd.build_runtime_env("/home", "/tmpdir", account={"host": "h", "login": "l"}))
         self.assertEqual((env["COPILOT_HOME"], env["TMPDIR"], env["NODE_DISABLE_COMPILE_CACHE"], env[cd.RUN_MARKER]),
                          ("/home", "/tmpdir", "1", "r1"))
 

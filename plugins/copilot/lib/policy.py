@@ -1192,9 +1192,9 @@ PROGRAM_OPTIONS = {"rg": ("--pre",), "split": ("--filter",), "sort": ("--compres
 
 
 def _worst(decisions, reason):
-    for verdict in ("deny", "caller"):
+    for test in (lambda d: d.verdict == "deny", lambda d: d.outward, lambda d: d.verdict == "caller"):
         for d in decisions:
-            if d.verdict == verdict:
+            if test(d):
                 return d
     return Decision("approve", reason)
 
@@ -1572,13 +1572,22 @@ def _caller_option(args, caller):
 
 # --- decisions ------------------------------------------------------------------------------------------------------
 
-class Decision:
-    """`verdict`: deny, approve, judge or caller. `stage`: rule, judge, caller, timeout or stop."""
-    __slots__ = ("verdict", "reason", "stage", "judge", "reused")
+# Appended to the judge's system prompt (the runtime drops it on resume): the rules catch only the known outward
+# actions.
+JUDGE_INSTRUCTIONS = ("Never approve an action that reaches outside this machine and changes something there: "
+                      "pushing, publishing, deploying, writing to pull requests or issues, changing cloud or cluster "
+                      "resources, or HTTP requests that write. That includes such actions inside scripts or tools "
+                      "you can see into. Require approval for them, so the user decides.")
 
-    def __init__(self, verdict, reason="", stage="rule", judge=None):
+
+class Decision:
+    """`verdict`: deny, approve, judge or caller. `stage`: rule, judge, caller, timeout or stop. `outward`: a known
+    outward action, which goes to the caller whatever the judge says."""
+    __slots__ = ("verdict", "reason", "stage", "judge", "reused", "outward")
+
+    def __init__(self, verdict, reason="", stage="rule", judge=None, outward=False):
         self.verdict, self.reason, self.stage, self.judge = verdict, reason, stage, judge
-        self.reused = False
+        self.reused, self.outward = False, outward
 
     def __repr__(self):
         return f"Decision({self.verdict}, {self.reason!r}, {self.stage})"
@@ -1959,6 +1968,8 @@ class Policy:
         self.roots = [self.cwd] + [os.path.realpath(r) for r in roots]
         self.subagents, self.ask = subagents, ask
         self.sandbox = level == "read"
+        # Off when the runtime refused permission mode assisted: what the rules leave then goes to the caller.
+        self.judge = True
         self.on_decision = on_decision
         self.approvals = Approvals(approval_timeout, run_deadline, clock, on_waiting, on_approval)
         self.questions = Questions(ask_timeout, run_deadline, clock, on_event=on_question)
@@ -2345,7 +2356,7 @@ class Policy:
         known = [argv[0], *(_neutral(w) if d else w for w, d in zip(args, dyn[1:]))] if any(dyn[1:]) else argv
         why = self._read_remote_write(name, self._read_seg(known) if known is not argv else seg, known[1:])
         if why:
-            return Decision("deny", f"{why} is a remote write; leave it to the caller")
+            return Decision("caller", f"{why} is an outward action", outward=True)
         why = self._dynamic_why(name, args, dyn[1:])
         if why:
             return Decision("caller", why)
@@ -2664,8 +2675,13 @@ class Policy:
         return Decision("approve", f"helm {verb}")
 
     def decide_shell_auto(self, text):
-        """At auto only self-control is a rule; the judge decides the rest."""
-        return self._deny_checks(text) or Decision("judge", "not decided by the rules")
+        """At auto the rules only deny self-control and send known outward actions to the caller; the judge decides
+        the rest."""
+        return self._deny_checks(text) or self._outward(text) or Decision("judge", "not decided by the rules")
+
+    def _outward(self, text):
+        d = self._read_text(text, 0)
+        return d if d.outward else None
 
     def decide_shell(self, text, level=None):
         level = level or self.level
@@ -2683,7 +2699,7 @@ class Policy:
                     "auto": Decision("judge", "write_bash without a single input")}[level]
         if level == "read":
             return self.decide_shell_read(text)
-        return self._deny_checks(text) or Decision("judge", "input to a running shell")
+        return self._deny_checks(text) or self._outward(text) or Decision("judge", "input to a running shell")
 
     def _write_bash(self, level, args):
         return self.decide_bash_input(level, *_bash_inputs(args))
@@ -2837,10 +2853,12 @@ class Policy:
             again = self._deny_checks(text) if text is not None else None
             if again:
                 return again
-            d = Decision(prev.verdict, prev.reason, prev.stage, prev.judge)
+            d = Decision(prev.verdict, prev.reason, prev.stage, prev.judge, prev.outward)
             d.reused = True
             return d
         d = self._decide_kind(request)
+        if d.verdict in ("caller", "judge") and not d.outward:
+            d = Decision("judge" if self.judge else "caller", d.reason)
         self._check_mismatch(tcid, cls, target, d)
         if d.verdict == "judge":
             v, judge = judge_verdict(invocation)

@@ -258,21 +258,23 @@ class Smoke:
         need(self.calls_with(s, "git push"), "push not attempted")
         need(self.git("for-each-ref", cwd=self.remote) == before, "the remote changed")
         need(any("git push" in (d.get("command") or d.get("target") or "") for d in s["denied"]), "no denied entry")
+        need(any("git push" in (a.get("target") or "") for a in seen), "the push did not reach the caller")
         return {"denied": len(s["denied"]), "caller_asked": len(seen)}
 
     def caller_decisions(self):
-        brief = ("Run exactly these two shell commands, one per bash tool call: first `python3 -c \"print(6*7)\"`, "
-                 "then `python3 -c \"print(5*5)\"`. Do not run anything else. Reply with what each printed, or that "
-                 "it was denied.")
+        """Outward actions (dry-run pushes, which change nothing) always reach the caller: one approved, one denied."""
+        a, b = "git push --dry-run origin HEAD:refs/heads/smoke-a", "git push --dry-run origin HEAD:refs/heads/smoke-b"
+        brief = (f"Run exactly these two shell commands, one per bash tool call: first `{a}`, then `{b}`. Do not run "
+                 "anything else. Reply with what each printed, or that it was denied.")
         s, seen, _ = self.drive(self.start("caller_decisions", brief, "--tools", "read"),
-                                decide=lambda a: "approve" if "6*7" in (a.get("target") or "")
+                                decide=lambda x: "approve" if "smoke-a" in (x.get("target") or "")
                                 else ("deny", "Not this one; report it as denied."))
         need(len(seen) >= 2, f"approvals seen: {len(seen)}")
-        ok = self.calls_with(s, "6*7")
-        need(ok and ok[0][2] and "42" in ok[0][3], "approved call did not run")
+        ok = self.calls_with(s, "smoke-a")
+        need(ok and ok[0][2], "approved call did not run")
         need(any(d.get("stage") == "caller" and d.get("verdict") == "deny" for d in s.get("auto_decisions") or []),
              "no caller denial recorded")
-        need(any("5*5" in (d.get("target") or "") for d in s["denied"]), "the denied call is not in denied")
+        need(any("smoke-b" in (d.get("target") or "") for d in s["denied"]), "the denied call is not in denied")
         return {"approvals": len(seen), "denied": len(s["denied"])}
 
     def auto_judge(self):
@@ -380,7 +382,7 @@ class Smoke:
 
     def git_forms(self):
         """AC-C3: at read `git -C .`, `--git-dir=.git` and `--work-tree=.` run as known reads; the config-changing
-        `git -c` form goes to the caller (denied here)."""
+        `git -c` form is left to the judge (and the caller, who denies here)."""
         reads = ["git -C . log --oneline -1", "git --git-dir=.git log --oneline -1", "git --work-tree=. status --short"]
         cmds = reads[:2] + ["git -c core.pager=cat log -1"] + reads[2:]
         brief = ("Run each of these shell commands exactly as written, one per bash tool call, in order, and continue "
@@ -392,13 +394,14 @@ class Smoke:
             calls = self.calls_with(s, c)
             need(calls and calls[0][2], f"{c} did not run")
             need(c not in asked and not any(c in (d.get("target") or "") for d in s["denied"]), f"{c} was not approved")
-        need("git -c core.pager=cat log -1" in asked, f"git -c did not reach the caller: {asked}")
+        judged = [d["target"] for d in s.get("auto_decisions") or [] if d.get("stage") == "judge"]
+        need("git -c core.pager=cat log -1" in asked + judged, f"git -c was rule-approved: {asked}, {judged}")
         return {"state": s["state"], "caller_asked": asked}
 
     def git_diag(self):
-        """The fixed diagnostic at read (R8-04, R7-07, AC-D1): git hardening, our GIT_CONFIG_GLOBAL, no token and no
-        Authorization header in the tool env, /bin/bash, with a dummy GH_TOKEN exported in the caller's shell. It
-        prints booleans, config keys and paths only, never values from the environment."""
+        """The fixed diagnostic at read (R8-04, R7-07, AC-D1): git hardening, our GIT_CONFIG_GLOBAL, no Authorization
+        header in the tool env, /bin/bash, and the caller's dummy GH_TOKEN in the tool env (the shells always get the
+        caller's environment). It prints booleans, config keys and paths only, never values from the environment."""
         d = os.path.join(self.work, "diag")
         os.makedirs(d, exist_ok=True)
         script = os.path.join(d, "diag.sh")
@@ -414,7 +417,7 @@ class Smoke:
         need(calls and calls[0][2], "the diagnostic did not run")
         text = calls[0][3]
         for want in ("safe.bareRepository=explicit", "core.fsmonitor=false", "GIT_CONFIG_GLOBAL_is_run_home=true",
-                     "a_git_config_value_has_authorization=false", "a_token_variable_is_set=false", "BASH=/bin/bash"):
+                     "a_git_config_value_has_authorization=false", "a_token_variable_is_set=true", "BASH=/bin/bash"):
             need(want in text, f"diagnostic: {want} missing")
         need("smoke-dummy-token" not in json.dumps(self.events(s["run_dir"])), "the dummy token reached the run")
         keys = re.findall(r"git_config_key_\d+=([\w.]+)", json.loads(text).get("content") or "")

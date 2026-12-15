@@ -195,43 +195,53 @@ class Shim(SdkEnv):
 
 
 class RuntimeEnv(SdkEnv):
-    """AC-C9, G1, R5-03, R6-11, R6-16: the runtime's exact environment."""
+    """The runtime's environment: the caller's, without Copilot's own settings, with the run's values over it; with
+    `account` set, without the token variables."""
 
-    EXPECTED = ("HOME", "USER", "PATH", "LANG", "TERM", "TMPDIR", "COPILOT_HOME", "NODE_DISABLE_COMPILE_CACHE",
-                "AWS_PAGER", "GH_PAGER", "PAGER", "GH_PROMPT_DISABLED", "GH_NO_UPDATE_NOTIFIER", "COPILOT_BASH_PATH",
-                "COPILOT_DISABLE_LOGIN_SHELL_ENV", "COPILOT_RUNTIME_PROCESS_FILE_LOGGING")
+    FIXED = {"NODE_DISABLE_COMPILE_CACHE": "1", "AWS_PAGER": "", "GH_PAGER": "cat", "PAGER": "cat", "GIT_PAGER": "cat",
+             "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "COPILOT_BASH_PATH": "/bin/bash",
+             "COPILOT_DISABLE_LOGIN_SHELL_ENV": "1", "COPILOT_RUNTIME_PROCESS_FILE_LOGGING": "1"}
 
-    def test_exact_environment_through_models(self):
-        """Also with a C or empty locale, which makes a Python coerce LC_CTYPE (PEP 538) in the shim."""
+    def setUp(self):
+        super().setUp()
         self.install_engine()
         os.environ.update({name: "dummy" for name in TOKEN_VARS})
-        os.environ.update(AWS_SECRET_ACCESS_KEY="dummy", AWS_PROFILE="p", CDPATH="/", BASH_ENV="/x", ENV="/y",
-                          PYTHONPATH="/z", COPILOT_ALLOW_ALL="1", GITHUB_COPILOT_API_TOKEN="dummy",
-                          USER="someone-local", PATH=os.pathsep.join(["/usr/bin", "/bin", "relative/bin", ""]))
+        os.environ.update(AWS_SECRET_ACCESS_KEY="dummy", AWS_PROFILE="p", PAGER="less", COPILOT_ALLOW_ALL="1",
+                          GITHUB_COPILOT_API_TOKEN="dummy", USER="someone-local",
+                          PATH=os.pathsep.join(["/usr/bin", "/bin", "relative/bin", ""]))
+
+    def models_env(self):
+        if os.path.exists(self.runtime_record):
+            os.unlink(self.runtime_record)
+        code, out = self.cli("models", "--refresh")
+        self.assertEqual(code, cd.EXIT_OK, out)
+        return self.starts()[0]["env"]
+
+    def test_with_an_account_the_callers_environment_without_tokens(self):
+        """Also with a C or empty locale, which makes a Python coerce LC_CTYPE (PEP 538) in the shim."""
         os.environ.pop("LC_ALL", None)
         os.environ.pop("LC_CTYPE", None)
         for lang in ("C.UTF-8", "C", "", "POSIX"):
             with self.subTest(lang=lang):
-                if os.path.exists(self.runtime_record):
-                    os.unlink(self.runtime_record)
                 os.environ["LANG"] = lang
-                self.assertExactEnv(lang)
+                env = self.models_env()
+                self.assertFalse(set(env) & {*TOKEN_VARS, "COPILOT_ALLOW_ALL", "GITHUB_COPILOT_API_TOKEN"}, env)
+                self.assertEqual({k: env.get(k) for k in ("HOME", "USER", "LANG", "AWS_PROFILE",
+                                                          "AWS_SECRET_ACCESS_KEY")},
+                                 {"HOME": os.environ["HOME"], "USER": "someone-local", "LANG": lang,
+                                  "AWS_PROFILE": "p", "AWS_SECRET_ACCESS_KEY": "dummy"})
+                self.assertEqual({k: env.get(k) for k in self.FIXED}, self.FIXED)
+                self.assertEqual(env["COPILOT_HOME"], os.path.join(self.state, "models-home"))
+                self.assertEqual(env["PATH"], os.pathsep.join([os.path.join(cd.engine_setup.PLUGIN, "bin"),
+                                                               "/usr/bin", "/bin"]))
+                self.assertTrue(env["TMPDIR"].startswith(os.path.join(self.state, "sdk-calls") + os.sep))
+                self.assertFalse(os.path.exists(env["TMPDIR"]), "the call's directory is removed afterwards")
 
-    def assertExactEnv(self, lang):
-        code, out = self.cli("models", "--refresh")
-        self.assertEqual(code, cd.EXIT_OK, out)
-        env = self.starts()[0]["env"]
-        self.assertEqual(sorted(env), sorted(self.EXPECTED))
-        home = os.path.join(self.state, "models-home")
-        self.assertEqual({k: env[k] for k in self.EXPECTED if k not in ("TMPDIR",)}, {
-            "HOME": os.environ["HOME"], "USER": "someone-local",
-            "PATH": os.pathsep.join([os.path.join(cd.engine_setup.PLUGIN, "bin"), "/usr/bin", "/bin"]),
-            "LANG": lang, "TERM": "xterm", "COPILOT_HOME": home, "NODE_DISABLE_COMPILE_CACHE": "1",
-            "AWS_PAGER": "", "GH_PAGER": "cat", "PAGER": "cat", "GH_PROMPT_DISABLED": "1",
-            "GH_NO_UPDATE_NOTIFIER": "1", "COPILOT_BASH_PATH": "/bin/bash", "COPILOT_DISABLE_LOGIN_SHELL_ENV": "1",
-            "COPILOT_RUNTIME_PROCESS_FILE_LOGGING": "1"})
-        self.assertTrue(env["TMPDIR"].startswith(os.path.join(self.state, "sdk-calls") + os.sep))
-        self.assertFalse(os.path.exists(env["TMPDIR"]), "the call's directory is removed afterwards")
+    def test_without_an_account_the_tokens_are_inherited(self):
+        cd.write_json_atomic(cd.config_path(), {})
+        env = self.models_env()
+        self.assertEqual({k: env.get(k) for k in TOKEN_VARS}, {k: "dummy" for k in TOKEN_VARS})
+        self.assertNotIn("COPILOT_ALLOW_ALL", env)
 
 
 class BuildRuntimeEnv(Env):
@@ -249,15 +259,16 @@ class BuildRuntimeEnv(Env):
         self.assertEqual(env["PATH"].split(os.pathsep), [os.path.join(cd.engine_setup.PLUGIN, "bin"), "/usr/bin",
                                                          "/bin", os.path.join(self.tmp, "repo-other")])
 
-    def test_the_callers_values_never_replace_the_wrappers(self):
+    def test_the_callers_values_never_replace_the_runs(self):
         os.environ.update(COPILOT_HOME="/elsewhere", PAGER="less", COPILOT_BASH_PATH="/bin/zsh", AWS_PROFILE="p",
-                          NODE_DISABLE_COMPILE_CACHE="0", COPILOT_DELEGATE_RUN="forged")
+                          NODE_DISABLE_COMPILE_CACHE="0", COPILOT_DELEGATE_RUN="forged", GH_TOKEN="dummy")
         env = cd.build_runtime_env("/home-dir", "/tmp-dir")
-        self.assertEqual((env["COPILOT_HOME"], env["PAGER"], env["COPILOT_BASH_PATH"], env["NODE_DISABLE_COMPILE_CACHE"]),
-                         ("/home-dir", "cat", "/bin/bash", "1"))
-        self.assertNotIn("AWS_PROFILE", env)
+        keys = ("COPILOT_HOME", "PAGER", "COPILOT_BASH_PATH", "NODE_DISABLE_COMPILE_CACHE", "AWS_PROFILE", "GH_TOKEN")
+        self.assertEqual(tuple(env[k] for k in keys), ("/home-dir", "cat", "/bin/bash", "1", "p", "dummy"))
         self.assertNotIn("COPILOT_DELEGATE_RUN", env)
         self.assertEqual(cd.build_runtime_env("/h", "/t", run_id="r1")["COPILOT_DELEGATE_RUN"], "r1")
+        env = cd.build_runtime_env("/h", "/t", account={"host": "h", "login": "l"}, shell="/run/shell.sh")
+        self.assertEqual((env["COPILOT_BASH_PATH"], "GH_TOKEN" in env), ("/run/shell.sh", False))
 
     def test_a_token_in_the_built_environment_is_refused(self):
         for name in TOKEN_VARS:

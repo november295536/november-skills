@@ -196,7 +196,8 @@ class Env(unittest.TestCase):
         os.makedirs(os.path.join(run_dir, "tmp"))
         opts = cd.resolve_options(args)
         eng = cd.engine_setup.current()
-        engine = {"eng": eng, "info": cd.engine_setup.require_engine(eng), "account": cd.expected_account()}
+        engine = {"eng": eng, "info": cd.engine_setup.require_engine(eng), "account": cd.expected_account(),
+                  "subagents": cd.subagents_setting()}
         if opts["tools"] == "read":
             engine["read_paths"] = cd.effective_read_paths()
         cd.prepare_run(opts, "Do the task.", run_id, run_dir, time.time(), engine)

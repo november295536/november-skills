@@ -27,7 +27,7 @@ class SdkRunEnv(SdkEnv):
 
     def until_ended(self, out, limit=180):
         """`wait` returns at once while the run waits for the caller: poll until it has ended."""
-        deadline = time.monotonic() + limit
+        deadline, code = time.monotonic() + limit, 0
         while out.get("state") in cd.ACTIVE and time.monotonic() < deadline:
             time.sleep(0.2)
             code, out = self.cli("wait", out["run_id"], "5")
@@ -88,7 +88,7 @@ class SdkRuns(SdkRunEnv):
         code, s = self.run_sdk("--tools", "read", cwd=repo)
         self.assertEqual((code, s["state"]), (0, "done"), s)
         p = self.create_params()[0]
-        self.assertEqual(p["permissions"]["mode"], "manual")
+        self.assertEqual(p["permissions"]["mode"], "assisted")
         self.assertTrue(p["permissions"]["request"])
         sb = p["permissions"]["sandbox"]
         self.assertEqual({k: sb[k] for k in ("enabled", "allowBypass", "allowDevToolAccess",
@@ -137,20 +137,23 @@ class SdkRuns(SdkRunEnv):
         self.assertEqual(sent, ["Do the task."])
         self.assertEqual(s["disabled_tools"], ["skill"])
 
-    def test_runtime_env_is_cleared_and_hardened_at_read(self):
+    def test_runtime_env_at_read_has_no_token_and_the_runs_git(self):
+        # With `account` set (the tests' config): the runtime gets no token; the caller's GIT_* never apply at read.
         os.environ.update(GH_TOKEN="dummy-token-1", AWS_SECRET_ACCESS_KEY="dummy-secret-2", GIT_DIR="/elsewhere",
                           GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.extraHeader", GIT_CONFIG_VALUE_0="x")
         code, s = self.run_sdk("--tools", "read")
         self.assertEqual(code, 0, s)
         env = self.starts()[0]["env"]
-        for name in ("GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "GIT_DIR"):
+        for name in ("GH_TOKEN", "GIT_DIR"):
             self.assertNotIn(name, env)
+        self.assertEqual(env["AWS_SECRET_ACCESS_KEY"], "dummy-secret-2")
         self.assertNotIn("http.extraHeader", env.values())
         self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.path.join(self.meta(s)["home"], "gitconfig"))
         pairs = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))}
         self.assertEqual(pairs, dict(cd.sandbox_config.GIT_HARDENING))
         self.assertNotIn("diff.external", pairs)
-        self.assertEqual((env["COPILOT_BASH_PATH"], env["COPILOT_DISABLE_LOGIN_SHELL_ENV"]), ("/bin/bash", "1"))
+        self.assertEqual((env["COPILOT_BASH_PATH"], env["COPILOT_DISABLE_LOGIN_SHELL_ENV"]),
+                         (os.path.join(s["run_dir"], cd.SHELL_WRAPPER), "1"))
         self.assertEqual(env[cd.RUN_MARKER], s["run_id"])
         for root, _, files in os.walk(s["run_dir"]):
             for name in files:
@@ -351,8 +354,8 @@ class Decisions(SdkRunEnv):
 
     def test_known_read_runs_and_an_unanswered_undecided_call_is_denied_with_feedback(self):
         repo = self.repo()
-        self.save_scenario(turn=[self.tool("git log --oneline", "t1"), self.tool("curl https://example.com", "t2"),
-                                 {"message": "done"}])
+        self.save_scenario(judge=None, turn=[self.tool("git log --oneline", "t1"),
+                                             self.tool("curl https://example.com", "t2"), {"message": "done"}])
         code, s = self.until_ended(self.run_sdk("--tools", "read", cwd=repo)[1])
         self.assertEqual((code, s["state"]), (0, "done"), s)
         self.assertEqual(self.outcomes(), {"t1": "ran", "t2": "denied"})
@@ -368,14 +371,17 @@ class Decisions(SdkRunEnv):
         self.assertIn("t2", [d["tool_call_id"] for d in s["auto_decisions"] if d["verdict"] == "deny"])
         self.assertEqual([c["command"] for c in s["commands"]], ["git log --oneline", "curl https://example.com"])
 
-    def test_rule_denials_reach_neither_handler_nor_shell(self):
+    def test_outward_actions_wait_for_the_caller_whatever_the_judge_says(self):
         effect = os.path.join(self.tmp, "PUSHED")
-        self.save_scenario(turn=[self.tool("git push origin main", "t1", effect=effect),
-                                 self.tool("gh pr merge 1", "t2", auto=True, effect=effect), {"message": "done"}])
-        code, s = self.run_sdk("--tools", "read")
+        approve = {"status": "completed", "recommendation": "approve", "rationale": "fine"}
+        self.save_scenario(turn=[self.tool("git push origin main", "t1", effect=effect, assessment=approve),
+                                 self.tool("gh pr merge 1", "t2", auto=True, effect=effect, assessment=approve),
+                                 {"message": "done"}])
+        code, s = self.until_ended(self.run_sdk("--tools", "read")[1])
         self.assertEqual(self.outcomes(), {"t1": "denied", "t2": "denied"})
         self.assertFalse(os.path.exists(effect))
-        self.assertFalse([a for a in self.answers() if "permission" in a])
+        perms = [a for a in self.answers() if "permission" in a]
+        self.assertEqual({a["result"]["kind"] for a in perms}, {"reject"})
         self.assertEqual([d["target"] for d in s["denied"]], ["git push origin main", "gh pr merge 1"])
 
     def test_auto_approval_pair(self):
@@ -389,8 +395,8 @@ class Decisions(SdkRunEnv):
                 os.unlink(self.runtime_record)
             effects = os.path.join(self.tmp, f"effects-{auto}")
             os.makedirs(effects)
-            self.save_scenario(turn=[self.tool(c, t, auto=auto, effect=os.path.join(effects, t)) for c, t in calls]
-                               + [{"message": "done"}])
+            self.save_scenario(judge=None, turn=[self.tool(c, t, auto=auto, effect=os.path.join(effects, t))
+                                                 for c, t in calls] + [{"message": "done"}])
             code, s = self.until_ended(self.run_sdk("--tools", "read", cwd=repo)[1])
             self.assertEqual((code, s["state"]), (0, "done"), s)
             seen.append((self.outcomes(), sorted(os.listdir(effects))))

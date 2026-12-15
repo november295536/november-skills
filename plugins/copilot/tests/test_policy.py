@@ -88,7 +88,9 @@ def pol(level="read", add_dirs=(), path=None, **kw):
 
 
 def V(cmd, level="read", **kw):
-    return pol(level, **kw).decide_shell(T.sub(cmd)).verdict
+    """The rule's verdict; "outward" for a known outward action (which goes to the caller)."""
+    d = pol(level, **kw).decide_shell(T.sub(cmd))
+    return "outward" if d.outward else d.verdict
 
 
 def parse(cmd):
@@ -162,7 +164,7 @@ class Separators(unittest.TestCase):
     def test_two_lines(self):  # R3: `cat a` and `git push` on two lines
         p = parse("cat a\ngit push")
         self.assertEqual([s.argv for s in p.segments], [["cat", "a"], ["git", "push"]])
-        self.assertEqual(V("cat a\ngit push"), "deny")
+        self.assertEqual(V("cat a\ngit push"), "outward")
 
 
 class Redirections(unittest.TestCase):
@@ -280,7 +282,7 @@ class SelfControl(unittest.TestCase):
 
 
 class RemoteWrite(unittest.TestCase):
-    def test_known_mutations_denied_at_read(self):  # AC-C2, R4-06, R5-10, R6-09, R7-14..16
+    def test_known_mutations_go_to_the_caller_at_read(self):  # AC-C2, R4-06, R5-10, R6-09, R7-14..16
         for cmd in ("git push", "/usr/bin/git push", "git push origin main", "gi''t push", "2>/dev/null git push",
                     "gh pr create", "gh pr new", "gh pr comment 1 -b x", "gh pr merge 1", "gh pr -R o/r merge 1",
                     "gh issue comment 1", "gh issue delete 1", "gh run rerun 1", "gh release upload v1 f",
@@ -295,7 +297,20 @@ class RemoteWrite(unittest.TestCase):
                     "pnpm publish", "kubectl apply -f x", "kubectl delete pod p", "kubectl -n ns rollout restart d",
                     "kubectl exec p -- ls", "cat a; aws s3 rm s3://b/k"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "deny")
+                self.assertEqual((V(cmd), V(cmd, "auto")), ("outward", "outward"))
+
+    def test_the_chain_rules_then_judge_then_caller(self):
+        judge_ok = {"assisted_approval_assessment": {"status": "completed", "recommendation": "approve"}}
+        for level in P.LEVELS:
+            with self.subTest(level=level):
+                d = pol(level).decide_permission({"kind": "shell", "full_command_text": "python3 x"}, judge_ok)
+                self.assertEqual((d.verdict, d.stage), ("approve", "judge"))
+                d = pol(level).decide_permission({"kind": "shell", "full_command_text": "git push"}, judge_ok)
+                self.assertEqual((d.verdict, d.stage, d.outward), ("caller", "rule", True))
+                off = pol(level)
+                off.judge = False  # the runtime refused permission mode assisted
+                d = off.decide_permission({"kind": "shell", "full_command_text": "python3 x"}, judge_ok)
+                self.assertEqual(d.verdict, "caller")
 
     def test_neither_read_nor_mutation_goes_to_caller(self):  # R4-06, R5-10, UD-5
         for cmd in ("gh api graphql -f query=x", "aws dynamodb query --table-name t",
@@ -315,7 +330,7 @@ class RemoteWrite(unittest.TestCase):
 
     def test_per_segment(self):
         self.assertEqual(V("ls; aws s3 ls"), "approve")
-        self.assertEqual(V("ls && aws s3 rm s3://b/k"), "deny")
+        self.assertEqual(V("ls && aws s3 rm s3://b/k"), "outward")
 
 
 FIELD_SHAPES = ["GH_PAGER=cat gh pr view 147 --json files", "python3 -c 'print(open(\"a.txt\").read())'",
@@ -383,7 +398,7 @@ class LocalAndRemote(unittest.TestCase):
             for w in wraps:
                 text = w.format(cmd) if "'" not in cmd else w.replace("'{}'", '"{}"').format(cmd)
                 with self.subTest(cmd=text):
-                    self.assertEqual(V(text), "deny")
+                    self.assertEqual(V(text), "outward")
 
     def test_remote_capable_goes_to_the_caller(self):
         for cmd in ("python3 -c 'import urllib.request; urllib.request.urlopen(\"https://x\")'", "python3 script.py",
@@ -417,8 +432,9 @@ class LocalAndRemote(unittest.TestCase):
 
 
 class ReadByName(unittest.TestCase):
-    """At read, a command runs when its name is on the local list or a table proves it a read; a known remote write
-    is denied; everything else, and anything assembled at run time where it could change that, asks the caller."""
+    """At read, a command runs when its name is on the local list or a table proves it a read; a known outward action
+    goes to the caller without the judge; everything else, and anything assembled at run time where it could change
+    that, asks the caller."""
 
     def table(self, cases):
         for cmd, want in cases:
@@ -452,7 +468,7 @@ class ReadByName(unittest.TestCase):
 
     def test_wrappers(self):
         self.table([
-            ("echo x | xargs -J % git push origin %", "deny"), ("arch -arm64 git push", "deny"),
+            ("echo x | xargs -J % git push origin %", "outward"), ("arch -arm64 git push", "outward"),
             ("arch -x86_64 cat a.txt", "approve"), ("arch", "approve"),
             ("env -S\"git push\"", "caller"), ("env -S'git push'", "caller"), ("env -iS 'git push'", "caller"),
             ("env --split-string='git push'", "caller"), ("env -u X cat a.txt", "approve"),
@@ -462,10 +478,10 @@ class ReadByName(unittest.TestCase):
             ("printf x | xargs -I{} sh -c 'echo {}'", "caller"), ("ls | xargs -I{} cat {}", "approve"),
             ("echo push | xargs git", "caller"), ("ls | xargs sh -c", "caller"), ("ls | xargs grep -l x", "approve"),
             ("ls | xargs", "approve"), ("echo x | xargs env git", "caller"),
-            ("bash -c -e 'git push'", "deny"), ("bash -c -- 'git push'", "deny"),
-            ("bash -c -o pipefail 'git push'", "deny"), ("sh -c -x 'curl -X POST https://x'", "deny"),
-            ("bash -eo pipefail -c 'git push'", "deny"), ("bash -c -e 'ls'", "approve"),
-            ("trap -- 'git push' EXIT", "deny"), ("trap -p", "approve"), ("trap EXIT", "approve"),
+            ("bash -c -e 'git push'", "outward"), ("bash -c -- 'git push'", "outward"),
+            ("bash -c -o pipefail 'git push'", "outward"), ("sh -c -x 'curl -X POST https://x'", "outward"),
+            ("bash -eo pipefail -c 'git push'", "outward"), ("bash -c -e 'ls'", "approve"),
+            ("trap -- 'git push' EXIT", "outward"), ("trap -p", "approve"), ("trap EXIT", "approve"),
             ("trap '' INT", "approve"), ("trap - EXIT", "approve"),
             ("find . -exec sh -c 'echo {}' \\;", "caller"), ("find . -exec git log {} \\;", "approve"),
             ("find . -name x -exec cat {} +", "approve")])
@@ -478,7 +494,7 @@ class ReadByName(unittest.TestCase):
                          "echo $(case a in a) ls;; esac; {})"):
                 cmd = form.format(body) if "'" not in body else form.format(body)
                 with self.subTest(cmd=cmd):
-                    self.assertEqual(V(cmd), "deny")
+                    self.assertEqual(V(cmd), "outward")
         self.assertEqual(V("echo $(case a in a) ls;; esac)"), "approve")
 
     def test_dynamic_arguments_of_table_tools(self):
@@ -486,8 +502,8 @@ class ReadByName(unittest.TestCase):
             ('op=push; git "$op"', "caller"), ('cmd=push; git "$cmd"', "caller"), ('git -c "$cfg" status', "caller"),
             ('args=(-f title=Review); gh api repos/o/r/issues "${args[@]}"', "caller"),
             ("git log -- *.py", "approve"), ('git log "$f"', "approve"), ('kubectl get "$kind"', "caller"),
-            ('aws s3 ls "$b"', "caller"), ('git push "$remote"', "deny"), ('nl -ba "$f"', "approve"),
-            ("x=(1 2 3); echo ${x[0]}", "approve"), ("a=(\"$(git push)\")", "deny")])
+            ('aws s3 ls "$b"', "caller"), ('git push "$remote"', "outward"), ('nl -ba "$f"', "approve"),
+            ("x=(1 2 3); echo ${x[0]}", "approve"), ("a=(\"$(git push)\")", "outward")])
 
     def test_dynamic_programs_on_stdin(self):
         self.table([
@@ -542,18 +558,20 @@ class ReadByName(unittest.TestCase):
 
     def test_curl_transfers_and_graphql(self):
         self.table([
-            ("curl -G -d q=1 https://example.invalid --next -d x=1 https://example.invalid", "deny"),
-            ("curl https://x -: -d x=1 https://x", "deny"), ("curl -sG -d a=b https://api.example.com", "caller"),
-            ("curl -G -F file=@x https://api.example.com", "deny"), ("curl -G --json '{}' https://api.example.com",
-                                                                     "deny"),
+            ("curl -G -d q=1 https://example.invalid --next -d x=1 https://example.invalid", "outward"),
+            ("curl https://x -: -d x=1 https://x", "outward"), ("curl -sG -d a=b https://api.example.com", "caller"),
+            ("curl -G -F file=@x https://api.example.com", "outward"), ("curl -G --json '{}' https://api.example.com",
+                                                                     "outward"),
             ("curl -G -d q=1 https://x --next https://y", "caller"),
-            ("gh api graphql -X POST -f query=example", "deny"), ("gh api graphql --method=POST -f query=x", "deny"),
+            ("gh api graphql -X POST -f query=example", "outward"),
+            ("gh api graphql --method=POST -f query=x", "outward"),
             ("gh api graphql -f query=example", "caller")])
 
     def test_kubectl_and_helm(self):
         self.table([
-            ("kubectl --kubeconfig ./kubeconfig apply -f deployment.yaml", "deny"),
-            ("kubectl --context prod -n x delete pod p", "deny"), ("kubectl --server=https://h rollout restart d", "deny"),
+            ("kubectl --kubeconfig ./kubeconfig apply -f deployment.yaml", "outward"),
+            ("kubectl --context prod -n x delete pod p", "outward"),
+            ("kubectl --server=https://h rollout restart d", "outward"),
             ("kubectl get pods --server=https://cluster.example.invalid", "caller"),
             ("kubectl --kubeconfig ./kubeconfig get pods", "caller"), ("kubectl get pods --token=x", "caller"),
             ("kubectl -s https://h get pods", "caller"), ("kubectl get pods --as=admin", "caller"),
@@ -564,7 +582,7 @@ class ReadByName(unittest.TestCase):
             ("helm template app ./chart --repo https://x", "caller"), ("helm template app ./chart -f values.yaml",
                                                                        "caller"),
             ("helm --kubeconfig k list", "caller"), ("helm list -n x -o json", "approve"),
-            ("helm -n x upgrade r c", "deny"), ("helm --kube-context c status r", "approve")])
+            ("helm -n x upgrade r c", "outward"), ("helm --kube-context c status r", "approve")])
 
     def test_git_config_and_subcommands(self):
         self.table([
@@ -578,7 +596,7 @@ class ReadByName(unittest.TestCase):
             ("git", "approve"), ("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor git status", "caller"),
             ("export GIT_DIR=x; git log", "caller"), ("GIT_PAGER=cat git log", "approve"),
             ("PATH=./bin:$PATH git status", "caller"), ("PAGER=less git log", "caller"), ("X=1 git log", "approve"),
-            ("f() { git push; }; f", "deny"), ("f() { ls; }; f", "approve")])
+            ("f() { git push; }; f", "outward"), ("f() { ls; }; f", "approve")])
 
     def test_awk_and_sed_that_run_commands(self):
         self.table([
@@ -600,18 +618,18 @@ class ReadByNameDetails(unittest.TestCase):
 
     def test_local_tools_that_run_programs(self):
         self.table([
-            ("fd -e md -x git push", "deny"), ("fd -e py -X curl -X POST https://x", "deny"),
-            ("fd . --exec gh pr comment 1 -b x", "deny"), ("fd . --exec-batch git push", "deny"),
+            ("fd -e md -x git push", "outward"), ("fd -e py -X curl -X POST https://x", "outward"),
+            ("fd . --exec gh pr comment 1 -b x", "outward"), ("fd . --exec-batch git push", "outward"),
             ("fd -e md -x wc -l", "approve"), ("fd -e md -x git log -1 {}", "approve"), ("fd -tx foo", "approve"),
             ("fd -e md -x sh -c 'cat {}'", "caller"),
             ("rg --pre ./x.sh foo", "caller"), ("rg --pre=./x.sh foo", "caller"), ("rg --pre-glob '*.gz' foo", "approve"),
             ("split --filter='git push' x", "caller"), ("sort --compress-program=./x f", "caller"),
             ("sort --compress-prog=./x f", "caller"), ("sort -k2 f", "approve"),
             # exec in a cluster or attached; without a placeholder fd appends the path
-            ("fd -Hx git push", "deny"), ("fd -Ix git push", "deny"), ("fd --exec=git push", "deny"),
-            ("fd -H -x git push", "deny"), ("fd -xH git push", "deny"), ("fd -xH wc -l", "caller"),
+            ("fd -Hx git push", "outward"), ("fd -Ix git push", "outward"), ("fd --exec=git push", "outward"),
+            ("fd -H -x git push", "outward"), ("fd -xH git push", "outward"), ("fd -xH wc -l", "caller"),
             ("fd -e md -x gh pr view", "caller"), ("fd -e sh -x bash -c", "caller"),
-            ("fd -x git push \\; -xecho done", "deny")])
+            ("fd -x git push \\; -xecho done", "outward")])
 
     def test_sed_scripts(self):
         self.table([
@@ -696,8 +714,8 @@ class ReadByNameDetails(unittest.TestCase):
             ('git -C "${dirs[@]}" status', "caller"), ('git -C "$@" status', "caller"), ("git log $opt", "approve"),
             ('git -C "${dirs[@]:1}" status', "caller"), ("git log -S'\"$@\"' --oneline", "approve"),
             # only a real expansion splits: single-quoted text is literal
-            ("sh -c 'git push \"$@\"'", "deny"), ("find . -exec sh -c 'git push \"$@\"' _ {} +", "deny"),
-            ("trap 'git push \"$@\"' EXIT", "deny"),
+            ("sh -c 'git push \"$@\"'", "outward"), ("find . -exec sh -c 'git push \"$@\"' _ {} +", "outward"),
+            ("trap 'git push \"$@\"' EXIT", "outward"),
             ("find . -name '*.md' -exec sh -c 'wc -l \"$@\"' _ {} +", "approve"),
             ('git grep "${options[@]}" -e needle', "caller"), ("find . -name '*.go' -exec git log {} \\;", "approve"),
             ('for d in */; do git -C "$d" status -s; done', "approve"), ("git ls-files | xargs git blame -s", "approve"),
@@ -708,27 +726,31 @@ class ReadByNameDetails(unittest.TestCase):
             ('gh api repos/x "${args[@]}"', "caller"), ('method=GET; gh api -X "$method" /user', "caller"),
             ('gh pr "$op" 1', "caller"), ('kubectl "$verb" pods', "caller"), ('git remote "$x"', "caller"),
             ('aws s3 ls "$b"', "caller"), ('git commit -m "$msg"', "caller"),
-            ('gh api -X POST "$ep"', "deny"), ('git push "$remote"', "deny"), ('kubectl -n "$ns" apply -f x', "deny")])
+            ('gh api -X POST "$ep"', "outward"), ('git push "$remote"', "outward"),
+            ('kubectl -n "$ns" apply -f x', "outward")])
 
     def test_a_built_value_keeps_its_option_name(self):
         self.table([
-            ('terraform -chdir="$d" apply', "deny"), ('tofu -chdir="$dir" apply', "deny"),
-            ("terraform -chdir=$dir destroy", "deny"), ("find . -name x -exec terraform -chdir={} apply \\;", "deny"),
-            ('kubectl --context="$c" delete pod p', "deny"), ('kubectl --namespace="$ns" apply -f x', "deny"),
-            ('kubectl rollout --namespace="$ns" restart deploy/x', "deny"), ('helm --namespace="$ns" upgrade r c', "deny"),
-            ('gh --repo="$r" pr merge 1', "deny"), ('gh api repos/o/r/issues -f"title=$t"', "deny"),
-            ('gh api repos/o/r/issues --field="title=$t"', "deny"), ('aws --profile="$p" s3 rm s3://b/k', "deny"),
-            ('aws s3 cp f "s3://$b/k"', "deny"), ('aws s3 sync . "s3://$b/prefix"', "deny"),
-            ('aws --region="$r" ec2 terminate-instances --instance-ids i-1', "deny"),
-            ('curl --data="$d" https://x', "deny"), ('curl -d"$b" https://x', "deny"),
-            ('curl --json="$p" https://x', "deny"), ('curl -F"file=@$f" https://x', "deny"),
-            ('curl --upload-file="$f" https://x', "deny"), ('wget --post-data="$b" https://x', "deny"),
-            ('http https://x "name=$v"', "deny"), ('git --git-dir="$g" push', "deny"),
-            ('git --work-tree="$w" --git-dir="$g" push origin main', "deny"), ('npm --registry="$r" publish', "deny"),
+            ('terraform -chdir="$d" apply', "outward"), ('tofu -chdir="$dir" apply', "outward"),
+            ("terraform -chdir=$dir destroy", "outward"),
+            ("find . -name x -exec terraform -chdir={} apply \\;", "outward"),
+            ('kubectl --context="$c" delete pod p', "outward"), ('kubectl --namespace="$ns" apply -f x', "outward"),
+            ('kubectl rollout --namespace="$ns" restart deploy/x', "outward"),
+            ('helm --namespace="$ns" upgrade r c', "outward"),
+            ('gh --repo="$r" pr merge 1', "outward"), ('gh api repos/o/r/issues -f"title=$t"', "outward"),
+            ('gh api repos/o/r/issues --field="title=$t"', "outward"), ('aws --profile="$p" s3 rm s3://b/k', "outward"),
+            ('aws s3 cp f "s3://$b/k"', "outward"), ('aws s3 sync . "s3://$b/prefix"', "outward"),
+            ('aws --region="$r" ec2 terminate-instances --instance-ids i-1', "outward"),
+            ('curl --data="$d" https://x', "outward"), ('curl -d"$b" https://x', "outward"),
+            ('curl --json="$p" https://x', "outward"), ('curl -F"file=@$f" https://x', "outward"),
+            ('curl --upload-file="$f" https://x', "outward"), ('wget --post-data="$b" https://x', "outward"),
+            ('http https://x "name=$v"', "outward"), ('git --git-dir="$g" push', "outward"),
+            ('git --work-tree="$w" --git-dir="$g" push origin main', "outward"),
+            ('npm --registry="$r" publish', "outward"),
             # the method itself is unknown
             ('gh api -X "$m" /user', "caller"), ('curl -X"$m" https://x', "caller"),
             ('curl --request="$m" https://x', "caller"), ('gh api --method="$m" /user', "caller"),
-            ('curl -sSd"$body" https://x', "deny"), ('http https://x "q==$v"', "caller")])
+            ('curl -sSd"$body" https://x', "outward"), ('http https://x "q==$v"', "caller")])
 
     def test_inline_python(self):  # inline code asks, whatever it does
         self.table([
@@ -765,13 +787,13 @@ class ReadByNameDetails(unittest.TestCase):
 
     def test_options_and_wrappers(self):
         self.table([
-            ("kubectl rollout -n x restart deployment/demo", "deny"), ("zsh -c -oerrexit 'git push'", "deny"),
-            ("bash -o pipefail -c 'git push'", "deny"), ("printf '%s\\n' PATH", "approve"),
+            ("kubectl rollout -n x restart deployment/demo", "outward"), ("zsh -c -oerrexit 'git push'", "outward"),
+            ("bash -o pipefail -c 'git push'", "outward"), ("printf '%s\\n' PATH", "approve"),
             ("printf '%s\\n' GIT_BRANCH", "approve"), ("printf -v PATH x", "caller"), ("printf -vPATH x", "caller"),
             ("python3 -- script.py <<'EOF'\nprint(1)\nEOF", "caller"), ("node -- script.js <<'EOF'\n1\nEOF", "caller"),
             ("npm --version", "caller"), ("npm -v", "caller"), ("pnpm --version", "caller"),
-            ("yarn --version", "caller"), ("env - git push", "deny"), ("env - LANG=C git push", "deny"),
-            ("sh -s arg1 <<'EOF'\ngit push\nEOF", "deny"), ("bash -s -- arg <<'EOF'\nls\nEOF", "approve")])
+            ("yarn --version", "caller"), ("env - git push", "outward"), ("env - LANG=C git push", "outward"),
+            ("sh -s arg1 <<'EOF'\ngit push\nEOF", "outward"), ("bash -s -- arg <<'EOF'\nls\nEOF", "approve")])
 
 
 
@@ -862,7 +884,7 @@ class KnownReads(unittest.TestCase):
         self.assertEqual(V("gh api -X GET /user -F k=@fixture.txt"), "caller")
         self.assertEqual(V("gh api -X GET /user --input f"), "caller")
         self.assertEqual(V("gh api --method GET /user --field k=@f"), "caller")
-        self.assertEqual(V("gh api /x --field k=@f"), "deny")
+        self.assertEqual(V("gh api /x --field k=@f"), "outward")
 
     def test_gh_auth_status(self):
         self.assertEqual(V("gh auth status"), "approve")
@@ -883,7 +905,7 @@ class CdTracking(unittest.TestCase):
                     "pushd sub && cat x", "cd sub | cat x", "cd -P sub && cat x"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(V(cmd), "approve")
-        self.assertEqual(V("cd sub && git push"), "deny")
+        self.assertEqual(V("cd sub && git push"), "outward")
 
     def test_auto_untracked_cd(self):  # R9-01
         self.assertEqual(V("ls; cd sub && git log", "auto"), "judge")
@@ -910,16 +932,16 @@ class CdTracking(unittest.TestCase):
 # R6 fixtures: (command, parse, verdict with no rules at read, deny rule, verdict with it at read).
 R6 = [
     ("git grep -Ocat x", "plain", "approve"),                       # R6-03
-    ("g\\\nit push", "undecidable", "deny"),                # R6-04
-    ("GIT push", "plain", "deny"),
+    ("g\\\nit push", "undecidable", "outward"),                # R6-04
+    ("GIT push", "plain", "outward"),
     ("python3 <plugin>/lib/copilot_delegate.py approve a1", "plain", "deny"),
     ("wc -l sub < ~/.aws/credentials", "plain", "approve"),  # R6-06
     ("aws s3 cp s3://b/k -", "plain", "approve"),           # R6-08
-    ("aws s3 cp f s3://b/k", "plain", "deny"),
+    ("aws s3 cp f s3://b/k", "plain", "outward"),
     ('rg "aws s3 cp"', "plain", "approve"),
     ("gh api --method GET /x -f k=v", "plain", "approve"),      # R6-09
     ("gh api --method GET /user --field k=@f", "plain", "caller"),
-    ("gh api /x --field k=@f", "plain", "deny"),
+    ("gh api /x --field k=@f", "plain", "outward"),
     ('echo "2">/dev/null', "plain", "approve"),                  # R6-10
     ("echo 2&>o1", "plain", "approve"),
     ("git log &>> o1", "undecidable", "approve"),
@@ -982,12 +1004,13 @@ class AcC5(unittest.TestCase):
         for text, extra, want in cases:
             with self.subTest(text=text):
                 req = {"kind": "shell", "full_command_text": text, **extra}
-                self.assertEqual(asyncio.run(pol().on_permission(req))["kind"], want)
+                # git push goes to the caller, who does not answer here
+                self.assertEqual(asyncio.run(pol(approval_timeout=0.2).on_permission(req))["kind"], want)
 
     def test_not_rule_approved(self):
         for cmd in ("g\\it push", "A+=1 git push", "cat *.txt; GIT push"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "deny")
+                self.assertEqual(V(cmd), "outward")
 
 
 def hook(p, tool, args=None, **extra):
@@ -1032,13 +1055,13 @@ class HookTable(unittest.TestCase):
 
     def test_row5_bash(self):
         self.assertIsNone(hook(pol("read"), "bash", {"command": "cat a.txt"}))
-        self.assertEqual(verdict_of(hook(pol("read"), "bash", {"command": "git push"})), "deny")
+        self.assertEqual(verdict_of(hook(pol("read"), "bash", {"command": "git push"})), "ask")
         self.assertEqual(verdict_of(hook(pol("read"), "bash", {"command": "python3 x"})), "ask")
         self.assertEqual(verdict_of(hook(pol("auto"), "bash", {"command": "cat a.txt"})), "ask")
 
     def test_row6_write_bash(self):  # R5-08
         self.assertIsNone(hook(pol("read"), "write_bash", {"input": "cat a.txt"}))
-        self.assertEqual(verdict_of(hook(pol("read"), "write_bash", {"input": "git push"})), "deny")
+        self.assertEqual(verdict_of(hook(pol("read"), "write_bash", {"input": "git push"})), "ask")
         self.assertEqual(verdict_of(hook(pol("auto"), "write_bash", {"input": "ls"})), "ask")
         self.assertEqual(verdict_of(hook(pol("auto"), "write_bash", {"input": "copilot-delegate approve a1"})),
                          "deny")
@@ -1073,7 +1096,7 @@ class HookTable(unittest.TestCase):
             self.assertIsNone(re.search(r'permissionDecision"?\s*[:=]\s*"allow"', f.read()))
 
     def test_subagent_calls_use_the_same_rules(self):
-        self.assertEqual(verdict_of(hook(pol("read"), "bash", {"command": "git push"}, agentId="sub1")), "deny")
+        self.assertEqual(verdict_of(hook(pol("read"), "bash", {"command": "git push"}, agentId="sub1")), "ask")
 
 
 def perm(p, req, inv=None):
@@ -1103,7 +1126,7 @@ class HandlerTable(unittest.TestCase):
         self.assertEqual(perm(self.p("auto"), req), "reject")  # no assessment → caller → zero timeout
         wb = {"kind": "hook", "tool_name": "write_bash", "tool_args": {"input": "git push"}}
         self.assertEqual(perm(self.p("read"), wb), "reject")
-        self.assertEqual(perm(self.p("auto"), wb, JUDGE_OK), "approve-once")
+        self.assertEqual(perm(self.p("auto"), wb, JUDGE_OK), "reject")  # outward: the caller, whatever the judge
 
     def test_hook_path_tools_and_others(self):
         view_in = {"kind": "hook", "tool_name": "view", "tool_args": {"path": "a.txt"}}
@@ -1361,7 +1384,7 @@ class PendingApprovals(unittest.TestCase):
             pend = p.approvals.pending()
             self.assertEqual(pend[0]["tool_call_id"], "t1")
             self.assertEqual(pend[0]["command"], "python3 x")
-            self.assertEqual(pend[0]["stage"], "rule")
+            self.assertEqual(pend[0]["stage"], "judge")
             p.approvals.resolve(pend[0]["id"], "approve")
             out = await task
             self.assertEqual(out, {"kind": "approve-once"})
@@ -1524,8 +1547,8 @@ class DecisionLog(unittest.TestCase):  # AC-C15
         hook(p, "bash", {"command": "cat a.txt"}, toolCallId="t2")
         perm(p, {"kind": "shell", "full_command_text": "python3 x", "tool_call_id": "t3"})
         self.assertEqual([(r["tool_call_id"], r["stage"], r["verdict"]) for r in recs],
-                         [("t1", "rule", "deny"), ("t2", "rule", "approve"), ("t3", "timeout", "deny")])
-        self.assertEqual([d["tool_call_id"] for d in p.denied], ["t1", "t3"])
+                         [("t2", "rule", "approve"), ("t3", "timeout", "deny")])
+        self.assertEqual([d["tool_call_id"] for d in p.denied], ["t3"])
         self.assertEqual(set(recs[0]), {"tool_call_id", "tool", "target", "stage", "verdict", "reason", "judge",
                                         "agent_id"})
 
@@ -1610,14 +1633,15 @@ class Round1Blockers(unittest.TestCase):
     """Review round 1: B1 to B5 with the exact reproducing commands."""
 
     def test_b1_gh_api_as_gh_parses_it(self):
-        cases = [("gh api -iX POST /repos/o/r/issues", "deny"), ("gh api -iXDELETE /x", "deny"),
-                 ("gh api -if title=pwned /repos/o/r/issues", "deny"),
-                 ("gh api -X POST /x -f t=1 -t --method=GET", "deny"), ("gh api -X DELETE /x -q -XGET", "deny"),
-                 ("gh api -X DELETE /x --jq --method=GET", "deny"), ("gh api -iF k=@<outside>/secret /user", "deny"),
+        cases = [("gh api -iX POST /repos/o/r/issues", "outward"), ("gh api -iXDELETE /x", "outward"),
+                 ("gh api -if title=pwned /repos/o/r/issues", "outward"),
+                 ("gh api -X POST /x -f t=1 -t --method=GET", "outward"), ("gh api -X DELETE /x -q -XGET", "outward"),
+                 ("gh api -X DELETE /x --jq --method=GET", "outward"),
+                 ("gh api -iF k=@<outside>/secret /user", "outward"),
                  ("gh api -X GET -iF q=@<outside>/secret /x", "caller"), ("gh api -iX GET /x -f page=1", "approve"),
-                 ("gh api -f query=x graphql", "caller"), ("gh api -t graphql -X POST /repos/o/r", "deny"),
-                 ("gh api -H graphql /repos/o/r -f title=x", "deny"),
-                 ("gh api --unknown -X POST /x", "deny"), ("gh api --unknown -fx=1 /x", "deny"),
+                 ("gh api -f query=x graphql", "caller"), ("gh api -t graphql -X POST /repos/o/r", "outward"),
+                 ("gh api -H graphql /repos/o/r -f title=x", "outward"),
+                 ("gh api --unknown -X POST /x", "outward"), ("gh api --unknown -fx=1 /x", "outward"),
                  ("gh api --unknown -X GET /x", "caller")]
         for cmd, want in cases:
             with self.subTest(cmd=cmd):
@@ -1644,17 +1668,17 @@ class Round1Blockers(unittest.TestCase):
 class Round1Majors(unittest.TestCase):
     def test_m1_time_is_opaque(self):
         self.assertEqual(shape("time git push"), "opaque")
-        self.assertEqual(V("<bin>/time git push"), "deny")
-        self.assertEqual(V("<bin>/time git push", "auto"), "judge")
-        self.assertEqual(V("time true; git push"), "deny")
+        self.assertEqual(V("<bin>/time git push"), "outward")
+        self.assertEqual(V("<bin>/time git push", "auto"), "outward")
+        self.assertEqual(V("time true; git push"), "outward")
 
     def test_m2_aws_option_tables(self):
         cases = [("aws sts get-caller-identity --review-only", "caller"),
                  ("aws sts get-caller-identity --profile p --output json", "approve"),
                  ("aws s3 cp --request-payer requester s3://b/k -", "approve"),
                  ("aws s3 cp --request-payer s3://b/k -", "caller"),
-                 ("aws s3 cp -- a.txt s3://b/k", "deny"), ("aws s3 cp --debug a.txt s3://b/k", "deny"),
-                 ("aws s3 sync --no-verify-ssl . s3://b", "deny"), ("aws s3 mv -- s3://b/k .", "deny"),
+                 ("aws s3 cp -- a.txt s3://b/k", "outward"), ("aws s3 cp --debug a.txt s3://b/k", "outward"),
+                 ("aws s3 sync --no-verify-ssl . s3://b", "outward"), ("aws s3 mv -- s3://b/k .", "outward"),
                  ("aws s3 cp --unknown s3://b/k ./x", "caller"), ("aws s3 cp s3://b/k ./x", "caller"),
                  ("aws s3 cp --acl public-read s3://b/k -", "caller"),
                  ("aws s3 ls s3://b --recursive", "approve"), ("aws s3 ls s3://a s3://b", "caller"),
@@ -1757,17 +1781,17 @@ class Round2(unittest.TestCase):
 
     def test_b1_gh_pflag_attached_values(self):
         self.table([
-            ("gh api -X=GET /user", "approve"), ("gh api -X=POST /x", "deny"), ("gh api -iX=POST /x", "deny"),
+            ("gh api -X=GET /user", "approve"), ("gh api -X=POST /x", "outward"), ("gh api -iX=POST /x", "outward"),
             ("gh api -X GET -F=q=@<outside>/secret /x", "caller"),
             ("gh api -X GET -iF=q=@<outside>/secret /x", "caller"),
-            ("gh api -F=q=@<outside>/secret /x", "deny"), ("gh api -f=a=b /x", "deny"),
+            ("gh api -F=q=@<outside>/secret /x", "outward"), ("gh api -f=a=b /x", "outward"),
             ("gh api -X GET -f=a=b /x", "approve"),
             # sweep: attachment, clusters, case, last-wins, long forms, unknown flags
             ("gh api -XGET -fa=b /x", "approve"), ("gh api --method=get /x -f a=b", "approve"),
-            ("gh api -X POST -X GET /x", "approve"), ("gh api -X GET -X=POST /x", "deny"),
+            ("gh api -X POST -X GET /x", "approve"), ("gh api -X GET -X=POST /x", "outward"),
             ("gh api -X GET --field=k=@<outside>/s /x", "caller"), ("gh api -X GET --raw-field k=@x /x", "caller"),
             ("gh api -X GET /x -F k=@-", "caller"), ("gh api -X GET /x '-F' 'k=@a.txt'", "caller"),
-            ("gh api -X=PUT --unknown /x", "deny"), ("gh api --unknown -X=GET /x", "caller"),
+            ("gh api -X=PUT --unknown /x", "outward"), ("gh api --unknown -X=GET /x", "caller"),
             ("gh pr view 1 -R=o/r", "approve"), ("gh pr list -L=5", "approve")])
 
     def test_b3_aws_parameter_files(self):
@@ -1808,7 +1832,7 @@ class Round2(unittest.TestCase):
         self.assertEqual(verdict_of(hook(p, "glob", {"pattern": "x/*", "path": T.outside})), "ask")
 
     def test_m2_aws_operands(self):
-        self.table([("aws s3 cp --debug - s3://b/k", "deny")] + [(c, "caller") for c in (
+        self.table([("aws s3 cp --debug - s3://b/k", "outward")] + [(c, "caller") for c in (
             "aws sts get-caller-identity stray", "aws sts get-caller-identity -- --review-only",
             "aws ec2 describe-instances -- stray", "aws ec2 describe-instances -- --endpoint-url http://127.0.0.1:9",
             "aws logs get-log-events --log-group-name g --log-stream-name s stray",
@@ -1871,12 +1895,12 @@ class Round3(unittest.TestCase):
     def test_m1_gh_boolean_values(self):
         self.table([("gh api -i=false /user", "approve"), ("gh api /user -i=false", "approve"),
                     ("gh api --include=false /user", "approve"), ("gh api -i=true /user", "approve"),
-                    ("gh api -i=bogus /user", "caller"), ("gh api -i=true -X=POST /x", "deny"),
-                    ("gh api -i=false -f a=b /x", "deny"), ("gh pr view 1 -c=true", "approve"),
+                    ("gh api -i=bogus /user", "caller"), ("gh api -i=true -X=POST /x", "outward"),
+                    ("gh api -i=false -f a=b /x", "outward"), ("gh pr view 1 -c=true", "approve"),
                     ("rg -i=false foo", "approve"),
                     # the raw side (scan failed): letters after `=` are a value, not f/F/X flags
                     ("gh api --unknown -i=false /x", "caller"), ("gh api --unknown -H=Xfoo /x", "caller"),
-                    ("gh api --unknown -i=x -f a=b /x", "deny")])
+                    ("gh api --unknown -i=x -f a=b /x", "outward")])
 
     def test_m4_aws_parameter_file_is_sensitive(self):
         self.assertTrue(pol()._secret_op(parse("aws dynamodb query --table-name t --cli-input-json file://a.txt")

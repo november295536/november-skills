@@ -20,6 +20,7 @@ pid, session) and every request to scenario["record"], and answers from the scen
   clear_result, set_mode_result, get_mode
                             the answers of session.permissions.clearResumeEscalation / setMode / getMode (default:
                             success; setMode applies the requested mode; getMode reports the current one)
+  configure_result          session.permissions.configure's answer ({"success": true}), or "error"
   judge                     the assistedApprovalAssessment of tool calls that give none of their own
   turns                     one turn per session.send, in order (the last repeats); `turn` is the single default
   usage                     successive `session.usage.getMetrics` totals (the last repeats; default [0, 1]; an
@@ -240,6 +241,11 @@ class Fake:
             return result
         if method == "session.permissions.getMode":
             return sc.get("get_mode", {"mode": self.mode})
+        if method == "session.permissions.configure":
+            result = sc.get("configure_result", {"success": True})
+            if result == "error":
+                raise LookupError("configure failed")
+            return result
         if method == "session.options.update":
             return {"success": True}
         if method == "session.usage.getMetrics":
