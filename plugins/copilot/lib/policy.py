@@ -1157,15 +1157,14 @@ OUTWARD_NAMES = OUTWARD_TOOLS | frozenset("""vc ntl docker-compose podman-compos
     pulumi cdk sls serverless sam rclone twine gh-pages semantic-release lerna changeset publish unpublish deploy
     dist-tag deprecate owner token release push""".split())
 GIT_REMOTE_WORDS = frozenset("push send-email send-pack http-push imap-send request-pull dcommit submit".split())
-COMMAND_SPLIT = re.compile(r"(\$\(|[;&|(){}\n`'\"]|\s+)")
+DATA_FILE = re.compile(r"\.(ya?ml|jsonc?|mdx?|txt|toml|lock|tf|tfvars|hcl|ini|cfg|conf|xml|csv|tsv|log|env|properties|"
+                       r"gradle|html|css|svg|png|jpg|gif|pdf)$")
 NAME_SPLIT = re.compile(r"[\s;&|()<>{}`$\"'\\=,!#*?\[\]~]+")
 TOKEN_SPLIT = re.compile(r"[/:@\-_.+]+")
-ABOUT = (["--version"], ["--help"], ["version"], ["help"])
-# words after which the next word is a command, as argv0 is
-WRAPPER_WORDS = frozenset("""env sudo doas time nohup nice timeout xargs exec command builtin watch eval stdbuf
-    caffeinate -exec -execdir -ok -okdir -x -X --exec --exec-batch""".split())
+ABOUT = (["--version"], ["-V"], ["--help"])
+LOCAL_VERSION = frozenset("kubectl helm terraform tofu docker podman gh".split())  # their version/help stay local
 PKG_NOT_SCRIPTS = frozenset("""dlx exec x create access team token star unstar hook profile login logout adduser org
-    tag dist-tag owner deprecate publish unpublish""".split())
+    tag dist-tag owner deprecate publish unpublish version""".split())
 GCLOUD_GLOBALS = {"--project": VALUE, "--account": VALUE, "--configuration": VALUE, "--format": VALUE,
                   "--verbosity": VALUE, "--quiet": FLAG, "-q": FLAG}
 AZ_GLOBALS = {"--subscription": VALUE, "--output": VALUE, "-o": VALUE, "--only-show-errors": FLAG}
@@ -1174,10 +1173,16 @@ GCLOUD_DIRECT = {"compute": {"ssh", "scp", "copy-files", "connect-to-serial-port
                              "reset-windows-password", "sign-url"},
                  "run": {"deploy"}, "sql": {"connect"}, "container": set(), "pubsub": set(), "iam": set(),
                  "artifacts": set(), "dns": set()}
-AZ_DIRECT = {"storage": set(), "network": set(), "sql": set(), "monitor": set()}
+AZ_DIRECT = {"storage": {"copy", "remove"}, "network": set(), "sql": set(), "monitor": set()}
 RG_VALUE_SHORT = frozenset("efgtTABCmMjrEd")  # rg short options that take a value
+SORT_VALUE_SHORT = frozenset("tkST")
 TOOL_VALUE_LONG = {"rg": frozenset("""--regexp --file --glob --iglob --type --type-not --replace --max-count --context
-                                      --after-context --before-context --max-depth --encoding --threads""".split()),
+                                      --after-context --before-context --max-depth --encoding --threads
+                                      --context-separator --field-context-separator --field-match-separator
+                                      --ignore-file --path-separator --pre-glob --sort --sortr --type-add --engine
+                                      --color --colors --max-filesize --max-columns --dfa-size-limit
+                                      --regex-size-limit""".split()),
+                   "sort": frozenset("--field-separator --key --buffer-size --temporary-directory".split()),
                    "fd": frozenset("--extension --type --exclude --max-depth --size --owner --threads".split())}
 AWS_NAMED_READS = {("s3", "ls"), ("s3", "cp"), ("logs", "tail"), ("logs", "filter-log-events"),
                    ("sts", "get-caller-identity"), ("configure", "list")}
@@ -1476,6 +1481,8 @@ def _find_dynamic_predicate(args, dyn):
             return "find with a predicate built at run time"
         if args[k] in FIND_EXEC:
             while k < len(args) and args[k] not in (";", "+"):
+                if dyn[k] is True:  # it may split into `;` and another -exec
+                    return "find -exec with a word that splits at run time"
                 k += 1
         if args[k:k + 1] and args[k] in FIND_VALUE and k + 1 < len(dyn) and dyn[k + 1] is True:
             return "find with a predicate value that splits at run time"
@@ -1494,32 +1501,15 @@ def _ansi_c(text):
 
 def outward_name(text, tokens=True):
     """The first outward name the text holds, in the text as written, with line continuations joined, with quotes
-    and backslashes removed, and with `$'…'` decoded; else None. A word in command position (argv0, after a
-    separator, a quote or a wrapper) also matches by its path's parts and the tokens of its name; any other word
-    matches only whole."""
+    and backslashes removed, and with `$'…'` decoded; else None. A word matches whole and by its path's parts and
+    name tokens, except a data or document file, which matches only whole (and every word when not `tokens`)."""
     words = set()
-    for variant in (text, text.replace("\\\n", ""), re.sub(r"[\"'\\]", "", text), _ansi_c(text)):
-        variant = re.sub(r"https?://", " ", variant.casefold())  # a URL's scheme is no command
-        cmd, wrap = tokens, False
-        for piece in COMMAND_SPLIT.split(variant):
-            if not piece or piece.isspace():
-                if piece and "\n" in piece:
-                    cmd, wrap = tokens, False
-                continue
-            if COMMAND_SPLIT.fullmatch(piece):
-                cmd, wrap = tokens, False
-                continue
-            subs = [w for w in NAME_SPLIT.split(piece) if w]
-            words.update(subs + [w.lstrip("-") for w in subs])  # `--deploy` names deploy
-            if cmd and subs:
-                words.update(TOKEN_SPLIT.split(subs[0]) + [subs[0].rsplit("/", 1)[-1]])
-            if cmd and not wrap and not (re.fullmatch(r"[a-z_]\w*\+?=.*", piece) or
-                                         piece.rsplit("/", 1)[-1] in WRAPPER_WORDS):
-                cmd = False
-            elif cmd and piece.rsplit("/", 1)[-1] in WRAPPER_WORDS:
-                wrap = True  # a wrapper's options and values may stand before its command
-            elif not cmd and piece in WRAPPER_WORDS and tokens:
-                cmd = True
+    for variant in _variants(text):
+        for w in NAME_SPLIT.split(variant):
+            if w:
+                words.update((w, w.lstrip("-")))  # `--deploy` names deploy
+                if tokens and not DATA_FILE.search(w):
+                    words.update(TOKEN_SPLIT.split(w))
     hit = words & OUTWARD_NAMES
     if hit:
         return min(hit)
@@ -1528,6 +1518,51 @@ def outward_name(text, tokens=True):
     if "git" in words and "lfs" in words and words & {"lock", "unlock"}:
         return "git lfs"
     return None
+
+
+def _variants(text, fold=True):
+    """The text as written, with line continuations joined, with quotes and backslashes removed, and with `$'…'`
+    decoded; casefolded unless not `fold`, and a URL's scheme blanked (it is no command)."""
+    for variant in (text, text.replace("\\\n", ""), re.sub(r"[\"'\\]", "", text), _ansi_c(text)):
+        yield re.sub(r"https?://", " ", variant.casefold() if fold else variant)
+
+
+def git_verb_built(text):
+    """A git word whose subcommand is built at run time or comes from xargs, in any text variant: so a shell body,
+    eval or env -S string counts however it is quoted."""
+    for variant in _variants(text, fold=False):  # option letters keep their case: xargs -I is not -i
+        for seg in re.split(r"[;&|(){}<>\n]", variant):
+            words = seg.split()
+            for i, w in enumerate(words):
+                if w.lstrip("!").rsplit("/", 1)[-1].casefold() != "git":
+                    continue
+                sub = _git_head(words[i + 1:])[0]
+                before = words[:i]
+                reps = _xargs_replace(before) if "xargs" in [b.rsplit("/", 1)[-1] for b in before] else None
+                if sub is not None and re.search(r"[$`]", sub) or \
+                        reps is not None and (not sub or any(r in sub for r in reps)):
+                    return True
+    return False
+
+
+def _xargs_replace(words):
+    """The replace strings of the xargs among `words` ({} for -i/--replace)."""
+    reps, k = set(), 0
+    while k < len(words):
+        a = words[k]
+        if a in ("-I", "-J") and k + 1 < len(words):
+            reps.add(words[k + 1])
+            k += 1
+        elif a[:2] in ("-I", "-J") and len(a) > 2:
+            reps.add(a[2:])
+        elif a in ("-i", "--replace"):
+            reps.add("{}")
+        elif a.startswith("--replace="):
+            reps.add(a.partition("=")[2])
+        elif a.startswith("-i") and len(a) > 2:
+            reps.add(a[2:])
+        k += 1
+    return {r for r in reps if r}
 
 
 def _plain_argv(text):
@@ -1626,7 +1661,7 @@ def _npx_read(args):
         return False
     rest = args[k + 1:]
     need = NPX_LOCAL[pkg]
-    return (need is None or bool(rest) and rest[0] in need) and outward_name(" ".join(rest), tokens=False) is None
+    return (need is None or bool(rest) and rest[0] in need) and outward_name(" ".join(rest)) is None
 
 
 def _cloud_read(args, depths, verbs, globals_, direct):
@@ -1684,6 +1719,8 @@ def _url(word):
 
 
 def _curl_read(args):
+    if any(a.startswith("@") or re.match(r"-[A-Za-z#]*[HoAeumwxbcrCED]@|--[\w-]+=@", a) for a in args):
+        return False  # a value read from a file is sent
     args = list(args)
     for k in range(len(args) - 1, -1, -1):  # an explicit GET or HEAD is still a read
         if args[k] in ("-X", "--request") and args[k + 1:k + 2] in (["GET"], ["HEAD"]):
@@ -1717,7 +1754,7 @@ LITERAL_OPTIONS = frozenset(["fd", "rg", "diff", "diff3", "split", "sort"])
 
 def _options_end(name, args, dyn=()):
     """Where a tool's options end: the first `--` that is not the value of an option before it."""
-    shorts = RG_VALUE_SHORT if name == "rg" else FD_VALUE_SHORT if name == "fd" else frozenset()
+    shorts = {"rg": RG_VALUE_SHORT, "fd": FD_VALUE_SHORT, "sort": SORT_VALUE_SHORT}.get(name, frozenset())
     longs = TOOL_VALUE_LONG.get(name, frozenset())
     k = 0
     while k < len(args):
@@ -2557,8 +2594,9 @@ class Policy:
             soft.append(Decision("caller", why))
         if "/" in argv[0] and not (argv[0].startswith("/") and self._which_real(name) == os.path.realpath(argv[0])):
             soft.append(Decision("caller", f"{argv[0]} runs a script"))
-        if name in ("mapfile", "readarray") and any(a[:1] == "-" and a[1:2] != "-" and "C" in a for a in args):
-            soft.append(Decision("caller", f"{name} -C runs a callback"))
+        if name in ("mapfile", "readarray") and (any(a[:1] == "-" and a[1:2] != "-" and "C" in a for a in args) or
+                                                 any(d is True or d and not a for a, d in zip(args, dyn[1:]))):
+            soft.append(Decision("caller", f"{name} -C runs a callback, and a word built at run time may be -C"))
         if name in ASSIGNING:
             if name == "printf" and any(a.startswith("-v") or PRINTF_ASSIGN.search(a) for a in args):
                 soft.append(Decision("caller", "printf that may assign a variable"))
@@ -2904,7 +2942,9 @@ class Policy:
         """An outward action for any command line naming an outward-capable tool or action, unless the line is one
         plain simple command that is a known read."""
         name = outward_name(text)
-        if name is None:  # a git subcommand built at run time, which the read rules find also inside shell bodies
+        if name is None:  # a git subcommand built at run time, in the text or as the read rules find it
+            if git_verb_built(text):
+                return Decision("caller", "a git subcommand built at run time may be a remote verb", outward=True)
             d = self._read_text(text, 0)
             return d if d.outward else None
         words = _plain_argv(text)
@@ -2917,7 +2957,8 @@ class Policy:
     def _known_read(self, name, argv):
         """Whether one plain command is on the read allowlist: a literal verb path with options known for it."""
         args = argv[1:]
-        if args in ABOUT or (args == ["-v"] and name in ("npm", "pnpm", "yarn", "bun")):
+        if args in ABOUT or (args == ["-v"] and name in ("npm", "pnpm", "yarn", "bun")) or \
+                (args in (["version"], ["help"]) and name in LOCAL_VERSION):
             return True
         if name in ("gh", "aws"):
             return self._table_read(name, argv)
@@ -3019,11 +3060,12 @@ class Policy:
         script = verb in ("run", "run-script", "test", "t") or (verb not in PKG_READS and name in ("yarn", "pnpm"))
         if not script:
             return verb in PKG_READS
-        if verb in PKG_NOT_SCRIPTS or (verb in ("run", "run-script") and len(ops) < 2):
+        if set(ops) & PKG_NOT_SCRIPTS or (verb in ("run", "run-script") and len(ops) < 2):
             return False
-        # a script, and every word it is given, flags included, must not name an outward action
+        # a script, and every word it is given, flags included, must not name an outward action; a test runner's
+        # arguments are test files, matched whole
         start = words.index(verb) + (verb in ("run", "run-script", "test", "t"))
-        return outward_name(" ".join(words[start:]), tokens=False) is None
+        return outward_name(" ".join(words[start:]), tokens=verb not in ("test", "t")) is None
 
     def decide_shell(self, text, level=None):
         level = level or self.level

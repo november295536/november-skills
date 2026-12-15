@@ -75,12 +75,12 @@ Copilot cannot drive its own run (`copilot-delegate approve` etc. are refused at
 Every call goes through one chain at both levels: rules approve the simple, certain cases; Copilot's judge decides
 the rest; what the judge does not approve comes to you. A command line that names a tool or action that can act
 outside the machine (`git` remote verbs, `gh`, `aws`, `gcloud`, `terraform`, `kubectl`, `helm`, `docker`, package
-managers, deploy CLIs, HTTP clients, `ssh`, `scp`, `publish`, `deploy`, `push`, `release`, `token`, …) as a word
-anywhere in it, or as part of a command's path, skips the judge and comes to you, unless it is one plain command
-that is a known read such as `gh pr view 1` or `curl -s https://x`. So `grep kubectl Makefile` comes to you too,
-while `cat docker-compose.yml` does not. The judge is told to send outward actions it recognises inside scripts to
-you too; that part is best effort. If the runtime refuses the judge, a warning says so and what the rules leave comes
-to you.
+managers, deploy CLIs, HTTP clients, `ssh`, `scp`, `publish`, `deploy`, `push`, `release`, `token`, …) anywhere in
+it, as a word or as a part of a path or name (`scripts/deploy.sh`, `deploy:prod`), skips the judge and comes to you,
+unless it is one plain command that is a known read such as `gh pr view 1` or `curl -s https://x`. So
+`grep kubectl Makefile` comes to you too; a data or document file such as `docker-compose.yml` matches only whole.
+The judge is told to send outward actions it recognises inside scripts to you too; that part is best effort. If the
+runtime refuses the judge, a warning says so and what the rules leave comes to you.
 
 - **`read` — answer only, review, research.** `--tools read` offers the shell. The run is in the macOS sandbox:
   no local write succeeds anywhere but its tmp, so it changes no files; the answer is the handoff. Known local

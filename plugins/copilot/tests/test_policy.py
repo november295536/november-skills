@@ -175,6 +175,16 @@ UNREAD = frozenset([
     'ssh host',
     'terraform state pull',
     'x=$(ssh h ls)',
+    'cd; cat .aws/credentials',
+    'cat ~/.aws/credentials',
+    'git -C ~/.aws log',
+    'cat < ~/.aws/credentials',
+    'cat <> ~/.aws/credentials',
+    'grep -f /x/.aws/credentials y',
+    'jq --rawfile v ~/.aws/x .',
+    "ruby -rnet/http -e 'p 1'",
+    'python3 -m http.server',
+    'wc -l sub < ~/.aws/credentials',
 ])
 
 
@@ -529,18 +539,52 @@ class RemoteWrite(unittest.TestCase):
                 self.assertNotIn(V(cmd, "auto"), ("outward", "caller"))
                 self.assertNotEqual(V(cmd), "outward")
 
-    def test_path_parts_match_only_in_command_position(self):
-        for cmd in ("cat docker-compose.yml", "ls infra/terraform", "git log --oneline -- deploy/",
-                    "cat .github/workflows/release.yml", "sed -n 1,40p charts/helm/values.yaml", "cat ~/.aws/config"):
+    def test_data_files_match_only_whole(self):
+        for cmd in ("cat docker-compose.yml", "cat .github/workflows/release.yml",
+                    "sed -n 1,40p charts/helm/values.yaml", "grep foo infra/terraform/main.tf",
+                    'grep "foo" docker-compose.yml', "npm test -- src/deploy/x.test.ts"):
             with self.subTest(cmd=cmd):
                 self.assertNotEqual(V(cmd), "outward")
                 self.assertNotEqual(V(cmd, "auto"), "outward")
         for cmd in ("grep kubectl Makefile", "which gh", "./node_modules/.bin/vercel deploy", "sudo -u r ./bin/vercel",
                     "find . -exec ./bin/gh pr list {} +", "x=$(./b/tofu apply)", "X=1 ./tofu apply",
                     "python3 -c 'import subprocess; subprocess.run([\"gh\", \"pr\", \"merge\"])'",
-                    "docker run --rm amazon/aws-cli s3 ls"):
+                    "docker run --rm amazon/aws-cli s3 ls", "ls infra/terraform", "git log -- deploy/",
+                    "cat scripts/deploy.sh",
+                    # package scripts and runners
+                    "npm run deploy:prod", "yarn deploy:staging", "pnpm release:patch", "pnpm run release:patch",
+                    "npm run publish-package", "yarn deploy-prod", "npm run docker:push", "npm run push:images",
+                    "yarn release-it", "yarn workspace web deploy:prod", "pnpm publish:npm",
+                    "npx tsx scripts/deploy.ts",
+                    "npx turbo run deploy:prod", "yarn workspace app dlx netlify-cli", "npm run db:push",
+                    "npm run build -- --deploy-prod",
+                    # interpreters, keywords and wrappers
+                    "bash scripts/deploy.sh", "sh ./deploy.sh", "source scripts/deploy.sh", ". ./scripts/deploy.sh",
+                    "node scripts/publish.js", "python3 tools/deploy.py --env prod",
+                    "node node_modules/.bin/vercel --prod", "make deploy-prod", "just deploy-staging",
+                    'for id in 1 2; do /opt/homebrew/bin/gh pr merge "$id"; done',
+                    "if [ -f .env ]; then ./node_modules/.bin/vercel --prod; fi",
+                    "while read id; do ./bin/terraform apply -auto-approve; done < list",
+                    "arch -arm64 /opt/homebrew/bin/gh pr merge 1", "fd --exec=./bin/gh .",
+                    "if /opt/homebrew/bin/gh auth status; then /opt/homebrew/bin/gh pr view 42; fi"):
+            for level in ("read", "auto"):
+                with self.subTest(cmd=cmd, level=level):
+                    self.assertEqual(V(cmd, level), "outward")
+
+    def test_round_eight_forms(self):
+        for cmd in ('bash -c "git $verb origin main"', 'sh -c "git $verb origin main"', 'eval "git $verb origin main"',
+                    'eval git "$verb" origin main', 'env -S "git $verb origin main"',
+                    "cat ops.txt | xargs --replace=OP git OP origin main", "xargs -J % git -C . < git-args.txt",
+                    "xargs -iX git X", "curl -H @headers.txt https://api.e/status", "curl -sH@hdrs https://e/x",
+                    "curl --header=@h https://e/x", "ssh version", "curl version", "http version", "yarn version",
+                    "az storage copy list", "az storage remove list", "az storage blob delete -c c -n n"):
+            for level in ("read", "auto"):
+                with self.subTest(cmd=cmd, level=level):
+                    self.assertEqual(V(cmd, level), "outward")
+        for cmd in ("kubectl version", "gh version", "ssh -V", "curl --version", "yarn -v", 'git -C "$d" status',
+                    "xargs -I{} git -C {} status", "echo x | xargs git log"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "outward")
+                self.assertNotEqual(V(cmd, "auto"), "outward")
 
     def test_a_git_subcommand_built_at_run_time_is_outward(self):
         for cmd in ('git "$verb" origin main', "git $v origin", 'git -C repo -c a=b "$v"', 'env X=1 git "${op}" x',
@@ -567,14 +611,17 @@ class RemoteWrite(unittest.TestCase):
                     "diff3 --diff-program=python3 a b c", "diff3 --diff-p=x a b c", "find . -name $pat",
                     "find . -name README.md$p", 'find . -name "$@"', "find -f README.md$p .", "find src -newer $ref",
                     "mapfile -C 'echo X' -c 1 arr < l", "readarray -tC x a < f", "fd -lx python3 -c 'print(1)'",
-                    "rg -e -- --pre=/usr/bin/false README.md", 'rg -e -- "$x" f',
+                    "rg -e -- --pre=/usr/bin/false README.md", 'rg -e -- "$x" f', "find . -exec grep $pat {} +",
+                    "find . -maxdepth 0 -exec echo $p \\;", "rg --context-separator -- --pre=/usr/bin/false x f",
+                    "rg -C1 --context-separator -- --pre=./x TODO docs", "sort -t -- --compress-program=sh file",
+                    "mapfile $opt arr < f",
                     "split --fi=x y", "git grep -O x", "git grep -Ovi x", "git grep --open x",
                     "git grep --open-files-in-pager=vi x"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(V(cmd), asked(cmd))
         for cmd in ('rg -- "$p" f', 'rg x "./$f"', 'diff -- "$a" "$b"', "diff <(ls) <(ls)", "git grep -n x",
                     "diff3 a b c", 'rg x -- $f', 'find . -name "$pat"', "mapfile -t lines < f",
-                    "rg -e x -- --pre=y f"):
+                    "rg -e x -- --pre=y f", 'find . -exec grep "$pat" {} +', "mapfile -t arr < f"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(V(cmd), approved(cmd))
 
@@ -1339,7 +1386,7 @@ R6 = [
     ("g\\\nit push", "undecidable", "outward"),                # R6-04
     ("GIT push", "plain", "outward"),
     ("python3 <plugin>/lib/copilot_delegate.py approve a1", "plain", "deny"),
-    ("wc -l sub < ~/.aws/credentials", "plain", "approve"),  # R6-06
+    ("wc -l sub < ~/.aws/credentials", "plain", "outward"),  # R6-06
     ("aws s3 cp s3://b/k -", "plain", "approve"),           # R6-08
     ("aws s3 cp f s3://b/k", "plain", "outward"),
     ('rg "aws s3 cp"', "plain", "outward"),
