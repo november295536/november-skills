@@ -76,9 +76,9 @@ Every call goes through one chain at both levels: rules approve the simple, cert
 the rest; what the judge does not approve comes to you. A call of a tool that can act outside the machine (`git`
 remote verbs, `gh`, `aws`, `gcloud`, `terraform`, `kubectl`, `helm`, `docker`, package managers, deploy CLIs, HTTP
 clients, `ssh`, `scp`, …) skips the judge and comes to you unless it is a known read such as `gh pr view` or
-`curl https://x`; unclear forms (unknown options, values built at run time, data on stdin) count as outward. The judge is told to send outward actions it recognises inside scripts to
-you too; that part is best effort. If the runtime refuses the judge, a warning says so and what the rules leave
-comes to you.
+`curl https://x`; unclear forms (unknown options, values built at run time, data on stdin) count as outward. The
+judge is told to send outward actions it recognises inside scripts to you too; that part is best effort. If the
+runtime refuses the judge, a warning says so and what the rules leave comes to you.
 
 - **`read` — answer only, review, research.** `--tools read` offers the shell. The run is in the macOS sandbox:
   no local write succeeds anywhere but its tmp, so it changes no files; the answer is the handoff. Known local
