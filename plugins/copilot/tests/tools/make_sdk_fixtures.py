@@ -227,8 +227,8 @@ def denied(s):
     turn = s.turn_start()
     push, rm, view, cat, lsx, curl = (s.call_id() for _ in range(6))
     s.message(lorem(4), tools=[(push, "bash", {"command": "git push"})])
-    s.decision(push, "bash", "git push", "rule", "deny", "denied by --deny-shell git push")
-    s.tool("bash", {"command": "git push"}, call=push, denied="denied by --deny-shell git push")
+    s.decision(push, "bash", "git push", "rule", "deny", "git push is a remote write; leave it to the caller")
+    s.tool("bash", {"command": "git push"}, call=push, denied="git push is a remote write; leave it to the caller")
     # The runtime denied this one itself: no decision of ours.
     s.tool("bash", {"command": "rm -rf build"}, call=rm, denied=lorem(4, 3))
     s.decision(view, "view", "/etc/hosts", "caller", "approve", "approved by the caller")

@@ -70,9 +70,13 @@ class Options(Env):
     def test_prompt_read_line_and_large_brief(self):
         self.assertEqual(cd.compose_prompt("BRIEF", self.tmp, "auto"), ("BRIEF", None))
         self.assertEqual(cd.compose_prompt("BRIEF", self.tmp, "read"), (cd.READ_SHELL_LINE + "\n\nBRIEF", None))
-        text, inputs = cd.compose_prompt("x" * (cd.LARGE_BRIEF + 1), self.tmp, "auto")
-        self.assertLess(len(text), 2000)
-        self.assertEqual(slurp(os.path.join(inputs, "brief.md")), "x" * (cd.LARGE_BRIEF + 1))
+        big = "x" * (cd.LARGE_BRIEF + 1)
+        for level in ("auto", "read"):
+            text, inputs = cd.compose_prompt(big, os.path.join(self.tmp, level), level)
+            self.assertLess(len(text), 2000)
+            self.assertEqual(text.startswith(cd.READ_SHELL_LINE), level == "read", level)
+            self.assertTrue(text.endswith(f"{inputs}/brief.md. Read it completely, then do it."), text)
+            self.assertEqual(slurp(os.path.join(inputs, "brief.md")), big)
 
     def test_repo_agents_found(self):
         r = self.repo()

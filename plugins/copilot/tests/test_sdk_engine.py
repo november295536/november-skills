@@ -557,12 +557,18 @@ class Models(SdkEnv):
         for start in self.starts():
             self.assertEqual(start["env"]["COPILOT_HOME"], os.path.join(self.state, "models-home"))
 
-    def test_no_account_set(self):
+    def test_without_an_account_copilots_login_is_used(self):
         cd.write_json_atomic(cd.config_path(), {})
+        self.save_scenario(auth=dict(AUTH, login="anyone", host="https://example.ghe.com"))
         code, out = self.models()
-        self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"))
-        self.assertIn('add "account"', out["error"])
-        self.assertEqual(self.starts(), [])
+        self.assertEqual((code, out["cached"]), (cd.EXIT_OK, False), out)
+        self.assertEqual(self.models()[1]["cached"], True)
+        self.save_scenario(auth=dict(AUTH, login="other"))  # another login never gets that cache
+        self.assertEqual(self.models()[1]["cached"], False)
+        self.save_scenario(auth=dict(AUTH, isAuthenticated=False))
+        code, out = self.models()
+        self.assertEqual((code, out["failure_reason"]), (cd.EXIT_RUN_FAILED, "account_mismatch"), out)
+        self.assertIn("not logged in", out["error"])
 
     def test_without_an_engine_setup_starts(self):
         """Lazy setup: an SDK-engine command without a complete engine starts the installer and says so."""
@@ -598,7 +604,7 @@ class Models(SdkEnv):
 
 
 class Doctor(SdkEnv):
-    """AC-I6: doctor checks the runtime and the account; a missing or wrong account is a problem."""
+    """AC-I6: doctor checks the runtime and shows the account in use; a wrong account is a problem."""
 
     def setUp(self):
         super().setUp()
@@ -621,13 +627,13 @@ class Doctor(SdkEnv):
                                                                                 "account_mismatch"))
         self.assertTrue(out["problems"][0].startswith("the runtime check failed (account_mismatch)"))
 
-    def test_missing_account_is_a_problem(self):
+    def test_without_an_account_it_shows_the_login_in_use(self):
         cd.write_json_atomic(cd.config_path(), {})
+        self.save_scenario(auth=dict(AUTH, login="anyone"))
         code, out = self.doctor()
-        self.assertEqual((code, out["ok"]), (cd.EXIT_INTERNAL, False))
-        self.assertTrue(any("no Copilot account is set" in p for p in out["problems"]))
-        self.assertIsNone(out["runtime"])
-        self.assertEqual(self.starts(), [])
+        self.assertEqual((code, out["ok"]), (cd.EXIT_OK, True), out)
+        self.assertEqual(out["account"], {"expected": None,
+                                          "in_use": {"login": "anyone", "host": "https://github.com"}})
 
     def test_host_case_and_trailing_slash_do_not_matter(self):
         """N-1: doctor compares hosts as the gate and the cache key do."""

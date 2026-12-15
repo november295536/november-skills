@@ -211,7 +211,8 @@ def compose_prompt(brief, run_dir, level):
     path = os.path.join(inputs, "brief.md")
     with open(path, "w") as f:
         f.write(brief)
-    short = f"Your full task is in the file {path}. Read it completely, then do it."
+    short = (READ_SHELL_LINE + "\n\n" if level == "read" else "") + \
+        f"Your full task is in the file {path}. Read it completely, then do it."
     return short, inputs
 
 
@@ -775,7 +776,7 @@ def conversation_runs(uuid):
 
 
 def resume_source(run_id):
-    """run.json of the run to resume, checked under the gc lock, plus what prepare_run needs: the accounting and order
+    """run.json of the run to resume, checked under the gc lock, plus what prepare_run needs: its order
     after the conversation's latest run (the one recorded last). Every run of the conversation must have ended; a lost
     one is finalized here, stopping its Copilot. None may be pruned: gc dropped the conversation's state."""
     rdir = run_path(run_id)
@@ -804,13 +805,11 @@ def resume_source(run_id):
     for r, m in runs:
         if current_state(r)["state"] in ACTIVE:
             raise UsageError(f"run {m['run_id']} is still continuing the conversation of run {run_id}")
-    latest_dir, latest = max(runs, key=lambda r: r[1].get("conversation_seq", 0))
-    used = (read_json(os.path.join(latest_dir, "summary.json")) or {}).get("premium_requests") or 0
+    _, latest = max(runs, key=lambda r: r[1].get("conversation_seq", 0))
     warnings = [] if latest["run_id"] == run_id else [
         f"run {run_id}'s conversation was continued since by run {latest['run_id']}: this run continues after that "
         "one"]
-    return dict(meta, premium_before=(latest.get("premium_before") or 0) + used, warnings=warnings,
-                conversation_seq=latest.get("conversation_seq", 0) + 1)
+    return dict(meta, warnings=warnings, conversation_seq=latest.get("conversation_seq", 0) + 1)
 
 
 # --- commands ------------------------------------------------------------------------------------------------------
@@ -884,7 +883,7 @@ def sdk_engine_for_run():
     except engine_setup.SetupNeeded as e:
         emit(e.args[0])
         return EXIT_INTERNAL
-    return {"eng": eng, "info": info, "account": require_account()}
+    return {"eng": eng, "info": info, "account": expected_account()}
 
 
 def start_run(opts, brief, sdk, resume=None, held=None):
@@ -974,11 +973,11 @@ def prepare_run(opts, brief, run_id, run_dir, created, sdk, resume=None):
     `brief`: None continues the conversation with RESUME_PROMPT. `resume`: the conversation a `resume` continues
     (resume_source). Writes and returns run.json."""
     warnings = []
-    sid, resumed, premium_before = str(uuid.uuid4()), False, 0
+    sid, resumed = str(uuid.uuid4()), False
     home = os.path.join(run_dir, "home")
     cwd, snapshot_root, isolate_source = opts["cwd"], git_toplevel(opts["cwd"]), None
     if resume:
-        sid, resumed, premium_before, home = resume["session_uuid"], True, resume["premium_before"], resume["home"]
+        sid, resumed, home = resume["session_uuid"], True, resume["home"]
         warnings += resume["warnings"]
     brief = RESUME_PROMPT if brief is None else brief
     with open(os.path.join(run_dir, "brief.md"), "w") as f:
@@ -1043,7 +1042,7 @@ def prepare_run(opts, brief, run_id, run_dir, created, sdk, resume=None):
             "sandbox": sandbox, "sandbox_read_paths": read_paths, "sandbox_git_grants": grants,
             "concurrent_writers": writers, "warnings": warnings, "session_uuid": sid, "resumed": resumed,
             "resumed_from": resume["run_id"] if resume else None,
-            "conversation_seq": resume["conversation_seq"] if resume else 0, "premium_before": premium_before}
+            "conversation_seq": resume["conversation_seq"] if resume else 0}
     write_json_atomic(os.path.join(run_dir, "run.json"), meta)
     return meta
 
@@ -1518,7 +1517,8 @@ def gc_runs(records, older, purge, now, out):
         # A directory without run.json is one of ours whose launch died first.
         foreign = [r["id"] for r in runs if unknown_format(r["meta"])]
         if foreign:
-            out["warnings"].append(f"left alone, written by a newer or other copilot-delegate: {', '.join(foreign)}")
+            out["warnings"].append(f"left alone, written by another copilot-delegate version (remove them by hand "
+                                   f"when no longer needed): {', '.join(foreign)}")
             continue
         if group_due(runs, older):
             for r in runs:
@@ -1751,14 +1751,6 @@ class EngineFailed(Exception):
         self.reason = reason
 
 
-def require_account():
-    account = expected_account()
-    if account is None:
-        raise UsageError(f"no Copilot account is set: add \"account\": {{\"host\": \"https://github.com\", "
-                         f"\"login\": LOGIN}} to {config_path()}")
-    return account
-
-
 def killpg_quietly(pgid):
     try:
         os.killpg(pgid, signal.SIGKILL)
@@ -1867,8 +1859,9 @@ def norm_host(host):
     return str(host).rstrip("/").lower()
 
 
-def models_cache_key(account, eng):
-    return {"host": norm_host(account["host"]), "login": account["login"].lower(), "engine": eng["hash"]}
+def models_cache_key(auth, eng):
+    """The login the runtime reported and the engine: a cache is served only to the same login."""
+    return {"host": norm_host(auth.get("host")), "login": str(auth.get("login")).lower(), "engine": eng["hash"]}
 
 
 def usable_models_cache(path, key):
@@ -1889,20 +1882,21 @@ def cmd_models(args):
     except engine_setup.SetupNeeded as e:
         emit(e.args[0])
         return EXIT_INTERNAL
-    account = require_account()
+    account = expected_account()
     cache = os.path.join(state_dir(), "models-sdk.json")
-    key = models_cache_key(account, eng)
-    cached = None if args.refresh else usable_models_cache(cache, key)
-    fresh = cached is not None
     try:
-        # The cache is served only once the runtime confirms the account, like a fresh listing.
-        reply = sdk_call("check" if fresh else "models", eng, info, account)
+        if not args.refresh and os.path.exists(cache):
+            # The cache is served only once the runtime confirms the login it was listed for.
+            reply = sdk_call("check", eng, info, account)
+            cached = usable_models_cache(cache, models_cache_key(reply["auth"], eng))
+            if cached is not None:
+                emit({"models": cached["models"], "cached_at": cached["fetched"], "source": "sdk", "cached": True})
+                return EXIT_OK
+        reply = sdk_call("models", eng, info, account)
     except EngineFailed as e:
         emit({"error": str(e), "failure_reason": e.reason, "kind": "engine"})
         return EXIT_RUN_FAILED
-    if fresh:
-        emit({"models": cached["models"], "cached_at": cached["fetched"], "source": "sdk", "cached": True})
-        return EXIT_OK
+    key = models_cache_key(reply["auth"], eng)
     models, seen = [], set()
     for m in reply["models"]:
         if m["id"] not in seen:
@@ -1927,7 +1921,7 @@ def read_config():
 
 
 def expected_account():
-    """The account runs require ({host, login} from the user config), or None."""
+    """The account runs must use ({host, login} from the user config), or None: Copilot's own login then."""
     account = read_config().get("account")
     return account if isinstance(account, dict) else None
 
@@ -2001,10 +1995,7 @@ def cmd_doctor(args):
     out["engine"] = eng
     out["sdk"], out["cli"] = versions or ({"pinned": None, "installed": None}, {"pinned": None, "path": None})
     account = expected_account()
-    out["account"] = {"expected": account}
-    if account is None:
-        problems.append(f"no Copilot account is set: add \"account\": {{\"host\": \"https://github.com\", \"login\": "
-                        f"LOGIN}} to {config_path()}")
+    out["account"] = {"expected": account, "in_use": None}
     out["env"] = {"refused_present": [v for v in TOKEN_VARS if v in os.environ]}
     try:
         build_runtime_env(os.path.join(state_dir(), "models-home"), tempfile.gettempdir())
@@ -2013,11 +2004,12 @@ def cmd_doctor(args):
     out["runtime"] = None
     sandboxable = sandbox_config.platform_supported()
     host_support = None
-    if usable and account is not None:
+    if usable:
         try:
             reply = sdk_call("check", current_eng, usable, account, {"host_support": sandboxable})
             out["runtime"] = {"version": reply["status"]["version"], "protocol": reply["status"]["protocol"],
                               "auth": reply["auth"]}
+            out["account"]["in_use"] = {"login": reply["auth"].get("login"), "host": reply["auth"].get("host")}
             host_support = reply.get("host_support")
         except EngineFailed as e:
             out["runtime"] = {"failure_reason": e.reason, "error": str(e)}

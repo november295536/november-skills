@@ -208,7 +208,7 @@ class SummaryRows(unittest.TestCase):
     def test_denied_and_auto_decisions(self):
         a = analysed("denied")
         self.assertEqual(a["denied"], [
-            {"tool": "bash", "target": "git push", "reason": "denied by --deny-shell git push"},
+            {"tool": "bash", "target": "git push", "reason": "git push is a remote write; leave it to the caller"},
             {"tool": "bash", "target": "rm -rf build", "reason": mk.lorem(4, 3)},
             {"tool": "bash", "target": "cat .env", "reason": "no approval from the caller within 600 s"},
             {"tool": "bash", "target": "ls -R", "reason": "undecided at read"},

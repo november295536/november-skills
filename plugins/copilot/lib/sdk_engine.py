@@ -90,10 +90,13 @@ def same_host(a, b):
 
 
 def check_account(auth, expected):
+    """Copilot must be logged in; when the config sets an account, as that user."""
     got = {"is_authenticated": auth.is_authenticated, "auth_type": auth.auth_type, "host": auth.host,
            "login": auth.login}
     if auth.is_authenticated is not True:
         problem = "Copilot is not logged in"
+    elif expected is None:
+        return got
     elif auth.auth_type != "user":
         problem = f"Copilot authenticates as {auth.auth_type!r}, not as a user login"
     elif not auth.login:
@@ -103,6 +106,8 @@ def check_account(auth, expected):
                    f"{expected['login']} on {expected['host']}")
     else:
         return got
+    if expected is None:
+        raise GateFailed("account_mismatch", f"{problem}; run `copilot login`")
     raise GateFailed("account_mismatch", f"{problem}; run `copilot login` as the expected account or change "
                                          "`account` in the copilot-delegate config")
 
@@ -621,7 +626,7 @@ async def run_session(client, req, started, rec, state, host):
     waiting = state["waiting"] = Waiting(req.get("run_dir"), rec)
     pol = policy_mod.Policy(req["level"], cwd=req["cwd"], home=req["env"]["HOME"], path=req["env"]["PATH"],
                             roots=req["roots"], subagents=req["subagents"], ask=bool(req.get("ask")),
-                            approval_timeout=req.get("approval_timeout", 600), ask_timeout=req.get("ask_timeout", 300),
+                            approval_timeout=req.get("approval_timeout", 600), ask_timeout=req.get("ask_timeout", 600),
                             run_deadline=req["deadline"], on_decision=record_decision(rec),
                             on_waiting=waiting.publish, on_approval=waiting.on_approval,
                             on_question=waiting.on_question)

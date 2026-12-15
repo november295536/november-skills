@@ -8,6 +8,11 @@ One heading per release. Every pull request that changes `plugins/copilot/` bump
 Fixes from a real multi-run review batch, where several runs were hard to supervise, and an agent that supervises
 runs for you.
 
+- `gc` leaves runs written by earlier versions (format 1, or the CLI engine) alone and names them in a warning
+  on each pass; it never touches the old `sessions/`, `pruned-sessions/` and `session-locks/` directories. Remove
+  them by hand when no longer needed: `rm -rf ~/.cache/copilot-delegate/runs/RUN_ID` for each run the warning names,
+  and `rm -rf ~/.cache/copilot-delegate/{sessions,pruned-sessions,session-locks}`.
+
 - The `copilot:delegate` agent takes a whole task from the main session: it writes the brief, picks the model,
   launches and supervises one or more runs (`wait --any`, `pending`), decides every tool call and question itself
   (every denial is listed), verifies the result and returns a short report. Copilot never acts outward; the agent

@@ -44,7 +44,6 @@ KEYWORDS = frozenset(["if", "then", "else", "elif", "fi", "case", "esac", "for",
 OPAQUE = frozenset(["time", "sh", "bash", "zsh", "dash", "env", "sudo", "nohup", "timeout", "nice", "command",
                     "builtin", "exec", "stdbuf", "caffeinate", "arch", "xargs"])
 FIND_EXEC = frozenset(["-exec", "-execdir", "-ok", "-okdir"])
-CD_NAMES = frozenset(["cd", "pushd", "popd"])
 
 
 class Undecidable(Exception):
@@ -1950,8 +1949,8 @@ class Policy:
     """One run's policy. `cwd` is the session's working_directory; `roots` are the other read roots (add_dirs, the
     run's inputs/ and tmp/, the session's state directory); `path` is build_env's PATH; `home` its HOME."""
 
-    def __init__(self, level, *, cwd, home, path, roots=(), subagents=True, ask=False, approval_timeout=600,
-                 ask_timeout=300, run_deadline=None, clock=time.time, on_decision=None, on_waiting=None,
+    def __init__(self, level, *, cwd, home, path, roots=(), subagents=True, ask=True, approval_timeout=600,
+                 ask_timeout=600, run_deadline=None, clock=time.time, on_decision=None, on_waiting=None,
                  on_approval=None, on_question=None):
         if level not in LEVELS:
             raise ValueError(f"unknown tool level {level!r}")
@@ -2665,17 +2664,8 @@ class Policy:
         return Decision("approve", f"helm {verb}")
 
     def decide_shell_auto(self, text):
-        p = self.parse(text)
-        d = self._deny_checks(text)
-        if d:
-            return d
-        try:
-            cds = sum(c.argv[0].rsplit("/", 1)[-1] in CD_NAMES for c in extract(text, self.home) if c.argv)
-        except Undecidable:
-            cds = 0
-        if cds > sum(s.tracked_cd for s in p.segments):
-            return Decision("judge", "a cd, pushd or popd outside the tracked cd prefix")
-        return Decision("judge", f"undecidable: {p.undecidable}" if not p.decidable else "not decided by the rules")
+        """At auto only self-control is a rule; the judge decides the rest."""
+        return self._deny_checks(text) or Decision("judge", "not decided by the rules")
 
     def decide_shell(self, text, level=None):
         level = level or self.level

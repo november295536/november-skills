@@ -11,8 +11,9 @@ user-invocable: false
 per call, and you check the result afterwards. For several opinions, start several runs.
 
 **Requirements:** macOS; Python 3.11–3.15. The engine (Copilot SDK and its pinned runtime) installs itself in the
-background on the first session; `copilot-delegate doctor` checks it and the Copilot account. Set the account in
-`~/.config/copilot-delegate/config.json`: `{"account": {"host": "https://github.com", "login": "LOGIN"}}`. Design:
+background on the first session; `copilot-delegate doctor` checks it and shows the Copilot account in use. To require
+one account, set it in `~/.config/copilot-delegate/config.json`:
+`{"account": {"host": "https://github.com", "login": "LOGIN"}}`. Design:
 `${CLAUDE_PLUGIN_ROOT}/docs/2026-12-10-sdk-engine-design.md`; model research:
 `${CLAUDE_PLUGIN_ROOT}/docs/2026-12-01-model-research.md`.
 
@@ -62,7 +63,7 @@ Always on: subagents, questions to you (`waiting_input`), and a follow-up in the
 answer. A question or an approval waits up to 600 s for you.
 
 Always applied: a cleared environment (no tokens or cloud keys reach Copilot), Copilot's own login checked against
-the account in the config, no `Co-authored-by` trailer, repo hooks/MCP servers/skills not loaded, no `skill` tool, and
+the account in the config when one is set, no `Co-authored-by` trailer, repo hooks/MCP servers/skills not loaded, no `skill` tool, and
 Copilot cannot drive its own run (`copilot-delegate approve` etc. are refused at `read` and `auto`).
 
 ## Choosing limits per call

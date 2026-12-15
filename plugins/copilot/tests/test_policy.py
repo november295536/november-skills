@@ -963,7 +963,7 @@ class HookTable(unittest.TestCase):
                 self.assertEqual(verdict_of(hook(pol(level), "skill")), "deny")
                 self.assertEqual(verdict_of(hook(pol(level, subagents=False), "task")), "deny")
                 self.assertEqual(verdict_of(hook(pol(level, subagents=False), "read_agent")), "deny")
-                self.assertEqual(verdict_of(hook(pol(level), "ask_user")), "deny")
+                self.assertEqual(verdict_of(hook(pol(level, ask=False), "ask_user")), "deny")
                 self.assertIsNone(hook(pol(level, ask=True), "ask_user"))
 
     def test_row2_outside_the_read_set(self):
@@ -1482,7 +1482,7 @@ class DecisionLog(unittest.TestCase):  # AC-C15
 class LevelTools(unittest.TestCase):  # AC-C7
     def test_read_sets(self):
         self.assertEqual(P.READ_TOOLS, ("view", "grep", "rg", "glob", "web_fetch", "web_search"))
-        self.assertEqual(pol("read", subagents=False).level_tools(), [*P.READ_TOOLS, *P.SHELL_TOOLS])
+        self.assertEqual(pol("read", subagents=False, ask=False).level_tools(), [*P.READ_TOOLS, *P.SHELL_TOOLS])
         tools = pol("read", subagents=True, ask=True).level_tools()
         self.assertTrue(set(P.SHELL_TOOLS) <= set(tools) and set(P.AGENT_TOOLS) <= set(tools))
         self.assertIn("ask_user", tools)

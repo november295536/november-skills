@@ -1,6 +1,6 @@
 """Runs: run, wait, result, status and stop against tests/fake_runtime.py, the read sandbox and git variables, the
 policy adapters and the hang scenarios."""
-from sdk_helpers import JUDGE_APPROVES, SdkEnv, cd  # noqa: F401 (first: offline guard)
+from sdk_helpers import AUTH, JUDGE_APPROVES, SdkEnv, cd  # noqa: F401 (first: offline guard)
 
 import json
 import lzma
@@ -305,6 +305,17 @@ class HostSupport(SdkRunEnv):
         code, s = self.run_sdk("--tools", "read")
         self.assertEqual((code, s["state"]), (0, "done"), s)
 
+
+class NoAccount(SdkRunEnv):
+    """Without `account` in the config a run uses Copilot's own login; only a missing login fails it."""
+
+    def test_any_login_runs(self):
+        cd.write_json_atomic(cd.config_path(), {})
+        self.save_scenario(auth=dict(AUTH, login="anyone", authType="token"))
+        code, s = self.run_sdk("--tools", "auto")
+        self.assertEqual((code, s["state"]), (0, "done"), s)
+        _, again = self.resume_and_wait(s["run_id"])
+        self.assertEqual(again["state"], "done", again)
 
 
 class ExpiredLogin(SdkRunEnv):
@@ -671,7 +682,8 @@ class Contract(SdkRunEnv):
         with open(os.path.join(inputs, "brief.md")) as f:
             self.assertEqual(f.read(), big)
         sent = [e["params"]["prompt"] for e in self.runtime_calls() if e.get("method") == "session.send"]
-        self.assertEqual(sent, [f"Your full task is in the file {inputs}/brief.md. Read it completely, then do it."])
+        self.assertEqual(sent, [f"{cd.READ_SHELL_LINE}\n\nYour full task is in the file {inputs}/brief.md. Read it "
+                                "completely, then do it."])
         p = self.create_params()[0]
         self.assertIn(inputs, p["permissions"]["sandbox"]["userPolicy"]["filesystem"]["readonlyPaths"])
         self.assertNotIn("skill", p["tools"]["availableTools"])

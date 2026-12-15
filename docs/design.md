@@ -42,7 +42,8 @@ An ID names a conversation, like a Claude Code agent id: `send` to an ended run 
 `--prompt-file F|-`, `--model`, `--effort`, `--tools read|auto`, `--cwd`, `--add-dir`, `--isolate`, `--timeout`,
 `--schema`.
 
-- `read`: Copilot can read and run read-only commands. An OS sandbox blocks every local write.
+- `read`: Copilot can read and run read-only commands. An OS sandbox blocks every local write except to the run's
+  own scratch directory.
 - `auto` (default): Copilot can also edit files, build, test and install inside its working tree.
 - `--isolate`: work in a clone and return a patch; the caller's checkout is untouched.
 

@@ -935,11 +935,11 @@ class Config(Env):
         return self.cli("doctor", *argv)[1]
 
     def test_the_account_comes_from_the_config(self):
-        self.assertEqual(self.doctor()["account"], {"expected": ACCOUNT})
+        self.assertEqual(self.doctor()["account"], {"expected": ACCOUNT, "in_use": None})  # no engine to ask
         cd.write_json_atomic(cd.config_path(), {})
         out = self.doctor()
-        self.assertEqual(out["account"], {"expected": None})
-        self.assertTrue(any("no Copilot account is set" in p for p in out["problems"]), out)
+        self.assertEqual(out["account"], {"expected": None, "in_use": None})
+        self.assertFalse([p for p in out["problems"] if "account" in p], out)
 
     def test_the_config_is_never_written(self):
         cd.write_json_atomic(cd.config_path(), {"sandbox_read_paths": ["~/.kube"]})

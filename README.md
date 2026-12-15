@@ -23,7 +23,8 @@ mkdir -p -m 700 ~/.config/copilot-delegate
     | sort -V | tail -1)" ~/.config/copilot-delegate/models.md
 ```
 
-Set the GitHub account Copilot runs as in `~/.config/copilot-delegate/config.json`; runs refuse to start without it:
+Runs use Copilot's own login. To make sure they run as one GitHub account, set it in
+`~/.config/copilot-delegate/config.json`; a run under another login then fails with `account_mismatch`:
 
 ```json
 {"account": {"host": "https://github.com", "login": "YOUR-LOGIN"}}
@@ -64,8 +65,7 @@ the next start.
 - GitHub Copilot CLI (`copilot`), logged in once with `copilot login`. Runs use that login; token variables
   such as `GH_TOKEN` are never passed to Copilot.
 
-Runs and sessions are kept in `~/.cache/copilot-delegate` (override: `COPILOT_DELEGATE_STATE`). A state directory
-that already holds runs from another copy of the tool is refused until it is adopted.
+Runs are kept in `~/.cache/copilot-delegate` (override: `COPILOT_DELEGATE_STATE`).
 
 Runs use the Copilot SDK. The SDK and its pinned Copilot runtime install themselves into
 `~/.cache/copilot-delegate/engine/` on first use; they are not part of this repository and are not redistributed.
