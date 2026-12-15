@@ -73,12 +73,13 @@ Copilot cannot drive its own run (`copilot-delegate approve` etc. are refused at
 ## Choosing limits per call
 
 Every call goes through one chain at both levels: rules approve the simple, certain cases; Copilot's judge decides
-the rest; what the judge does not approve comes to you. A call of a tool that can act outside the machine (`git`
-remote verbs, `gh`, `aws`, `gcloud`, `terraform`, `kubectl`, `helm`, `docker`, package managers, deploy CLIs, HTTP
-clients, `ssh`, `scp`, …) skips the judge and comes to you unless it is a known read such as `gh pr view` or
-`curl https://x`; unclear forms (unknown options, values built at run time, data on stdin) count as outward. The
-judge is told to send outward actions it recognises inside scripts to you too; that part is best effort. If the
-runtime refuses the judge, a warning says so and what the rules leave comes to you.
+the rest; what the judge does not approve comes to you. A command line that names a tool or action that can act
+outside the machine (`git` remote verbs, `gh`, `aws`, `gcloud`, `terraform`, `kubectl`, `helm`, `docker`, package
+managers, deploy CLIs, HTTP clients, `ssh`, `scp`, `publish`, `deploy`, `release`, `token`, …), anywhere in it, also
+as a path's part or inside an image or package name, skips the judge and comes to you, unless it is one plain
+command that is a known read such as `gh pr view 1` or `curl -s https://x`. So `grep kubectl Makefile` comes to you
+too. The judge is told to send outward actions it recognises inside scripts to you too; that part is best effort.
+If the runtime refuses the judge, a warning says so and what the rules leave comes to you.
 
 - **`read` — answer only, review, research.** `--tools read` offers the shell. The run is in the macOS sandbox:
   no local write succeeds anywhere but its tmp, so it changes no files; the answer is the handoff. Known local
@@ -94,8 +95,8 @@ runtime refuses the judge, a warning says so and what the rules leave comes to y
   `~/.config/copilot-delegate/config.json`.
 - **`auto` (default) — change code with review.** A single plain read such as `ls`, `cat a.txt` or `grep x f`
   (no pipes, redirections or expansions) runs at once; the judge reviews every other call, and whatever it does
-  not approve comes to you; outward-capable calls that are not known reads always come to you, also when only
-  the text shows one. Prefer
+  not approve comes to you; a line naming an outward action always comes to you unless it is one plain known
+  read. Prefer
   `--isolate` when the tree holds work you care about or several runs write at once.
 - `resume RUN_ID --tools read` continues an `auto` run read-only; `resume --tools` may only narrow a level.
 - Don't edit the tree yourself while an in-place `auto` run is active on it. In a repository with submodules,

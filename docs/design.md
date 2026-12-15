@@ -57,10 +57,12 @@ Every tool call Copilot makes goes through one chain:
 2. **The judge** (Copilot's built-in assessor) decides anything slightly complex.
 3. **The caller** decides what the judge cannot, through `wait` → `status` → `decide`.
 
-Known outward actions (push, PR and issue writes, publish, deploy, cloud and cluster changes, HTTP writes) skip the
-judge and always go to the caller, at both levels. The `copilot:delegate` agent approves them only when its request
-granted that exact action. Outward actions hidden inside scripts are left to the judge, which is told to pass them to
-the caller; this part is best-effort.
+A command line that names a tool or action able to act outside the machine (git's remote verbs, cloud, cluster,
+container and deploy CLIs, package managers, HTTP and remote-shell clients, and words such as publish, deploy and
+release) skips the judge and goes to the caller, at both levels, unless it is one plain command on a short allowlist
+of reads. The `copilot:delegate` agent approves an outward action only when its request granted that exact action.
+Outward actions hidden inside script files are left to the judge, which is told to pass them to the caller; this
+part is best-effort.
 
 There are no policy files, no allow or deny lists, and no level above `auto`.
 

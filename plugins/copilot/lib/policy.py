@@ -2,7 +2,6 @@
 the permission handler and pending caller approvals. Stdlib only: never imports the SDK, so it is testable on the
 system Python and the engine's adapters translate SDK objects to and from the plain values used here."""
 import asyncio
-import itertools
 import json
 import os
 import re
@@ -519,6 +518,15 @@ GH_READS = {
     ("repo", "view"): GHF(_GH_COMMON + " -b= --branch=", "-w --web"),
     ("auth", "status"): GHF("-h= --hostname= -a --active", "-t --show-token"),
 }
+GH_READS.update({
+    ("release", "list"): GHF("-R= --repo= --json= -q= --jq= -t= --template= -L= --limit= --exclude-drafts "
+                             "--exclude-pre-releases -O= --order="),
+    ("release", "view"): GHF(_GH_COMMON, "-w --web"),
+    ("run", "watch"): GHF("-R= --repo= -i= --interval= --exit-status --compact"),
+    ("status",): GHF("-o= --org= -e= --exclude="),
+    **{("search", kind): GHF(_GH_COMMON + " -L= --limit= --owner= --state= --label= --author= --sort= --order= "
+                             "--language=", "-w --web") for kind in ("issues", "prs", "repos", "code", "commits")},
+})
 GH_READS[("pr", "ls")] = GH_READS[("pr", "list")]
 GH_API = GHF("-X= --method= -f= --raw-field= -F= --field= -H= --header= --input@ --paginate --slurp -q= --jq= -t= "
              "--template= -i --include --silent --verbose --cache= -p= --preview= --hostname=")
@@ -549,6 +557,9 @@ AWS_TABLES = {
                    "--bucket-name-prefix": VALUE, "--bucket-region": VALUE},
     ("s3", "cp"): _S3_TRANSFER, ("s3", "mv"): _S3_TRANSFER, ("s3", "sync"): _S3_TRANSFER,
     ("sts", "get-caller-identity"): {},
+    ("configure", "list"): {},
+    ("logs", "tail"): {"--since": VALUE, "--follow": FLAG, "--format": VALUE, "--filter-pattern": VALUE,
+                       "--log-stream-names": "multi", "--log-stream-name-prefix": VALUE},
     ("logs", "filter-log-events"): {"--log-group-name": VALUE, "--log-group-identifier": VALUE,
                                     "--log-stream-names": "multi", "--log-stream-name-prefix": VALUE,
                                     "--start-time": VALUE, "--end-time": VALUE, "--filter-pattern": VALUE,
@@ -564,7 +575,7 @@ AWS_S3_CP_READ = frozenset(["--quiet", "--only-show-errors", "--no-progress", "-
 
 
 # Operands each named operation takes (pattern operations take none).
-AWS_ARITY = {("s3", "ls"): 1, ("s3", "cp"): 2}
+AWS_ARITY = {("s3", "ls"): 1, ("s3", "cp"): 2, ("logs", "tail"): 1}
 
 
 def _aws_param_file(args):
@@ -627,10 +638,6 @@ def aws_scan(sub, args):
     return True, "", pos, names
 
 
-AWS_WRITE_PREFIXES = ("create-", "delete-", "put-", "update-", "modify-", "terminate-", "stop-", "reboot-", "run-",
-                      "invoke-", "send-", "publish-", "attach-", "detach-", "associate-", "disassociate-", "enable-",
-                      "disable-", "tag-", "untag-", "register-", "deregister-", "restore-", "copy-", "import-",
-                      "set-", "add-", "remove-", "reset-", "cancel-", "rotate-", "revoke-", "authorize-")
 AWS_SECRET_WORDS = ("secret", "password", "token", "credential", "access-details")
 TF_READS = {
     ("show",): {"-no-color": FLAG, "-json": FLAG},
@@ -639,22 +646,6 @@ TF_READS = {
     ("state", "list"): {"-state": FILE, "-id": VALUE},
     ("state", "show"): {"-state": FILE, "-no-color": FLAG},
 }
-GH_WRITES = {
-    "pr": {"create", "new", "comment", "merge", "edit", "close", "reopen", "review", "ready"},
-    "issue": {"create", "new", "comment", "edit", "close", "reopen", "delete"},
-    "run": {"rerun", "cancel", "delete"},
-    "release": {"create", "new", "delete", "edit", "upload"},
-    "repo": {"create", "new", "delete", "edit", "fork", "rename", "archive"},
-    "secret": {"set", "delete", "remove"},
-    "variable": {"set", "delete", "remove"},
-    "workflow": {"run", "enable", "disable"},
-}
-TF_WRITES = {("apply",), ("destroy",), ("import",), ("taint",), ("untaint",), ("state", "rm"), ("state", "mv"),
-             ("state", "push"), ("force-unlock",)}
-KUBECTL_WRITES = {"apply", "create", "delete", "patch", "replace", "edit", "scale", "set", "label", "annotate",
-                  "expose", "run", "exec", "cp", "drain", "cordon", "uncordon", "taint", "autoscale", "attach",
-                  "port-forward"}
-KUBECTL_ROLLOUT_WRITES = {"restart", "undo", "pause", "resume"}
 
 
 # --- raw-text matching ----------------------------------------------------------------------------------------------
@@ -1125,8 +1116,6 @@ GIT_GLOBAL_VALUES = frozenset(["-C", "-c", "--git-dir", "--work-tree", "--namesp
 # Local reads whose positional words may be built at run time: none takes a word that changes what it does.
 GIT_READS = frozenset("""blame cat-file describe diff diff-files diff-index diff-tree for-each-ref log ls-files ls-tree
     merge-base name-rev rev-list rev-parse shortlog show show-branch show-ref status""".split())
-GIT_REMOTE_WRITES = frozenset(["push", "send-email", "send-pack", "http-push", "imap-send", "request-pull"])
-GIT_REMOTE_PAIRS = {("svn", "dcommit"), ("p4", "submit")}
 GIT_NETWORK = frozenset(["fetch", "pull", "clone", "ls-remote", "fetch-pack", "request-pull", "svn", "p4", "lfs",
                          "credential", "daemon", "instaweb"])
 GIT_NETWORK_SUB = {"remote": {"update", "show", "prune"}, "submodule": {"update", "foreach", "sync"}}
@@ -1168,35 +1157,56 @@ HELM_GLOBALS_CALLER = ("--kubeconfig= --kube-apiserver= --kube-token= --kube-as-
 HELM_GLOBAL_VALUES = frozenset(t[:-1] for t in (HELM_GLOBALS + " " + HELM_GLOBALS_CALLER).split() if t.endswith("="))
 HELM_READS = frozenset(["list", "ls", "status", "history", "version"])
 HELM_READ_FLAGS = "-a --all -A --all-namespaces -o= --output= --revision= -m= --max= -q --short"
-HELM_WRITES = frozenset(["install", "upgrade", "uninstall", "delete", "del", "un", "rollback", "push"])
 
 
-WRITE_WINDOW = 32  # later words the write classification tries as a subcommand's start
-# Tools that can act outside the machine. Unless the words after one are a known read, it is an outward action.
-OUTWARD_TOOLS = frozenset("""git gh aws gcloud az terraform tofu kubectl helm docker podman npm pnpm yarn bun npx pnpx
-    bunx vercel netlify fly flyctl firebase wrangler curl wget http https xh xhs scp rsync sftp ssh nc ncat
+# Names of tools that can act outside the machine, their other binary names, and the words of registry and release
+# actions. A command line holding one goes to the caller as an outward action, unless it is one plain known read.
+OUTWARD_TOOLS = frozenset("""gh aws gcloud az terraform tofu kubectl helm docker podman npm pnpm yarn bun npx pnpx bunx
+    vercel netlify fly flyctl firebase wrangler curl wget http https xh xhs scp rsync sftp ssh nc ncat
     telnet""".split())
-TF_KNOWN_READS = frozenset("plan show validate output version providers graph fmt".split())
-TF_READ_PAIRS = {("state", "list"), ("state", "show"), ("workspace", "list"), ("workspace", "show")}
-DEPLOY_CLIS = frozenset(["vercel", "netlify", "fly", "flyctl", "firebase", "wrangler"])
-DEPLOY_READS = frozenset("help version whoami ls list logs status inspect info".split())
-CLOUD_READS = frozenset("list describe get get-value show info version help".split())
-ABOUT = (["--version"], ["-v"], ["-V"], ["--help"], ["-h"], ["version"], ["help"])
-# Package-manager verbs that stay on the machine (a script or package they run is checked by name).
-PKG_LOCAL = frozenset("""install i ci add remove rm uninstall un update up upgrade run run-script test t start build
-    init link unlink pack prune dedupe audit outdated view info show ls list ll la why root prefix config cache rebuild
-    version help explain doctor fund bin search exec dlx x create""".split())
-SHIPS = re.compile(r"deploy|publish|release|ship", re.I)
-NPX_FLAGS = frozenset(["-y", "--yes", "-q", "--quiet", "--no-install", "--ignore-existing", "--no"])
-MAX_TOOL_WORDS = 64  # more outward-capable names than this in one segment is not a known read
-# Tool names whose arguments the remote-write classification decides; the text backstop looks only at these.
-TEXT_TOOLS = frozenset("""git curl wget http https xh xhs helm kubectl docker podman gcloud vercel npx gh aws terraform
-    tofu npm pnpm yarn""".split())
-
+OUTWARD_NAMES = OUTWARD_TOOLS | frozenset("""vc ntl docker-compose podman-compose git-lfs gsutil terragrunt oc eksctl
+    pulumi cdk sls serverless sam rclone twine gh-pages semantic-release lerna changeset publish unpublish deploy
+    dist-tag deprecate owner token release""".split())
+GIT_REMOTE_WORDS = frozenset("push send-email send-pack http-push imap-send request-pull dcommit submit".split())
+NAME_SPLIT = re.compile(r"[\s;&|()<>{}`$\"'\\=,!#*?\[\]~]+")
+TOKEN_SPLIT = re.compile(r"[/:@\-_.+]+")
+ABOUT = (["--version"], ["--help"], ["version"], ["help"])
+AWS_NAMED_READS = {("s3", "ls"), ("s3", "cp"), ("logs", "tail"), ("logs", "filter-log-events"),
+                   ("sts", "get-caller-identity"), ("configure", "list")}
+TF_PLAIN_READS = frozenset("plan show validate fmt output version providers".split())
+KUBECTL_EXTRA_READS = frozenset("top version explain api-resources config".split())
+KUBECTL_CONFIG_READS = frozenset(["current-context", "get-contexts", "view"])
+KUBECTL_REMOTE = frozenset("""-s --server --kubeconfig --token --username --password --client-certificate --client-key
+    --certificate-authority --insecure-skip-tls-verify --cluster --user --tls-server-name""".split())
+HELM_EXTRA_READS = frozenset("list ls status history version show get".split())
+HELM_REMOTE = frozenset("--kubeconfig --kube-apiserver --kube-token --kube-ca-file --repo --post-renderer".split())
+DOCKER_READS = frozenset("ps images logs inspect version info".split())
+PKG_READS = frozenset("ls list view outdated test t run run-script ci install i".split())
+NPX_FLAGS = frozenset(["-y", "--yes", "-q", "--quiet", "--no-install"])
+NPX_LOCAL = {"tsc": None, "jest": None, "vitest": None, "eslint": None, "prettier": None, "tsx": None, "ts-node": None,
+             "biome": None, "playwright": {"test"}, "prisma": {"generate", "validate", "format"}, "turbo": {"run"}}
+GCLOUD_DEPTH = {"config": 1, "storage": 1, "projects": 1, "functions": 1, "secrets": 1, "auth": 1, "services": 1,
+                "compute": 2, "run": 2, "pubsub": 2, "container": 2, "sql": 2, "iam": 2, "artifacts": 2, "dns": 2}
+AZ_DEPTH = {"group": 1, "vm": 1, "account": 1, "webapp": 1, "aks": 1, "keyvault": 1, "acr": 1, "storage": 2,
+            "network": 2, "sql": 2, "monitor": 2}
+CURL_FLAGS = frozenset("""-s --silent -S --show-error -L --location -f --fail --fail-with-body -i --include -I --head
+    -v --verbose -k --insecure -# --progress-bar --no-progress-meter -g --globoff -O --remote-name -J
+    --remote-header-name --compressed --http1.1 --http2 -4 --ipv4 -6 --ipv6 --create-dirs -N --no-buffer
+    --location-trusted""".split())
+CURL_VALUES = frozenset("""-H --header -o --output -A --user-agent -e --referer -u --user -m --max-time -w --write-out
+    -x --proxy -b --cookie -c --cookie-jar -r --range -C --continue-at -E --cert --connect-timeout --retry --retry-delay
+    --retry-max-time --limit-rate --resolve --cacert --capath --key --oauth2-bearer -D --dump-header --output-dir
+    --url""".split())
+WGET_FLAGS = frozenset("""-q --quiet -S --server-response --spider -nv --no-verbose -c --continue -N --timestamping
+    --no-check-certificate -v --verbose""".split())
+WGET_VALUES = frozenset("""-O --output-document --header -U --user-agent -T --timeout -t --tries -P
+    --directory-prefix""".split())
+HTTPIE_FLAGS = frozenset("""-v --verbose -h --headers -b --body -j --json --check-status -F --follow -I --ignore-stdin
+    -q --quiet -S --stream -d --download --all""".split())
+HTTPIE_VALUES = frozenset("""-a --auth -A --auth-type --timeout -o --output --verify --cert --cert-key -p --print
+    --pretty -s --style --proxy""".split())
 
 HTTP_READ_METHODS = frozenset(["GET", "HEAD"])
-CURL_VALUE_SHORT = frozenset("AbcCDeEHKmoPQrtuUwxyYz")
-HTTPIE_DATA = re.compile(r"[^=:@]*(:=@|:=|=@|@|=(?!=))")
 PYTHON = re.compile(r"python(\d+(\.\d+)*)?|pypy\d*")
 PYTHON_LOCAL_MODULES = frozenset(["json.tool", "tokenize", "ast", "dis", "py_compile", "tabnanny"])
 CODE_FLAGS = {"python": ("-c",), "node": ("-e", "--eval", "-p", "--print"), "ruby": ("-e",), "perl": ("-e", "-E"),
@@ -1221,7 +1231,8 @@ XARGS_REPLACE = frozenset(["-I", "-J", "--replace", "-i"])
 FD_EXEC = frozenset(["-x", "--exec", "-X", "--exec-batch"])
 FD_VALUE_SHORT = frozenset("tedESjocl")  # short options that take a value: the rest of a cluster is that value
 # Options of local tools that run a program of the caller's choosing.
-PROGRAM_OPTIONS = {"rg": ("--pre", "--hostname-bin"), "split": ("--filter",), "sort": ("--compress-program",)}
+PROGRAM_OPTIONS = {"rg": ("--pre", "--hostname-bin"), "split": ("--filter",), "sort": ("--compress-program",),
+                   "diff3": ("--diff-program",)}
 
 
 def _worst(decisions, reason):
@@ -1230,85 +1241,6 @@ def _worst(decisions, reason):
             if test(d):
                 return d
     return Decision("approve", reason)
-
-
-def _curl_write(args):
-    """The first transfer (curl separates them with --next) that sends a body or a method other than GET/HEAD."""
-    group = []
-    for a in args + ["--next"]:
-        if a not in ("--next", "-:"):
-            group.append(a)
-            continue
-        why = _curl_transfer(group)
-        if why:
-            return why
-        group = []
-    return None
-
-
-def _curl_transfer(args):
-    get, why = False, None
-    for k, a in enumerate(args):
-        nxt = args[k + 1] if k + 1 < len(args) else ""
-        flag, eq, val = a.partition("=")
-        if a in ("-G", "--get"):
-            get = True
-        elif flag == "--request" or flag == "-X":
-            method = val if eq and flag == "--request" else nxt
-            if method.upper() not in HTTP_READ_METHODS:
-                return f"curl --request {method}"
-        elif flag in ("--form", "--form-string", "--json"):
-            return f"curl {flag}"  # -G turns only --data into a query
-        elif flag.startswith("--data"):
-            why = why or f"curl {flag}"
-        elif flag == "--upload-file":
-            return "curl --upload-file"
-        elif a.startswith("-") and not a.startswith("--"):
-            for j, ch in enumerate(a[1:], 1):
-                if ch == "G":
-                    get = True
-                    continue
-                if ch == "X":
-                    method = a[j + 1:] or nxt
-                    if method.upper() not in HTTP_READ_METHODS:
-                        return f"curl -X {method}"
-                    break
-                if ch == "T":
-                    return "curl -T"
-                if ch == "F":
-                    return "curl -F"
-                if ch == "d":
-                    why = why or "curl -d"
-                    break
-                if ch in CURL_VALUE_SHORT:
-                    break
-    return None if get else why
-
-
-def _http_write(name, args):
-    """A curl, wget or HTTPie call that sends a body or a method other than GET/HEAD, else None."""
-    if name == "curl":
-        return _curl_write(args)
-    if name == "wget":
-        for k, a in enumerate(args):
-            flag, eq, val = a.partition("=")
-            if flag in ("--post-data", "--post-file", "--body-data", "--body-file"):
-                return f"wget {flag}"
-            if flag == "--method":
-                method = val if eq else (args[k + 1] if k + 1 < len(args) else "")
-                if method.upper() not in HTTP_READ_METHODS:
-                    return f"wget --method {method}"
-        return None
-    pos = [a for a in args if not a.startswith("-")]
-    if any(a in ("-f", "--form", "--multipart") for a in args):
-        return f"{name} --form"
-    if pos and pos[0].isalpha() and pos[0].isupper():
-        if pos[0] not in HTTP_READ_METHODS:
-            return f"{name} {pos[0]}"
-        pos = pos[1:]
-    if any(HTTPIE_DATA.match(a) for a in pos[1:]):
-        return f"{name} with request data"
-    return None
 
 
 SED_UNPARSED = "a sed script that does not parse here"  # as the other -i reading, sed would reject it
@@ -1515,25 +1447,6 @@ def _awk_programs(args, dyn):
     return progs
 
 
-def _deploy_write(name, args):
-    """A push or deploy by a tool outside the remote tables. Option values are not known, so any early positional
-    word counts: a wrong hit only asks the caller."""
-    if name == "npx":
-        k = 0
-        while k < len(args) and args[k].startswith("-"):
-            k += 2 if args[k] in ("-p", "--package", "-c", "--call") else 1
-        return _deploy_write(args[k].rsplit("/", 1)[-1].partition("@")[0], args[k + 1:]) if k < len(args) else None
-    words = [a for a in args if not a.startswith("-")]
-    if name in ("docker", "podman") and ("push" in words[:3] or "--push" in args):
-        return f"{name} push"
-    if name == "gcloud" and "deploy" in words:
-        return "gcloud deploy"
-    if name == "vercel" and (words[:1] == ["deploy"] or "--prod" in args or
-                             not words and not {"-h", "--help", "-v", "--version"} & set(args)):
-        return "vercel deploy"
-    return None
-
-
 FIND_VALUE = frozenset("""-name -iname -path -ipath -wholename -iwholename -regex -iregex -lname -ilname -type -xtype
     -user -group -uid -gid -perm -size -mtime -atime -ctime -mmin -amin -cmin -Btime -Bmin -newer -anewer -cnewer
     -samefile -links -inum -maxdepth -mindepth -fstype -flags""".split())
@@ -1545,7 +1458,7 @@ def _find_dynamic_predicate(args, dyn):
     while k < len(args) and args[k] in ("-H", "-L", "-P", "-E", "-X", "-s", "-x", "-d", "-f"):
         k += 2 if args[k] == "-f" else 1
     while k < len(args) and not args[k].startswith("-") and args[k] not in ("(", "!", ")", ","):
-        if dyn[k] and not args[k]:  # no literal start: it may expand to a predicate
+        if dyn[k] is True or dyn[k] and not args[k]:  # split, or no literal start: it may expand to a predicate
             return "find with a path built at run time"
         k += 1
     while k < len(args):
@@ -1558,22 +1471,37 @@ def _find_dynamic_predicate(args, dyn):
     return None
 
 
-def _tool_name(word):
-    return word.rsplit("/", 1)[-1].casefold().lstrip("!").partition("@")[0]  # npx vercel@latest
+def _ansi_c(text):
+    """`$'…'` strings with their escapes decoded, so `$'\\x67h'` shows as `gh`."""
+    def dec(m):
+        return re.sub(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3})",
+                      lambda e: chr(int(e.group(1)[1:], 16) if e.group(1)[0] in "xuU" else int(e.group(1), 8)),
+                      m.group(1))
+    return re.sub(r"\$'((?:[^'\\]|\\.)*)'", dec, text)
 
 
-def _shell_segments(text):
-    """(words, stdin) of each simple command as the shell splits `text`: quoted text stays one word (newlines
-    included), `$` stays where an expansion is, and `stdin` is whether a pipe or an input redirection feeds it."""
-    segs, words, cur, quote, have, prev = [], [], [], None, False, ""
-    i, n = 0, len(text)
+def outward_name(text):
+    """The first outward name the text holds as a word, a path's part or a token of an image or package name, in
+    the text as written, with quotes and backslashes removed, and with `$'…'` decoded; else None."""
+    words = set()
+    for variant in (text, text.replace("\\\n", ""), re.sub(r"[\"'\\]", "", text), _ansi_c(text)):
+        for w in NAME_SPLIT.split(re.sub(r"https?://", " ", variant.casefold())):  # a URL's scheme is no command
+            if w:
+                words.add(w)
+                words.update(TOKEN_SPLIT.split(w))
+    hit = words & OUTWARD_NAMES
+    if hit:
+        return min(hit)
+    if "git" in words and words & GIT_REMOTE_WORDS:
+        return "git " + min(words & GIT_REMOTE_WORDS)
+    return None
 
-    def end(delim):
-        nonlocal words, prev
-        if words:
-            segs.append((words, prev == "|" or delim == "<"))
-        words, prev = [], delim
 
+def _plain_argv(text):
+    """The words of one plain simple command as [(word, dynamic)], or None: no operator, redirection, substitution,
+    glob, comment or assignment, a literal unqualified name, and expansions only inside double quotes."""
+    text = text.replace("\\\n", "").strip()  # a line continuation, as the shell reads it
+    words, cur, dyn, have, quote, i, n = [], [], False, False, None, 0, len(text)
     while i < n:
         ch = text[i]
         if quote == "'":
@@ -1582,43 +1510,166 @@ def _shell_segments(text):
             else:
                 cur.append(ch)
         elif quote == '"':
-            if ch == "\\" and i + 1 < n:
+            if ch == '"':
+                quote = None
+            elif ch == "\\" and i + 1 < n and text[i + 1] in '$`"\\':
                 i += 1
                 cur.append(text[i])
-            elif ch == '"':
-                quote = None
+            elif ch == "`" or (ch == "$" and text[i + 1:i + 2] in ("(", "")):
+                return None
             else:
+                dyn = dyn or ch == "$"
                 cur.append(ch)
         elif ch in "'\"":
             quote, have = ch, True
         elif ch == "\\" and i + 1 < n:
             i += 1
             cur.append(text[i])
-        elif ch.isspace() or ch in ";&|()<>{}`":
+        elif ch.isspace():
             if cur or have:
-                words.append("".join(cur))
-                cur, have = [], False
-            if not ch.isspace() or ch == "\n":
-                end(ch)
+                words.append(("".join(cur), dyn))
+            cur, dyn, have = [], False, False
+        elif ch in ";&|()<>{}`$*?[]\n" or (ch in "#~" and not cur and not have):
+            return None
         else:
             cur.append(ch)
         i += 1
+    if quote:
+        return None
     if cur or have:
-        words.append("".join(cur))
-    end("")
-    return segs
+        words.append(("".join(cur), dyn))
+    if not words or words[0][1] or "/" in words[0][0] or re.match(r"[A-Za-z_]\w*\+?=", words[0][0]):
+        return None
+    return words
+
+
+def _dynamic_allowed(name, words, k):
+    """A double-quoted expansion only in a header value or in a URL after a literal `scheme://host/`."""
+    w = words[k][0]
+    head = w[:w.index("$")] if "$" in w else w
+    if re.match(r"https?://[^/$]+/", head):
+        return True
+    prev = words[k - 1][0] if k else ""
+    if name in ("curl", "wget"):
+        return ":" in head and (prev in ("-H", "--header") or head.startswith(("-H", "--header=")))
+    return name in ("http", "https", "xh", "xhs") and bool(re.match(r"[A-Za-z0-9-]+:[^=@]", head + " "))
+
+
+def _docker_read(args):
+    k = 0
+    while k < len(args) and args[k].startswith("-"):
+        flag, eq, val = args[k].partition("=")
+        if flag not in ("--context", "-c") or (val if eq else args[k + 1:k + 2] and args[k + 1]) != "default":
+            return False
+        k += 1 if eq else 2
+    if k >= len(args):
+        return False
+    verb, rest = args[k], args[k + 1:]
+    if verb == "compose":
+        j = 0
+        while j < len(rest) and rest[j] in ("-f", "--file", "-p", "--project-name"):
+            j += 2
+        verb, rest = (rest[j], rest[j + 1:]) if j < len(rest) else ("", [])
+        if verb not in ("ps", "logs", "config"):
+            return False
+    elif verb not in DOCKER_READS:
+        return False
+    return not any(a.partition("=")[0] in ("-H", "--host", "--context") for a in rest)
+
+
+def _npx_read(args):
+    k = 0
+    while k < len(args) and args[k] in NPX_FLAGS:
+        k += 1
+    if k >= len(args):
+        return False
+    pkg = args[k]
+    pkg = "@" + pkg[1:].partition("@")[0] if pkg.startswith("@") else pkg.partition("@")[0]
+    if pkg not in NPX_LOCAL:
+        return False
+    rest = args[k + 1:]
+    need = NPX_LOCAL[pkg]
+    return (need is None or bool(rest) and rest[0] in need) and outward_name(" ".join(rest)) is None
+
+
+def _cloud_read(args, depths, verbs):
+    """The verb at a fixed place: after a known group's fixed number of words, before any option."""
+    if not args or args[0] not in depths:
+        return False
+    depth = depths[args[0]]
+    head = args[:depth + 1]
+    if len(head) <= depth or any(a.startswith("-") for a in head) or head[depth] not in verbs:
+        return False
+    if head[depth] in ("get-value", "ls") and args[0] not in ("config", "storage"):
+        return False
+    return not any(a.partition("=")[0] == "--flags-file" for a in args)
+
+
+def _options_read(args, flags, values, short_flags, short_values, positional):
+    """Every option known and harmless (a short cluster read letter by letter), and every operand accepted."""
+    k = 0
+    while k < len(args):
+        a = args[k]
+        if a == "-" or not a.startswith("-"):
+            if not positional(a):
+                return False
+        elif a.startswith("--"):
+            flag, eq, _ = a.partition("=")
+            if flag in values:
+                if flag == "--url" and not positional(a.partition("=")[2] if eq else args[k + 1:k + 2] and args[k + 1]):
+                    return False
+                k += 0 if eq else 1
+            elif flag not in flags or eq:
+                return False
+        elif a in flags:
+            pass
+        else:
+            for j, c in enumerate(a[1:]):
+                if c in short_values:
+                    k += 0 if a[j + 2:] else 1
+                    break
+                if c not in short_flags:
+                    return False
+        k += 1
+    return k == len(args)
+
+
+def _url(word):
+    return bool(word) and word.startswith(("http://", "https://"))
+
+
+def _curl_read(args):
+    return _options_read(args, CURL_FLAGS, CURL_VALUES, set("sSLfiIvk#OJg46N"), set("HoAeumwxbcrCED"), _url)
+
+
+def _wget_read(args):
+    return _options_read(args, WGET_FLAGS, WGET_VALUES, set("qScNv"), set("OUTtP"), _url)
+
+
+def _httpie_read(args):
+    pos = []
+    if not _options_read(args, HTTPIE_FLAGS, HTTPIE_VALUES, set("vhbjFIqSd"), set("aAops"),
+                         lambda a: pos.append(a) or True):
+        return False
+    if pos and re.fullmatch(r"[A-Za-z]+", pos[0]) and len(pos) > 1:
+        if pos[0].upper() not in HTTP_READ_METHODS:
+            return False
+        pos = pos[1:]
+    # after the URL only query items (`a==b`) and headers (`H:v`), never data, a file or a raw body
+    return bool(pos) and _url(pos[0]) and all(re.match(r"[^:=@]+(==|:(?![=@]))", a) for a in pos[1:])
 
 
 # Tools with options that run a program: a word built at run time must not be able to become an option.
-LITERAL_OPTIONS = frozenset(["fd", "rg", "diff", "split", "sort"])
+LITERAL_OPTIONS = frozenset(["fd", "rg", "diff", "diff3", "split", "sort"])
 
 
 def _option_built(args, dyn):
-    """A word built at run time with no literal start, or starting with `-`, before any `--`."""
+    """A word built at run time before any `--` that may become an option: it splits into words (unquoted, or
+    `"$@"`), or it has no literal start, or starts with `-`."""
     for a, d in zip(args, dyn):
         if a == "--" and not d:
             return False
-        if d and not a.startswith(("<(", ">(")) and (not a or a.startswith("-")):
+        if d and not a.startswith(("<(", ">(")) and (d is True or not a or a.startswith("-")):
             return True
     return False
 
@@ -1690,21 +1741,6 @@ KUBECTL_FLAGS = {v: _pflag(f"{spec} {KUBECTL_GLOBALS}") for v, spec in KUBECTL_R
 KUBECTL_CALLER = _pflag(KUBECTL_GLOBALS_CALLER)
 HELM_FLAGS = _pflag(f"{HELM_READ_FLAGS} {HELM_GLOBALS}")
 HELM_CALLER = _pflag(HELM_GLOBALS_CALLER)
-
-
-def _neutral(w):
-    """A word built at run time with its literal option name or prefix kept and the rest read as GET (lower case
-    after a short option, so `-s` does not become curl's -sG)."""
-    if "://" in w or w.startswith(("http", ":", "/")):
-        return w  # a URL stays a URL (HTTPie: a method in its place would turn a data item into the URL)
-    m = re.match(r"[^=]+=+", w)
-    if m:  # every = kept: HTTPie's q==v is a query, q=v a body field
-        return m.group() + "GET"
-    if w.startswith("s3://"):
-        return "s3://GET"
-    if len(w) >= 2 and w[0] == "-" and w[1].isalpha() and not w.startswith("--"):
-        return w + "get"  # the whole literal cluster: -sSd"$b" is still -d
-    return "GET"
 
 
 def _submitted(seg):
@@ -2236,29 +2272,6 @@ class Policy:
         endpoint = scan.operands[0] if scan.operands else None
         return scan, endpoint, method, fields
 
-    @staticmethod
-    def _gh_api_raw_write(args):
-        """The broad side for a `gh api` the scan cannot read: any method other than GET or any field flag."""
-        for k, a in enumerate(args):
-            nxt = args[k + 1] if k + 1 < len(args) else ""
-            if a.startswith("--"):
-                name, eq, val = a[2:].partition("=")
-                if name in ("field", "raw-field", "input"):
-                    return True
-                if name == "method" and (val if eq else nxt).upper() != "GET":
-                    return True
-            elif a.startswith("-") and len(a) > 1:
-                body = a[1:]
-                head = body.partition("=")[0]  # after `=` comes a value (pflag), not more flags
-                if "f" in head or "F" in head:
-                    return True
-                x = head.find("X")
-                rest = body[x + 1:]
-                rest = rest[1:] if rest.startswith("=") else rest
-                if x >= 0 and (rest or nxt).upper() != "GET":
-                    return True
-        return False
-
     def _gh(self, seg):
         sub = tuple(seg.sub)
         if sub[:1] == ("api",):
@@ -2289,8 +2302,8 @@ class Policy:
         if len(seg.sub) < 2:
             return None
         service, op = seg.sub[0], seg.sub[1]
-        named = (service, op) in (("s3", "ls"), ("s3", "cp"), ("sts", "get-caller-identity"),
-                                  ("logs", "filter-log-events"), ("logs", "get-log-events"))
+        named = (service, op) in (("s3", "ls"), ("s3", "cp"), ("sts", "get-caller-identity"), ("logs", "tail"),
+                                  ("logs", "filter-log-events"), ("logs", "get-log-events"), ("configure", "list"))
         if not (named or op.startswith(("describe-", "get-", "list-"))):
             return None
         ok, why, pos, names = aws_scan(seg.sub, seg.args)
@@ -2382,55 +2395,6 @@ class Policy:
             return "gh auth status --show-token"
         return None
 
-    def remote_write(self, seg):
-        """A known mutation (plan §4 `remote_write`), or None."""
-        name, sub, args = seg.name, seg.sub, seg.args
-        if name == "git" and sub[:1] == ["push"]:
-            return "git push"
-        if name == "gh" and len(sub) >= 2 and sub[1] in GH_WRITES.get(sub[0], ()):
-            return f"gh {sub[0]} {sub[1]}"
-        if name == "gh" and sub[:1] == ["api"]:
-            scan, endpoint, method, fields = self._gh_api(args)
-            if not scan.ok:
-                if self._gh_api_raw_write(args):
-                    return "gh api with a write method or fields"
-            elif endpoint != "graphql" and ((method is not None and method != "GET") or (fields and method is None)):
-                return "gh api with a write method or fields"
-            elif endpoint == "graphql" and any("mutation" in v.casefold() for _, v in fields):
-                return "gh api graphql mutation"
-        if name == "aws" and len(sub) >= 2:
-            service, op = sub[0], sub[1]
-            if op.casefold().startswith(AWS_WRITE_PREFIXES):
-                return f"aws {service} {op}"
-            if service == "s3":
-                if op in ("rm", "rb", "mb"):
-                    return f"aws s3 {op}"
-                if op in ("cp", "sync", "mv"):
-                    ok, _, pos, _ = aws_scan(sub, args)
-                    if not ok:
-                        # broad side: any s3:// word after another operand, or two of them (mv: any)
-                        pos = [a for a in args if not a.startswith("-") or a == "-"]
-                        s3 = [k for k, a in enumerate(pos) if a.startswith("s3://")]
-                        if s3 and (op == "mv" or len(s3) > 1 or s3[-1] > 0):
-                            return f"aws s3 {op}"
-                    elif op == "mv" and any(p.startswith("s3://") for p in pos):
-                        return "aws s3 mv"
-                    elif op in ("cp", "sync") and any(p.startswith("s3://") for p in pos[1:]):
-                        return f"aws s3 {op} to s3"
-        if name == "terraform":
-            key = tuple(sub[:2]) if sub[:1] == ["state"] else tuple(sub[:1])
-            if key in TF_WRITES:
-                return "terraform " + " ".join(key)
-        if name in ("npm", "pnpm") and sub[:1] == ["publish"]:
-            return f"{name} publish"
-        if name == "yarn" and (sub[:1] == ["publish"] or sub[:2] == ["npm", "publish"]):
-            return "yarn publish"
-        if name == "gh" and sub[:1] == ["api"]:
-            scan, endpoint, method, _ = self._gh_api(args)
-            if scan.ok and endpoint == "graphql" and method is not None and method != "GET":
-                return f"gh api graphql with method {method}"
-        return None
-
     def deny_hit(self, text, rules):
         """The matching rule (a command's leading words, or the raw text), or None."""
         try:
@@ -2456,10 +2420,9 @@ class Policy:
         return None
 
     def decide_shell_read(self, text):
-        """Known local commands and shell grammar run: the sandbox blocks local writes. A known remote mutation is
-        denied, a known read of a remote tool approved, anything else goes to the caller."""
-        d = self._deny_checks(text) or self._read_text(text, 0)
-        return d if d.verdict == "deny" else self._outward(text, d) or d
+        """Known local commands and shell grammar run: the sandbox blocks local writes. A line naming an outward
+        action goes to the caller with the outward mark unless it is one known read; anything unknown asks too."""
+        return self._deny_checks(text) or self._outward(text) or self._read_text(text, 0)
 
     def _read_text(self, text, depth):
         funcs = set()
@@ -2514,12 +2477,6 @@ class Policy:
         if dyn[0]:
             return Decision("caller", "the command name is assembled at run time")
         name, args, seg = argv[0].rsplit("/", 1)[-1].casefold(), argv[1:], self._read_seg(argv)
-        # the expanded part of a word counts as GET: a write that holds whatever it expands to is denied, one that
-        # depends on it asks below
-        known = [argv[0], *(_neutral(w) if d else w for w, d in zip(args, dyn[1:]))] if any(dyn[1:]) else argv
-        why = self._read_remote_write(name, self._read_seg(known) if known is not argv else seg, known[1:])
-        if why:
-            return Decision("caller", f"{why} is an outward action", outward=True)
         why = self._dynamic_why(name, args, dyn[1:])
         if why:
             soft.append(Decision("caller", why))
@@ -2560,47 +2517,6 @@ class Policy:
                         or (d == "q" and j in dirs) for j, d in enumerate(dyn)):
                 return None
         return f"{name} with a word built at run time"
-
-    def _read_remote_write(self, name, seg, args):
-        if name == "git":
-            sub, rest, _, _ = _git_head(args)
-            if sub in GIT_REMOTE_WRITES or (sub == "lfs" and rest[:1] == ["push"]) or \
-                    (sub, next((a for a in rest if not a.startswith("-")), None)) in GIT_REMOTE_PAIRS:
-                return f"git {sub}"
-            return None
-        if name in ("curl", "wget", "http", "https", "xh", "xhs"):
-            return _http_write(name, args)
-        if name == "helm":
-            sub = _tool_verb(args, HELM_GLOBAL_VALUES)[0]
-            return f"helm {sub}" if sub in HELM_WRITES else None
-        if name == "kubectl":
-            verb, rest, _ = _tool_verb(args, KUBECTL_GLOBAL_VALUES)
-            if verb in KUBECTL_WRITES:
-                return f"kubectl {verb}"
-            ops, j = [], 0
-            while j < len(rest):  # flags may stand between rollout and its action
-                if rest[j].startswith("-"):
-                    j += 2 if rest[j] in KUBECTL_GLOBAL_VALUES else 1
-                    continue
-                ops.append(rest[j])
-                j += 1
-            if verb == "rollout" and ops[:1] and ops[0] in KUBECTL_ROLLOUT_WRITES:
-                return f"kubectl rollout {ops[0]}"
-            return None
-        if name in ("docker", "podman", "gcloud", "vercel", "npx"):
-            return _deploy_write(name, args)
-        why = self.remote_write(seg) if seg is not None else None
-        if why or name not in SKIP:
-            return why
-        # options the read side does not know may stand before the subcommand, and an option's value may look like
-        # one: try each later word as the subcommand's start
-        for j, a in enumerate(args[:WRITE_WINDOW]):
-            if j and not a.startswith("-"):
-                later = self._read_seg([name, *args[j:]])
-                why = self.remote_write(later) if later is not None else None
-                if why:
-                    return why
-        return None
 
     def _read_wrapped(self, name, args, dyn, cmd, depth):
         """The verdict for a command that runs other commands (wrappers, find -exec, shells, eval, watch), else
@@ -2873,8 +2789,8 @@ class Policy:
         return Decision("approve", f"helm {verb}")
 
     def decide_shell_auto(self, text):
-        """At auto the rules deny self-control, send known outward actions to the caller and approve commands that
-        are read-only by themselves; the judge decides the rest."""
+        """At auto the rules deny self-control, send lines naming an outward action to the caller and approve
+        commands that are read-only by themselves; the judge decides the rest."""
         d = self._deny_checks(text) or self._outward(text)
         if d:
             return d
@@ -2908,138 +2824,113 @@ class Policy:
                            and "C" in a for a in args + longs if a.startswith("-"))
         return True
 
-    def _outward(self, text, d=None):
-        d = d or self._read_text(text, 0)
-        if d.outward:
-            return d
-        why = self._text_outward(text)
-        return Decision("caller", f"{why} is an outward action", outward=True) if why else None
-
-    def _text_outward(self, text, depth=0):
-        """The backstop over the raw text, which only escalates. Every outward-capable tool name in it, also inside
-        quotes or behind any wrapper, must be followed by a known read; a quoted argument holding shell is read again
-        as text. Two looser readings (quotes as spaces, quotes removed) catch known writes split by quoting."""
-        for words, stdin in _shell_segments(text):
-            if sum(_tool_name(w) in OUTWARD_TOOLS for w in words) > MAX_TOOL_WORDS:
-                return "too many outward-capable commands to check"
-            for i, w in enumerate(words):
-                name = _tool_name(w)
-                if name in OUTWARD_TOOLS and not self._known_read(name, words[i + 1:], stdin):
-                    return f"{name} without a known read"
-            for w in words if depth < 4 else ():
-                if re.search(r"[\s;&|()<>{}`]", w):
-                    why = self._text_outward(w, depth + 1)
-                    if why:
-                        return why
-        if depth:
+    def _outward(self, text):
+        """An outward action for any command line naming an outward-capable tool or action, unless the line is one
+        plain simple command that is a known read."""
+        name = outward_name(text)
+        if name is None:
             return None
-        for flat in (re.sub(r"[\\'\"]", " ", text), re.sub(r"[\\'\"]", "", text)):
-            for part in re.split(r"[;&|()<>{}`\n]", flat):
-                why = self._text_part(part.split())
-                if why:
-                    return why
-        return None
+        words = _plain_argv(text)
+        tool = words[0][0].casefold() if words else ""
+        if words and all(not d or _dynamic_allowed(tool, words, k) for k, (_, d) in enumerate(words)) and \
+                self._known_read(tool, [w for w, _ in words]):
+            return None
+        return Decision("caller", f"names {name}: an outward action unless it is a known read", outward=True)
 
-    def _text_part(self, words):
-        """A known write in one loosely read segment."""
-        for k in range(len(words) - 2, -1, -1):  # --opt="$v" became `--opt= $v`: one word again
-            if words[k].startswith("-") and words[k].endswith("="):
-                words[k:k + 2] = [words[k] + words[k + 1]]
-        plain = []
-        for w in words:  # a word that is only an expansion counts as GET, as in the structured path
-            m = re.fullmatch(r"(--?[\w-]+=|-[A-Za-z]+)?\$(\w+|\{[^}]*\})", w)
-            plain.append(_neutral(m.group(1) or "") if m else w)
-        split = [x for w in plain for x in (w.split("=", 1) if w.startswith("-") else [w]) if x]
-        for words in (plain, split):
-            if sum(_tool_name(w) in TEXT_TOOLS for w in words) > MAX_TOOL_WORDS:
-                return "too many outward-capable commands to check"
-            for i, w in enumerate(words):
-                name = _tool_name(w)
-                if name in TEXT_TOOLS:
-                    argv = [name] + words[i + 1:]
-                    why = self._read_remote_write(name, self._read_seg(argv), argv[1:])
-                    if why:
-                        return why
-        return None
-
-    def _package_local(self, name, args, stdin):
-        """A package-manager command that stays on the machine: a known local verb, and no script or package whose
-        name says it ships."""
-        if args[0].startswith("-") and (name == "bun" or self._read_seg([name, *args]) is None):
-            return False
-        ops = [a for a in args if not a.startswith("-")]
-        if not ops:
-            return True
-        if {"publish", "deploy"} & set(ops) or any(SHIPS.search(a) for a in ops[:3]):
-            return False
-        verb = ops[0]
-        if verb in ("exec", "dlx", "x", "create"):
-            return self._known_read("npx", args[args.index(verb) + 1:], stdin)
-        return verb in PKG_LOCAL or name != "npm"  # yarn, pnpm and bun run a script by its bare name
-
-    def _known_read(self, name, args, stdin=False):
-        """Whether an outward-capable tool with these arguments (as written: `$` marks an expansion) is a known read.
-        Anything else, unclear forms included, is treated as an outward action."""
-        if not args:
-            return name not in DEPLOY_CLIS  # a bare vercel deploys
+    def _known_read(self, name, argv):
+        """Whether one plain command is on the read allowlist: a literal verb path with options known for it."""
+        args = argv[1:]
         if args in ABOUT:
             return True
-        if name == "git":  # only its remote verbs are outward; the read rules decide the rest
-            return any("$" in a for a in args[:1]) or self._read_remote_write("git", None, args) is None
-        # a word built at run time with no literal start may be an option or a subcommand
-        if any(re.match(r"[$`]|-.*[$`]", a) for a in args):
-            return False
-        if name in ("curl", "wget", "http", "https", "xh", "xhs"):
-            # a URL with a literal scheme stays a URL whatever its expansions hold
-            if any(("$" in a or "`" in a) and not a.startswith(("http://", "https://")) for a in args):
+        if name in ("gh", "aws"):
+            return self._table_read(name, argv)
+        if name in ("terraform", "tofu"):
+            seg = self._read_seg(["terraform", *args])
+            if seg is None or seg.name != "terraform" or not seg.sub:
                 return False
-            if name == "curl" and any("K" in a if a[1:2] != "-" else a.partition("=")[0] == "--config"
-                                      for a in args if a.startswith("-")):
+            if seg.sub[0] == "state":
+                chk = self.builtin(seg)
+                return bool(chk and chk["flags_ok"] and chk["form_ok"])
+            if seg.sub[0] not in TF_PLAIN_READS:
                 return False
-            if name not in ("curl", "wget") and stdin and not {"--ignore-stdin", "-I"} & set(args):
-                return False
-            return _http_write(name, args) is None
-        if name in ("npx", "pnpx", "bunx"):
-            k = 0
-            while k < len(args) and args[k].startswith("-"):
-                if args[k] in ("-p", "--package"):
-                    k += 2
-                elif args[k] in NPX_FLAGS:
-                    k += 1
-                else:
-                    return False
-            pkg = _tool_name(args[k]) if k < len(args) else ""
-            return pkg not in OUTWARD_TOOLS or self._known_read(pkg, args[k + 1:], stdin)
-        if name in ("kubectl", "helm"):
-            return (self._read_kubectl if name == "kubectl" else self._read_helm)(args).verdict == "approve"
+            ops = [a for a in seg.args if not a.startswith("-")]
+            return (seg.sub[0] != "fmt" or "-check" in seg.args) and \
+                (seg.sub[0] != "providers" or ops in ([], ["schema"]))
+        if name == "kubectl":
+            return self._read_kubectl(args).verdict == "approve" or self._cluster_read(
+                args, ("-n", "--namespace", "--context"), KUBECTL_EXTRA_READS, KUBECTL_REMOTE,
+                lambda verb, ops: verb != "config" or ops[:1] and ops[0] in KUBECTL_CONFIG_READS)
+        if name == "helm":
+            return self._read_helm(args).verdict == "approve" or self._cluster_read(
+                args, ("-n", "--namespace", "--kube-context"), HELM_EXTRA_READS, HELM_REMOTE, lambda verb, ops: True)
         if name in ("docker", "podman"):
-            return not args[0].startswith("-") and not {"push", "login", "--push"} & set(args)
-        if name == "rsync":
-            return not any(":" in a for a in args if not a.startswith("-"))
-        if name in DEPLOY_CLIS:
-            return args[0] in DEPLOY_READS
-        if name in ("gcloud", "az"):
-            path = list(itertools.takewhile(lambda a: not a.startswith("-"), args))
-            return bool(path) and path[-1] in CLOUD_READS
+            return _docker_read(args)
         if name in ("npm", "pnpm", "yarn", "bun"):
-            return self._package_local(name, args, stdin)
-        seg = self._read_seg([name, *args])
-        if seg is None:
+            return self._package_read(name, argv)
+        if name in ("npx", "pnpx", "bunx"):
+            return _npx_read(args)
+        if name in ("gcloud", "az"):
+            return _cloud_read(args, GCLOUD_DEPTH if name == "gcloud" else AZ_DEPTH,
+                               {"list", "describe", "get-value", "ls"} if name == "gcloud" else {"list", "show"})
+        if name == "curl":
+            return _curl_read(args)
+        if name == "wget":
+            return _wget_read(args)
+        if name in ("http", "https", "xh", "xhs"):
+            return _httpie_read(args)
+        return False
+
+    def _table_read(self, name, argv):
+        seg = self._read_seg(argv)
+        if seg is None or seg.name != name:
             return False
-        if seg.name == "terraform":
-            return bool(seg.sub) and (seg.sub[0] in TF_KNOWN_READS or tuple(seg.sub[:2]) in TF_READ_PAIRS or
-                                      tuple(seg.args[:1] and [seg.sub[0], seg.args[0]]) in TF_READ_PAIRS)
+        if name == "aws" and not ((tuple(seg.sub[:2]) in AWS_NAMED_READS) or
+                                  (len(seg.sub) > 1 and seg.sub[1].startswith(("describe-", "list-", "get-")))):
+            return False
         if name == "gh" and seg.sub[:1] == ["api"]:
             scan, endpoint, method, fields = self._gh_api(seg.args)
-            if endpoint == "graphql":
-                return scan.ok and method in (None, "GET") and bool(fields) and all(
-                    "mutation" not in v.casefold() for _, v in fields) and any(
-                    v.partition("=")[0] == "query" and v.partition("=")[2].lstrip().startswith(("query", "{"))
-                    for _, v in fields)
-        if name in ("gh", "aws"):
-            chk = self.builtin(seg)
-            return bool(chk and chk["flags_ok"] and chk["form_ok"]) and self._read_remote_write(name, seg, args) is None
-        return False
+            if not scan.ok or method not in (None, "GET") or any(f == "--input" for f, _ in fields) or \
+                    any(v.partition("=")[2].startswith("@") for _, v in fields):
+                return False
+            if endpoint != "graphql":
+                return not fields
+            queries = [v.partition("=")[2] for _, v in fields if v.partition("=")[0] == "query"]
+            return bool(queries) and all(q.lstrip().startswith(("query", "{")) for q in queries) and \
+                not any("mutation" in v.casefold() for _, v in fields)
+        chk = self.builtin(seg)
+        return bool(chk and chk["flags_ok"] and chk["form_ok"])
+
+    @staticmethod
+    def _cluster_read(args, globals_, verbs, remote, more):
+        k = 0
+        while k < len(args) and args[k].startswith("-"):
+            if args[k].partition("=")[0] not in globals_:
+                return False
+            k += 1 if "=" in args[k] else 2
+        if k >= len(args) or args[k] not in verbs:
+            return False
+        rest = args[k + 1:]
+        if any(a.partition("=")[0] in remote or a.startswith("--as") for a in rest):
+            return False
+        return bool(more(args[k], [a for a in rest if not a.startswith("-")]))
+
+    def _package_read(self, name, argv):
+        if name == "bun":
+            if argv[1:2] and argv[1].startswith("-"):
+                return False
+            ops = [a for a in argv[1:] if not a.startswith("-")]
+        else:
+            seg = self._read_seg(argv)
+            if seg is None:
+                return False
+            ops = [*seg.sub, *(a for a in seg.args if not a.startswith("-"))]
+        if not ops:
+            return True
+        if ops[0] not in PKG_READS:
+            return False
+        # a script, and what it is given, must not name an outward action
+        return ops[0] not in ("run", "run-script", "test", "t") or outward_name(" ".join(ops[1:])) is None and \
+            (ops[0] not in ("run", "run-script") or len(ops) > 1)
 
     def decide_shell(self, text, level=None):
         level = level or self.level
@@ -3049,7 +2940,7 @@ class Policy:
         """`text` is the input, or None when the arguments carry no single input; `every` is all their string
         values, which the deny checks also cover."""
         for extra in ([every] if every and every != text else []):
-            d = self._deny_checks(extra)
+            d = self._deny_checks(extra) or self._outward(extra)
             if d:
                 return d
         if text is None:

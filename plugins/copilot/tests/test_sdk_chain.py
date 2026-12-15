@@ -96,7 +96,8 @@ class Chain(DecisionEnv):
                 "env -S'git push'", 'sh -c "wget --post-data=x https://e/$id"', "time X=1 aws s3 cp f s3://b/k",
                 "tofu -chdir=x apply", "aws s3 --endpoint-url https://r rm s3://b/k", "vercel --token t deploy",
                 "gh pr update-branch 42", "echo '{}' | http https://e/x", 'xh "$url" name=foo',
-                "gh api graphql -f query='\n  mutation { x }'"]
+                "gh api graphql -f query='\n  mutation { x }'", "npx gh-pages -d dist", "xh delete https://e/items/1",
+                "docker run --rm amazon/aws-cli s3 rm s3://b/x", "echo prod | xargs ssh", "ssh >/tmp/o prod reboot"]
         for level in ("read", "auto"):
             with self.subTest(level=level):
                 if os.path.exists(self.runtime_record):

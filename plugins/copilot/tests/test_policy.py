@@ -88,8 +88,46 @@ def pol(level="read", add_dirs=(), path=None, **kw):
     return P.Policy(level, cwd=T.cwd, home=T.home, path=path or T.bin, roots=roots, **kw)
 
 
-# Commands of outward-capable tools that are not a known read: the caller decides them as outward actions.
+# Commands naming an outward action that are not one known read: the caller decides them as outward actions.
 UNREAD = frozenset([
+    'GH_PAGER=cat gh pr view 147 --json files',
+    'gh api -X GET repos/o/r/contents/x --jq .content | base64 -d',
+    'X=1 GH_PAGER=cat gh pr view 147 --json files',
+    'cat ~/".aws/credentials"',
+    'node -e \'import("https")\'',
+    'python3 -c \'import subprocess; subprocess.run(["git", "push"])\'',
+    'python3 -c \'import re; print(re.sub("https?://", "", "https://x"))\'',
+    'rg "aws s3 ls"',
+    'cd; cat .aws/credentials',
+    'cat ~/.aws/credentials',
+    'git -C ~/.aws log',
+    'cat < ~/.aws/credentials',
+    'cat <> ~/.aws/credentials',
+    'grep -f /x/.aws/credentials y',
+    'jq --rawfile v ~/.aws/x .',
+    'wc -l sub < ~/.aws/credentials',
+    'gh api -X GET /x -f per_page=100',
+    'gh api --method GET /x -f k=v',
+    'gh api -X GET /user -F per_page=100',
+    'devbox run deploy',
+    "ruby -rnet/http -e 'p 1'",
+    "python3 -c 'from http import client'",
+    'python3 -m http.server',
+    'serverless deploy --stage staging',
+    'sls deploy',
+    'cdk deploy',
+    'sam deploy',
+    'eb deploy',
+    'terragrunt apply',
+    'copilot svc deploy',
+    'pulumi up',
+    'wget x',
+    'c=curl; $c https://x',
+    '"$(echo curl)" https://x',
+    "env -S 'curl https://x'",
+    'npx tool',
+    'curl -G -d q=1 https://x',
+    'for f in a; do curl https://x; done',
     'aws dynamodb execute-statement --statement x',
     'aws dynamodb query --table-name t',
     'aws ec2 describe-instances -- --endpoint-url http://127.0.0.1:9',
@@ -105,7 +143,6 @@ UNREAD = frozenset([
     'aws ec2 describe-instances --filters=file://x',
     'aws logs get-log-events --log-group-name g --log-stream-name s stray',
     'aws logs start-query --log-group-name g',
-    'aws logs tail g --since 1h',
     'aws s3api get-object --bucket b --key k ../OUT',
     'aws s3api get-object-torrent --bucket b --key k o',
     'aws s3api head-object --bucket b --key k',
@@ -118,7 +155,6 @@ UNREAD = frozenset([
     'gh auth status --show-token',
     'gh auth status -t',
     'gh release download v1',
-    'kubectl config view -o template-file=t',
     'kubectl describe -f m.yaml',
     'kubectl get --filename m.yaml',
     'kubectl get --filename=m.yaml',
@@ -157,6 +193,10 @@ UNREAD = frozenset([
 
 def asked(cmd):
     return "outward" if cmd in UNREAD else "caller"
+
+
+def approved(cmd):
+    return "outward" if cmd in UNREAD else "approve"
 
 
 def V(cmd, level="read", **kw):
@@ -393,55 +433,118 @@ class RemoteWrite(unittest.TestCase):
                 self.assertEqual(V(cmd), asked(cmd))
         for cmd in ("kubectl api-resources", "kubectl get pods", "python3 --version"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "approve")
+                self.assertEqual(V(cmd), approved(cmd))
 
-    def test_outward_tools_need_a_known_read(self):
+    def test_a_line_naming_an_outward_action_goes_to_the_caller(self):
         long_curl = "curl " + " ".join(["-H 'X-A: b'"] * 33) + " -d a https://e/x"
-        cmds = ["tofu -no-color apply", "tofu -chdir=x destroy", "aws s3 --endpoint-url https://r rm s3://b/k",
-                "aws s3 --no-verify-ssl rm s3://b/k", "vercel --token t deploy", "vercel", "gh pr update-branch 42",
-                "http https://e/x < data.json", "echo '{}' | http https://e/x", 'xh "$url" name=foo',
-                'xh "${sub}.e/api" a=b', "gh api graphql -f query='\nmutation {\n  addStar(input: {}) { x }\n}'",
-                "gh api graphql -f query=' mutation { x }'", "gh api graphql -f query=\"$q\"",
-                "gh api graphql -f query=x", long_curl, "curl " + "-s " * 40 + "-d x https://e", "npm run deploy",
-                "pnpm --unknown list", "kubectl $verb pods", "ssh h ls", "npx netlify deploy", "x() { :; }; vercel"]
+        cmds = [
+            # round 5
+            "tofu -no-color apply", "tofu -chdir=x destroy", "aws s3 --endpoint-url https://r rm s3://b/k",
+            "aws s3 --no-verify-ssl rm s3://b/k", "vercel --token t deploy", "vercel", "gh pr update-branch 42",
+            "http https://e/x < data.json", "echo '{}' | http https://e/x", 'xh "$url" name=foo',
+            'xh "${sub}.e/api" a=b', "gh api graphql -f query='\nmutation {\n  addStar(input: {}) { x }\n}'",
+            "gh api graphql -f query=' mutation { x }'", "gh api graphql -f query=x", long_curl,
+            # packages and images
+            "npx lerna publish from-package --yes", "npx changeset publish", "npx netlify-cli deploy --prod --dir dist",
+            "npx firebase-tools deploy --only hosting", "npx cdk deploy --all", "npx serverless deploy --stage prod",
+            "npx prisma migrate deploy", "npx semantic-release", "npx gh-pages -d dist", "pnpm dlx gh-pages -d dist",
+            "pnpx gh-pages -d dist", "bunx gh-pages -d dist", "yarn dlx gh-pages -d dist",
+            "npm exec gh-pages -- -d dist",
+            "npx pulumi up --yes", "pnpm dist-tag add m@1.2.3 latest", "pnpm deprecate m@1.2.3 broken",
+            "yarn tag add m@1.2.3 latest", "yarn owner add bob m", "pnpm access public m", "pnpm token create",
+            "pnpm -w a -w b -w c unpublish m@1.0.0", "npm run deploy",
+            "docker run --rm -v ~/.aws:/root/.aws amazon/aws-cli s3 rm s3://b/x --recursive",
+            "docker run --rm hashicorp/terraform:1.9 apply -auto-approve",
+            "docker run --rm curlimages/curl:8.5.0 -X POST https://e/x",
+            "docker buildx build -t r/i:1 --output type=registry .",
+            "docker buildx imagetools create -t r/i:latest r/i:1", "DOCKER_HOST=ssh://prod docker rm -f app",
+            "docker-compose push", "docker stack deploy -c compose.yml prod", "docker service update --image app:v2 w",
+            # HTTP clients
+            "xh delete https://e/items/1", "xh put https://e/items/1", "xh -I delete https://e/items/1",
+            "http delete https://e/items/1", "http --raw '{\"a\":1}' https://e/items", "xh --raw '{}' https://e/x",
+            "http --raw='{}' https://e/deploy", "http -a user:pass DELETE https://e/items/1",
+            "xh --timeout 10 POST https://e/deploy", "xh post https://e/x", "http -jf https://e/submit",
+            "http https://e/x > out.json < data.json", "< data.json http https://e/x", "echo '{}' | (http https://e/x)",
+            "curl -Q 'DELE /f' ftp://h/", "curl --quote 'rm /f' sftp://h/", "wget --post-d='a=1' https://e/x",
+            "wget --met=POST https://e/x", "wget --config=up.wgetrc https://e/x",
+            # cloud CLIs and git
+            "gcloud compute instances delete info --quiet", "gcloud functions delete list --quiet",
+            "gcloud pubsub topics publish info --message=hi", "gcloud secrets delete version --quiet",
+            "gh api graphql -f query='{ viewer { login } }' -F query=@mut.gql",
+            "gh api graphql -f query='{ viewer { login } }' --input body.json",
+            "gh api graphql -f query='query { viewer { login } }' -F body=@secret.txt",
+            "git subtree push --prefix dist origin gh-pages", 'git "$opt" push origin main',
+            "rsync -avz dist/ deploy@$TARGET",
+            # the tool apart from its arguments
+            "ssh >/tmp/out prod 'rm -rf /var/app'", "scp >/dev/null secret.key prod:/tmp/",
+            "gh >/dev/null pr update-branch 42",
+            "tofu >/tmp/log -no-color apply", "aws >/tmp/out s3 --endpoint-url https://r rm s3://b/k",
+            "http </tmp/data.json https://e/x", "az >/dev/null group delete -n prod --yes", "bun >/dev/null publish",
+            'sh -c "curl >/dev/null -X POST https://e/x -d \'$BODY\'"', 'sh -c "git >/dev/null push origin $BRANCH"',
+            "http https://e/$(cat id.txt) < data.json", "echo prod.example.com | xargs ssh",
+            "printf '%s\\n' -X POST https://e/x | xargs curl", "echo 'pr update-branch 42' | xargs gh",
+            "echo 'apply -auto-approve' | xargs terraform", "env -S'ssh prod reboot'", "env -S'gh pr update-branch 42'",
+            "env --split-string='gh pr update-branch 42'", "env -S'vercel --token t deploy'",
+            'TF=$(command -v tofu || command -v terraform); "$TF" apply -auto-approve',
+            "alias g=gh; shopt -s expand_aliases; g pr update-branch 42", "vc --prod", "vc deploy", "ntl deploy --prod",
+            "git-lfs push origin main", "gsutil rm -r gs://prod-bucket/", "g\\\nh pr merge 1", "$'\\x67h' pr merge 1",
+            # accepted: names as search terms
+            "grep -n kubectl Makefile", "rg npm package.json", "which gh aws",
+        ]
         for cmd in cmds:
             for level in ("read", "auto"):
                 with self.subTest(cmd=cmd, level=level):
                     self.assertEqual(V(cmd, level), "outward")
         reads = ["gh pr view 1", "gh pr list", "gh api repos/o/r", "aws s3 ls", "curl -s https://x", "terraform plan",
-                 "kubectl get pods", "npm ls", "docker images", "git log", 'xh "https://e/$id"', "npm run build",
-                 "gh api graphql -f query='{ viewer { login } }'", "http --ignore-stdin https://e < f", "git status"]
+                 "kubectl get pods", "npm ls", "docker images", "git log", "gcloud config get-value project",
+                 "gcloud compute instances describe vm --zone z", "gh release list", "gh status", "aws logs tail /x",
+                 "kubectl config current-context", 'curl -s -H "Authorization: Bearer $TOKEN" https://api/x',
+                 "npx jest",
+                 'xh "https://e/$id"', "npm run build", "gh api graphql -f query='{ viewer { login } }'", "git status",
+                 "gh search issues foo", "kubectl config get-contexts", "docker --context default ps", "tofu plan",
+                 "gcloud storage ls gs://b/", "http GET https://e/x a==1 X-H:v", "terraform fmt -check",
+                 "aws s3 ls \\\n  s3://b/", "python3 -c 'print(\"https://x\")'"]
         for cmd in reads:  # at auto the judge or a rule decides; at read some still ask, but not as outward
             with self.subTest(cmd=cmd):
                 self.assertNotIn(V(cmd, "auto"), ("outward", "caller"))
                 self.assertNotEqual(V(cmd), "outward")
 
-    def test_outward_tools_in_text_are_found_in_linear_time(self):
+    def test_a_git_verb_built_at_run_time_names_nothing(self):
+        self.assertEqual(V('git "$verb" origin main'), "caller")  # a word built at run time asks at read
+        self.assertEqual(V('git "$verb" origin main', "auto"), "judge")
+
+    def test_names_are_found_in_linear_time(self):
         start = time.monotonic()
-        self.assertEqual(V("echo " + "curl " * 5000), "outward")
-        self.assertEqual(V("echo " + "x " * 20000 + "git push"), "outward")
+        self.assertEqual(V("echo " + "x " * 50000 + "gh"), "outward")
+        self.assertEqual(V("echo " + "a/b-c.d " * 20000 + "git push"), "outward")
         self.assertLess(time.monotonic() - start, 2)
 
     def test_program_options_must_be_literal(self):
         for cmd in ('rg "$p" f', 'rg x "$f"', 'fd "$x"', 'diff "$a" b', 'sort "$o" f', 'split "$o" f', "split --f=x y",
+                    "p=' -exec echo X ;'; find README.md$p", 'set -- "" -exec echo X ";"; find README.md"$@"',
+                    "x=' --pre=sh'; rg foo$x .", "x=' -x id'; fd foo$x", "x=' --filter=sh'; split a$x",
+                    "x=' --compress-program=sh'; sort a$x", 'diff3 a$x b c',
+                    "diff3 --diff-program ./tools/mydiff a b c",
+                    "diff3 --diff-program=python3 a b c", "diff3 --diff-p=x a b c",
                     "split --fi=x y", "git grep -O x", "git grep -Ovi x", "git grep --open x",
                     "git grep --open-files-in-pager=vi x"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "caller")
-        for cmd in ('rg -- "$p" f', 'rg x "./$f"', 'diff -- "$a" "$b"', "diff <(ls) <(ls)", "git grep -n x"):
+                self.assertEqual(V(cmd), asked(cmd))
+        for cmd in ('rg -- "$p" f', 'rg x "./$f"', 'diff -- "$a" "$b"', "diff <(ls) <(ls)", "git grep -n x",
+                    "diff3 a b c", 'rg x -- $f'):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "approve")
+                self.assertEqual(V(cmd), approved(cmd))
 
     def test_mentions_are_not_mutations(self):  # R6-08
         for cmd in ('rg "aws s3 ls"', "aws s3 cp s3://b/k -", "rg '/api/v1'"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "approve")
+                self.assertEqual(V(cmd), approved(cmd))
         for cmd in ('rg "git push"', 'rg "aws s3 cp"'):  # the text backstop errs towards asking
             with self.subTest(cmd=cmd):
                 self.assertEqual(V(cmd), "outward")
 
     def test_per_segment(self):
-        self.assertEqual(V("ls; aws s3 ls"), "approve")
+        self.assertEqual(V("ls; aws s3 ls"), "outward")  # a list naming aws is not one plain read
         self.assertEqual(V("ls && aws s3 rm s3://b/k"), "outward")
 
 
@@ -457,7 +560,7 @@ class QualifiedArgv0(unittest.TestCase):
     def test_relative_qualified_argv0(self):  # R2-04, R9-02
         for cmd in ("./cat x", "cd sub && ./cat x", "sub/cat x", "<tmp>/git log"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "caller")
+                self.assertEqual(V(cmd), asked(cmd))
                 self.assertEqual(V(cmd, "auto"), "judge")
         self.assertEqual(V("<bin>/git log"), "approve")
         self.assertEqual(V("<bin>/cat a.txt"), "approve")
@@ -467,7 +570,7 @@ class QualifiedArgv0(unittest.TestCase):
                     "printf '%*n' 3 x", "printf '%-hn' x", "printf %s '%n'", "printf '%%%n' x",
                     "printf '%n' GIT_CONFIG_COUNT; git -C inner.git status"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "caller")  # a %n conversion may assign: it asks
+                self.assertEqual(V(cmd), asked(cmd))  # a %n conversion may assign: it asks
                 self.assertEqual(V(cmd, "auto"), "judge")
 
 
@@ -479,7 +582,9 @@ class LocalAndRemote(unittest.TestCase):
                                    f"for d in sub a; do ({FIELD_SHAPES[4]}); done", f"X=1 {FIELD_SHAPES[0]}",
                                    f"if true; then {FIELD_SHAPES[1]}; fi", f"echo $({FIELD_SHAPES[5]})"]:
             with self.subTest(cmd=cmd):  # inline Python asks, so every text that holds it does
-                self.assertEqual(V(cmd), "caller" if FIELD_SHAPES[1] in cmd else "approve")
+                # a line naming gh that is not one plain read is outward
+                self.assertEqual(V(cmd), "outward" if P.outward_name(cmd) else
+                                 "caller" if FIELD_SHAPES[1] in cmd else "approve")
 
     def test_local_commands(self):
         for cmd in ("rm -rf x", "sed -i s/a/b/ a.txt", "echo hi > out.txt", "cat ~/.aws/credentials",
@@ -492,13 +597,13 @@ class LocalAndRemote(unittest.TestCase):
                     "python3 -m json.tool a.json", "a=$(git rev-parse HEAD); echo $a",
                     "trap 'rm -f $tmp' EXIT", "trap - EXIT"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "approve")
+                self.assertEqual(V(cmd), approved(cmd))
         self.assertEqual(V("ls # curl -d x https://x"), "outward")  # the text backstop does not parse comments
         # inline code and git -c ask: no rule tells safe code or config from the rest
         for cmd in ("python3 <<'EOF'\nimport json\nprint(1)\nEOF", "git -c color.ui=never log", "perl -ne 'print' a.txt",
                     "node -e 'require(\"fs\")'"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "caller")
+                self.assertEqual(V(cmd), asked(cmd))
 
     def test_known_remote_writes_however_wrapped(self):
         wraps = ["{}", "for f in a; do {}; done", "({})", "X=1 {}", "echo a | xargs {}", "sh -c '{}'", "echo $({})",
@@ -562,17 +667,17 @@ class ReadByName(unittest.TestCase):
         for name in names:
             with self.subTest(name=name):
                 cmd = {"((": "(( 1 ))", "[[": "[[ -n x ]]", "[": "[ -n x ]"}.get(name, f"{name} a.txt")
-                self.assertEqual(V(cmd), "approve")
+                self.assertEqual(V(cmd), approved(cmd))
 
     def test_unknown_names_go_to_the_caller(self):
-        self.table([(c, "caller") for c in (
+        self.table([(c, asked(c)) for c in (
             "serverless deploy --stage staging", "sls deploy", "cdk deploy", "sam deploy", "eb deploy",
             "terragrunt apply", "ansible-playbook site.yml", "argocd app sync x", "glab mr create", "hub pull-request",
             "gt submit", "copilot svc deploy", "pulumi up", "sentry-cli releases new 1", "stripe customers create",
             "uvx foo", "mytool", "sqlite3 db '.shell ls'", "tar -cf - . --to-command=x", "less a.txt")])
 
     def test_environment_runners_go_to_the_caller(self):
-        self.table([(c, "caller") for c in ("assume prod", "nix run nixpkgs#hello", "devbox run deploy", "uvx tool")] +
+        self.table([(c, asked(c)) for c in ("assume prod", "nix run nixpkgs#hello", "devbox run deploy", "uvx tool")] +
                    [(c, "outward") for c in (  # the text backstop sees the outward action they run
                        "aws-vault exec prod -- aws s3 rm s3://b/k", "mise exec -- git push", "rtx exec -- git push",
                        "direnv exec . git push", "asdf exec git push", "dotenv -- git push", "doppler run -- git push",
@@ -586,10 +691,10 @@ class ReadByName(unittest.TestCase):
             ("env -S\"git push\"", "outward"), ("env -S'git push'", "outward"), ("env -iS 'git push'", "outward"),
             ("env --split-string='git push'", "outward"), ("env -u X cat a.txt", "approve"),
             ("env -uX cat a.txt", "approve"), ("env GIT_PAGER=cat git log", "approve"),
-            ("env GIT_SSH_COMMAND=x git status", "caller"),
+            ("env GIT_SSH_COMMAND=x git status", "outward"),
             ("printf '%s\\n' 'git push' | xargs -I '{}' sh -c '{}'", "outward"),
             ("printf x | xargs -I{} sh -c 'echo {}'", "caller"), ("ls | xargs -I{} cat {}", "approve"),
-            ("echo push | xargs git", "caller"), ("ls | xargs sh -c", "caller"), ("ls | xargs grep -l x", "approve"),
+            ("echo push | xargs git", "outward"), ("ls | xargs sh -c", "caller"), ("ls | xargs grep -l x", "approve"),
             ("ls | xargs", "approve"), ("echo x | xargs env git", "caller"),
             ("bash -c -e 'git push'", "outward"), ("bash -c -- 'git push'", "outward"),
             ("bash -c -o pipefail 'git push'", "outward"), ("sh -c -x 'curl -X POST https://x'", "outward"),
@@ -612,7 +717,7 @@ class ReadByName(unittest.TestCase):
 
     def test_dynamic_arguments_of_table_tools(self):
         self.table([
-            ('op=push; git "$op"', "caller"), ('cmd=push; git "$cmd"', "caller"), ('git -c "$cfg" status', "caller"),
+            ('op=push; git "$op"', "outward"), ('cmd=push; git "$cmd"', "outward"), ('git -c "$cfg" status', "caller"),
             ('args=(-f title=Review); gh api repos/o/r/issues "${args[@]}"', "outward"),
             ("git log -- *.py", "approve"), ('git log "$f"', "approve"), ('kubectl get "$kind"', "outward"),
             ('aws s3 ls "$b"', "outward"), ('git push "$remote"', "outward"), ('nl -ba "$f"', "approve"),
@@ -627,7 +732,7 @@ class ReadByName(unittest.TestCase):
             ("python3 <<'EOF'\nimport json\nprint(1)\nEOF", "caller")])
 
     def test_inline_python(self):
-        self.table([(c, "caller") for c in (
+        self.table([(c, asked(c)) for c in (
             "python3 -c 'import psycopg2; c=psycopg2.connect(\"dbname=x\").cursor(); c.execute(\"delete from t\")'",
             "python3 <<'EOF'\nimport pymysql\npymysql.connect().cursor().execute('update t set a=1')\nEOF",
             "python3 -c 'import redis; redis.Redis().flushall()'",
@@ -650,12 +755,12 @@ class ReadByName(unittest.TestCase):
             "python3 -c 'from __future__ import annotations; import os; print(os.getcwd())'",
             "python3 -c 'import sqlite3; sqlite3.connect(\"a.db\").execute(\"select 1\")'",
             "python3 -B -c 'print(1)'", "python3 -Bc 'print(1)'", "python3 - <<'EOF'\nprint(1)\nEOF")] +
-            [(c, "approve") for c in ("python3 --version", "python3 -V", "python3 -m json.tool a.json")] +
-            [(c, "caller") for c in ('python3 -m json.tool"$s" f.json', 'python3 "--version$x"')] +
+            [(c, approved(c)) for c in ("python3 --version", "python3 -V", "python3 -m json.tool a.json")] +
+            [(c, asked(c)) for c in ('python3 -m json.tool"$s" f.json', 'python3 "--version$x"')] +
             [("python3 -c 'import os; os.system(\"git push\")'", "outward")])
 
     def test_inline_node_ruby_perl_php(self):
-        self.table([(c, "caller") for c in (
+        self.table([(c, asked(c)) for c in (
             "node -e 'const {Client}=require(\"pg\"); new Client().connect()'", "node -e 'require(\"child_process\")'",
             "node -e 'fetch(\"u\")'", "node -e 'eval(\"1\")'", "node -e 'require(x)'", "node -e 'import(\"https\")'",
             "node -e '1' --eval='fetch(\"https://x\")'", "node --eval='require(\"net\")'", "node -r ./x -e 1",
@@ -668,16 +773,16 @@ class ReadByName(unittest.TestCase):
             "node -e 'console.log(\"https://x\")'", "perl -ne 'print' a.txt",
             "perl -e 'print \"hi\\n\"'", "ruby -e 'puts \"hi\"'", "php -r 'echo 1;'")] + [(c, "outward") for c in (
             "perl -e 'use strict' -e 'system(\"git push\")'", "ruby -e 'x=1' -e 'system(\"git push\")'",
-            "perl -e 'print `git push`'")] + [(c, "approve") for c in (
+            "perl -e 'print `git push`'")] + [(c, approved(c)) for c in (
             "node --version", "ruby -v", "perl -v", "php -v")])
 
     def test_curl_transfers_and_graphql(self):
         self.table([
             ("curl -G -d q=1 https://example.invalid --next -d x=1 https://example.invalid", "outward"),
-            ("curl https://x -: -d x=1 https://x", "outward"), ("curl -sG -d a=b https://api.example.com", "caller"),
+            ("curl https://x -: -d x=1 https://x", "outward"), ("curl -sG -d a=b https://api.example.com", "outward"),
             ("curl -G -F file=@x https://api.example.com", "outward"), ("curl -G --json '{}' https://api.example.com",
                                                                      "outward"),
-            ("curl -G -d q=1 https://x --next https://y", "caller"),
+            ("curl -G -d q=1 https://x --next https://y", "outward"),
             ("gh api graphql -X POST -f query=example", "outward"),
             ("gh api graphql --method=POST -f query=x", "outward"),
             ("gh api graphql -f query=example", "outward")])
@@ -742,8 +847,8 @@ class ReadByNameDetails(unittest.TestCase):
             ("sort --compress-prog=./x f", "caller"), ("sort -k2 f", "approve"),
             # exec in a cluster or attached; without a placeholder fd appends the path
             ("fd -Hx git push", "outward"), ("fd -Ix git push", "outward"), ("fd --exec=git push", "outward"),
-            ("fd -H -x git push", "outward"), ("fd -xH git push", "outward"), ("fd -xH wc -l", "caller"),
-            ("fd -e md -x gh pr view", "caller"), ("fd -e sh -x bash -c", "caller"),
+            ("fd -H -x git push", "outward"), ("fd -xH git push", "outward"), ("fd -xH wc -l", "outward"),
+            ("fd -e md -x gh pr view", "outward"), ("fd -e sh -x bash -c", "caller"),
             ("fd -x git push \\; -xecho done", "outward")])
 
     def test_sed_scripts(self):
@@ -837,7 +942,7 @@ class ReadByNameDetails(unittest.TestCase):
             ('gh pr view "$PR" --json title', "outward"),
             ("gh pr list -q '.[].number' | while read n; do gh pr view \"$n\"; done", "outward"),
             ('kubectl logs "$pod"', "outward"), ('npm ls "$pkg"', "outward"),
-            ('op=push; git "$op"', "caller"), ('git -c "$cfg" status', "caller"), ('git "$@" log', "caller"),
+            ('op=push; git "$op"', "outward"), ('git -c "$cfg" status', "caller"), ('git "$@" log', "caller"),
             ('gh api repos/x "${args[@]}"', "outward"), ('method=GET; gh api -X "$method" /user', "outward"),
             ('gh pr "$op" 1', "outward"), ('kubectl "$verb" pods', "outward"), ('git remote "$x"', "caller"),
             ('aws s3 ls "$b"', "outward"), ('git commit -m "$msg"', "caller"),
@@ -906,7 +1011,7 @@ class ReadByNameDetails(unittest.TestCase):
             ("bash -o pipefail -c 'git push'", "outward"), ("printf '%s\\n' PATH", "approve"),
             ("printf '%s\\n' GIT_BRANCH", "approve"), ("printf -v PATH x", "caller"), ("printf -vPATH x", "caller"),
             ("python3 -- script.py <<'EOF'\nprint(1)\nEOF", "caller"), ("node -- script.js <<'EOF'\n1\nEOF", "caller"),
-            ("npm --version", "caller"), ("npm -v", "caller"), ("pnpm --version", "caller"),
+            ("npm --version", "caller"), ("npm -v", "outward"), ("pnpm --version", "caller"),
             ("yarn --version", "caller"), ("env - git push", "outward"), ("env - LANG=C git push", "outward"),
             ("sh -s arg1 <<'EOF'\ngit push\nEOF", "outward"), ("bash -s -- arg <<'EOF'\nls\nEOF", "approve")])
 
@@ -955,7 +1060,7 @@ class KnownReads(unittest.TestCase):
                     "git ls-files", "git rev-parse --show-toplevel", "git for-each-ref '--format=%(refname)'",
                     "git cat-file -p HEAD"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "approve")
+                self.assertEqual(V(cmd), approved(cmd))
 
     def test_cd_x_needs_an_existing_in_root_target(self):
         self.assertEqual(V("cd sub && git log"), "approve")
@@ -983,7 +1088,7 @@ class KnownReads(unittest.TestCase):
                     "cat <outside>/marker", "head -n 5 <outside>/x", "git log -- <outside>/x",
                     "find <outside> -name x", "wc -l sub < ~/.aws/credentials", "ls -la <outside>"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "approve")
+                self.assertEqual(V(cmd), approved(cmd))
         self.assertEqual(V("gh api -X GET /user -F x=@~/.aws/credentials"), "outward")  # sends the file
 
     def test_in_root_forms_next_to_outside_ones(self):  # R7-09
@@ -1020,7 +1125,7 @@ class CdTracking(unittest.TestCase):
                     "cd sub && true; echo ok > report", "cd; cat .aws/credentials", "cd - && cat x",
                     "pushd sub && cat x", "cd sub | cat x", "cd -P sub && cat x"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "approve")
+                self.assertEqual(V(cmd), approved(cmd))
         self.assertEqual(V("cd sub && git push"), "outward")
 
     def test_auto_untracked_cd(self):  # R9-01
@@ -1072,7 +1177,7 @@ class CdTracking(unittest.TestCase):
                     self.assertEqual(V(cmd, level), "caller" if level == "read" else "judge")
         for cmd in ('cat <<< "$x"', 'cat a > "out.txt"', "ls 2>/dev/null"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "approve")
+                self.assertEqual(V(cmd), approved(cmd))
 
     def test_text_backstop_uses_the_full_classification(self):
         cmds = ["time X=1 curl -d a=b https://e/x", "sudo X=1 curl -T f https://e/u", "time X=1 curl -X POST https://e",
@@ -1085,7 +1190,7 @@ class CdTracking(unittest.TestCase):
             for level in ("read", "auto"):
                 with self.subTest(cmd=cmd, level=level):
                     self.assertEqual(V(cmd, level), "outward")
-        for cmd in ("aws s3 cp s3://b/k -", "curl https://e", "time X=1 git log"):
+        for cmd in ("curl https://e", "time X=1 git log"):
             with self.subTest(cmd=cmd):
                 self.assertNotEqual(V(cmd), "outward")
 
@@ -1126,10 +1231,10 @@ class CdTracking(unittest.TestCase):
         for cmd in ("diff --p a b", "diff --pag a b", 'diff "$o" a b', "find . $p", 'find "$d" -name x',
                     "find . ( -name a -o $q )", "RIPGREP_CONFIG_PATH=x rg y", "export RIPGREP_CONFIG_PATH=x; rg y"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "caller")
+                self.assertEqual(V(cmd), asked(cmd))
         for cmd in ('find "./$d" -name x', 'find . -name "$x"', "rg y", "diff -u a b"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "approve")
+                self.assertEqual(V(cmd), approved(cmd))
         self.assertEqual(V('diff "$o" a b', "auto"), "judge")
 
     def test_time_and_sudo_skip_assignments(self):
@@ -1140,14 +1245,14 @@ class CdTracking(unittest.TestCase):
     def test_function_calls_keep_their_redirections(self):
         for cmd in ("f() { cat; }; f < /dev/tcp/h/1", 'f() { cat; }; f > "$T"'):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "caller")
+                self.assertEqual(V(cmd), asked(cmd))
         self.assertEqual(V("f() { cat; }; f"), "approve")
 
     def test_compound_redirections_reach_the_read_rules(self):
         for cmd in ("{ cat; } < /dev/tcp/127.0.0.1/80", "{ ls; } > /dev/tcp/127.0.0.1/80", "(ls) > /dev/udp/h/1",
                     "> /dev/tcp/h/1"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "caller")
+                self.assertEqual(V(cmd), asked(cmd))
 
     def test_outward_behind_env_wrappers_and_qualified_names(self):
         cmds = ["GIT_TERMINAL_PROMPT=0 git push origin main", "PAGER=less git push", "GIT_SSH_COMMAND=x git push",
@@ -1191,18 +1296,18 @@ R6 = [
     ("g\\\nit push", "undecidable", "outward"),                # R6-04
     ("GIT push", "plain", "outward"),
     ("python3 <plugin>/lib/copilot_delegate.py approve a1", "plain", "deny"),
-    ("wc -l sub < ~/.aws/credentials", "plain", "approve"),  # R6-06
+    ("wc -l sub < ~/.aws/credentials", "plain", "outward"),  # R6-06
     ("aws s3 cp s3://b/k -", "plain", "approve"),           # R6-08
     ("aws s3 cp f s3://b/k", "plain", "outward"),
     ('rg "aws s3 cp"', "plain", "outward"),
-    ("gh api --method GET /x -f k=v", "plain", "approve"),      # R6-09
+    ("gh api --method GET /x -f k=v", "plain", "outward"),      # R6-09
     ("gh api --method GET /user --field k=@f", "plain", "outward"),
     ("gh api /x --field k=@f", "plain", "outward"),
     ('echo "2">/dev/null', "plain", "approve"),                  # R6-10
     ("echo 2&>o1", "plain", "approve"),
     ("git log &>> o1", "undecidable", "approve"),
     ("cat >&3- x", "undecidable", "approve"),
-    ('cat ~"/.aws/credentials"', "undecidable", "approve"),
+    ('cat ~"/.aws/credentials"', "undecidable", "outward"),
     ("> out.txt", "undecidable", "approve"),
     ("git log HEAD~1", "plain", "approve"),                   # R6-12
     ("git diff HEAD^", "plain", "approve"),
@@ -1902,7 +2007,7 @@ class Round1Blockers(unittest.TestCase):
                  ("gh api -X POST /x -f t=1 -t --method=GET", "outward"), ("gh api -X DELETE /x -q -XGET", "outward"),
                  ("gh api -X DELETE /x --jq --method=GET", "outward"),
                  ("gh api -iF k=@<outside>/secret /user", "outward"),
-                 ("gh api -X GET -iF q=@<outside>/secret /x", "outward"), ("gh api -iX GET /x -f page=1", "approve"),
+                 ("gh api -X GET -iF q=@<outside>/secret /x", "outward"), ("gh api -iX GET /x -f page=1", "outward"),
                  ("gh api -f query=x graphql", "outward"), ("gh api -t graphql -X POST /repos/o/r", "outward"),
                  ("gh api -H graphql /repos/o/r -f title=x", "outward"),
                  ("gh api --unknown -X POST /x", "outward"), ("gh api --unknown -fx=1 /x", "outward"),
@@ -1981,7 +2086,7 @@ class Round1Majors(unittest.TestCase):
         for cmd in ("kubectl get pods,secrets -o yaml", "kubectl -n x get pods,secret", "kubectl get secret,pods",
                     "kubectl get all", "kubectl get secrets/x", "kubectl describe Secret/x"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(V(cmd), "caller")
+                self.assertEqual(V(cmd), asked(cmd))
         self.assertEqual(V("kubectl get pods,svc"), "approve")
 
 
@@ -2049,9 +2154,9 @@ class Round2(unittest.TestCase):
             ("gh api -X GET -F=q=@<outside>/secret /x", "outward"),
             ("gh api -X GET -iF=q=@<outside>/secret /x", "outward"),
             ("gh api -F=q=@<outside>/secret /x", "outward"), ("gh api -f=a=b /x", "outward"),
-            ("gh api -X GET -f=a=b /x", "approve"),
+            ("gh api -X GET -f=a=b /x", "outward"),
             # sweep: attachment, clusters, case, last-wins, long forms, unknown flags
-            ("gh api -XGET -fa=b /x", "approve"), ("gh api --method=get /x -f a=b", "approve"),
+            ("gh api -XGET -fa=b /x", "outward"), ("gh api --method=get /x -f a=b", "outward"),
             ("gh api -X POST -X GET /x", "approve"), ("gh api -X GET -X=POST /x", "outward"),
             ("gh api -X GET --field=k=@<outside>/s /x", "outward"), ("gh api -X GET --raw-field k=@x /x", "outward"),
             ("gh api -X GET /x -F k=@-", "outward"), ("gh api -X GET /x '-F' 'k=@a.txt'", "outward"),
@@ -2100,9 +2205,9 @@ class Round2(unittest.TestCase):
             "aws sts get-caller-identity stray", "aws sts get-caller-identity -- --review-only",
             "aws ec2 describe-instances -- stray", "aws ec2 describe-instances -- --endpoint-url http://127.0.0.1:9",
             "aws logs get-log-events --log-group-name g --log-stream-name s stray",
-            "aws s3api get-object --bucket b --key k ../OUT", "aws s3api get-object-torrent --bucket b --key k o",
-            "aws logs tail g --since 1h")] + [("aws s3 ls s3://b --recursive", "approve"),
-                                              ("aws sts get-caller-identity --profile x", "approve")])
+            "aws s3api get-object --bucket b --key k ../OUT", "aws s3api get-object-torrent --bucket b --key k o")] +
+            [("aws logs tail g --since 1h", "approve"), ("aws s3 ls s3://b --recursive", "approve"),
+             ("aws sts get-caller-identity --profile x", "approve")])
 
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
@@ -2131,7 +2236,7 @@ class Round3(unittest.TestCase):
             "kubectl get -f manifest.yaml", "kubectl get -f -", "kubectl get -fm.yaml", "kubectl get --filename=m.yaml",
             "kubectl get --filename m.yaml", "kubectl get -f=m.yaml", "kubectl get -k dir", "kubectl get --kustomize=d",
             "kubectl get -Rf d", "kubectl get pods -R", "kubectl get --recursive pods", "kubectl describe -f m.yaml")] +
-            [(c, "approve") for c in ("kubectl get pods", "kubectl get pods -o=yaml", "kubectl logs -f pod")])
+            [(c, approved(c)) for c in ("kubectl get pods", "kubectl get pods -o=yaml", "kubectl logs -f pod")])
 
     def test_m1_glob_grammar(self):
         p = pol()
@@ -2192,7 +2297,7 @@ class Round4(unittest.TestCase):
             "kubectl get pods -o go-template --template report.tmpl", "kubectl get pods --template=t.tmpl",
             "kubectl get pods -Ao go-template-file=x", "kubectl get pods -ogo-template-file=x",
             "kubectl get pods -o", "kubectl get pods -o jsonpath", "kubectl config view -o template-file=t",
-            "kubectl get pods --output go-template-file=x")] + [(c, "approve") for c in (
+            "kubectl get pods --output go-template-file=x")] + [(c, approved(c)) for c in (
             "kubectl get pods -o json", "kubectl get pods -ojson", "kubectl get pods -o=yaml",
             "kubectl get pods --output=wide", "kubectl get pods --output name", "kubectl get pods -Ao yaml",
             "kubectl get pods '-o=jsonpath={.items[*].metadata.name}'",
@@ -2256,8 +2361,8 @@ class Round5(unittest.TestCase):
                         ("kubectl get -kdir", "outward"), ("kubectl get -R=true pods", "outward")])
 
     def test_kubectl_flatten_and_inline_outputs(self):
-        self.table([("kubectl config view --flatten", "outward"), ("kubectl config view --flatten=true", "outward"),
-                    ("kubectl config view --raw", "outward"), ("kubectl config view", "outward"),
+        self.table([("kubectl config view --flatten", "caller"), ("kubectl config view --flatten=true", "caller"),
+                    ("kubectl config view --raw", "caller"), ("kubectl config view", "caller"),
                     ("kubectl get pods '-o=jsonpath-as-json={.items[0]}'", "approve"),
                     ("kubectl get pods -o jsonpath-as-json-file=x", "caller")])
 
