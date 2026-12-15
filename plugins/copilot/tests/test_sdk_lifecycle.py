@@ -1018,6 +1018,44 @@ class SdkLaunch(SdkConversationEnv):
         self.assertEqual(cd.read_json(os.path.join(run_dir, "summary.json"))["state"], "failed")
         self.assertEqual(sorted(n for n in os.listdir(run_dir) if n.startswith("events")), ["events.jsonl"])
 
+    def test_a_brief_is_required_and_never_empty(self):
+        code, out = self.cli("run", "--model", "m1", "--tools", "auto", "--cwd", self.tmp)
+        self.assertEqual((code, out), (3, {"error": "--prompt-file F or --prompt-file - is required", "kind": "usage"}))
+        code, out = self.cli("run", "--model", "m1", "--tools", "auto", "--prompt-file", self.brief(""),
+                             "--cwd", self.tmp)
+        self.assertEqual((code, out), (3, {"error": "the brief is empty", "kind": "usage"}))
+        self.assertEqual((os.listdir(cd.runs_dir()) if os.path.isdir(cd.runs_dir()) else [], self.starts()), ([], []))
+
+    def test_a_run_is_settled_on_what_its_files_say_under_its_lock(self):
+        # status read the run while its launcher prepared it; before status took the run lock, the launch completed
+        # and the supervisor died after starting the runtime: a lost run, whose runtime is stopped.
+        self.save_scenario(turn=[{"wait": 60}])
+        reached, release = self.gate("git", '[ -n "$HOLD_LAUNCHER" ]')
+        with mock.patch.dict(os.environ, HOLD_LAUNCHER="1"):
+            launcher = self.spawn("run", "--model", "m1", "--tools", "auto", "--prompt-file", self.brief(),
+                                  "--cwd", self.tmp)
+        reached()
+        [rid] = os.listdir(cd.runs_dir())
+        lock, flock, sup = os.path.join(cd.runs_dir(), rid, "lock"), cd.flock, {}
+
+        def lost_meanwhile(path, *args, **kw):
+            if path == lock and not sup:
+                release()
+                self.result(launcher, timeout=60)
+                sup.update(self.wait_for_copilot(os.path.join(cd.runs_dir(), rid)))
+                os.kill(sup["pid"], signal.SIGKILL)
+                while cd.alive(sup["pid"], sup["start"]):
+                    time.sleep(0.05)
+            return flock(path, *args, **kw)
+
+        with mock.patch.object(cd, "flock", lost_meanwhile):
+            st = self.cli("status", rid)[1]
+        self.assertEqual((st["state"], st["failure_reason"]), ("failed", "supervisor_lost"))
+        deadline = time.time() + 10
+        while cd.alive(sup["copilot_pid"], sup["copilot_start"]) and time.time() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(cd.alive(sup["copilot_pid"], sup["copilot_start"]))
+
     def test_launch_failed_and_gc(self):
         def made(name, run_json=None, lock=None):
             rdir = os.path.join(cd.runs_dir(), name)
