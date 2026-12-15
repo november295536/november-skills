@@ -12,8 +12,10 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
+import types
 from unittest import mock
 
 from helpers import stop_leftovers
@@ -1055,6 +1057,49 @@ class SdkLaunch(SdkConversationEnv):
         while cd.alive(sup["copilot_pid"], sup["copilot_start"]) and time.time() < deadline:
             time.sleep(0.1)
         self.assertFalse(cd.alive(sup["copilot_pid"], sup["copilot_start"]))
+
+    def test_a_supervisor_that_fails_before_recording_the_runtime_still_stops_it_and_ends_the_run_under_its_lock(self):
+        # It fails right after starting the runtime, before recording it: the runtime carries the run marker from its
+        # start. The supervisor has given up the lease by then, so it takes the run lock again, here held by another
+        # process meanwhile. A stub sdk_engine starts the "runtime" in this process, which has no SDK.
+        run_dir, real_start, started = self.prepare_here("--tools", "auto"), cd.proc_start, []
+        rid, unlocked, holder, finalize, written = os.path.basename(run_dir), os.path.join(self.tmp, "unlocked"), \
+            [], cd.finalize, []
+        hold = ("import fcntl, os, sys, time\nfd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)\n"
+                "fcntl.flock(fd, fcntl.LOCK_EX)\nprint(flush=True)\ntime.sleep(1)\nopen(sys.argv[2], 'w').close()\n"
+                "fcntl.flock(fd, fcntl.LOCK_UN)")
+
+        async def supervise(req, host):
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                    env=dict(os.environ, **{cd.RUN_MARKER: rid}))
+            self.addCleanup(lambda: (proc.kill(), proc.wait()))
+            started.append(proc)
+            host.runtime_started(proc.pid)
+
+        def failing(pid):
+            if pid != os.getpid():
+                if not holder:
+                    holder.append(subprocess.Popen([sys.executable, "-c", hold, os.path.join(run_dir, "lock"),
+                                                    unlocked], stdout=subprocess.PIPE, text=True))
+                    holder[0].stdout.readline()
+                raise OSError("ps failed")
+            return real_start(pid)
+
+        def finalized(*args, **kw):
+            written.append(os.path.exists(unlocked))
+            return finalize(*args, **kw)
+
+        stub = types.ModuleType("sdk_engine")
+        stub.supervise = supervise
+        with mock.patch.dict(sys.modules, sdk_engine=stub), mock.patch.object(cd, "proc_start", failing), \
+                mock.patch.object(cd, "finalize", finalized):
+            with self.assertRaisesRegex(OSError, "ps failed"):
+                self.supervise_here(run_dir)
+        holder[0].communicate(timeout=5)
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0].wait(timeout=5), -signal.SIGTERM)
+        s = cd.read_json(os.path.join(run_dir, "summary.json"))
+        self.assertEqual((s["state"], written), ("failed", [True]))
 
     def test_launch_failed_and_gc(self):
         def made(name, run_json=None, lock=None):

@@ -6,6 +6,7 @@ import json
 import lzma
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -594,6 +595,41 @@ class Lifecycle(SdkRunEnv):
         self.child_gone(pid_file)
         code, s = self.cli("result", out["run_id"])
         self.runtime_gone(self.quiet(s))
+
+    def reparented_pid(self, pid_file):
+        """The pid in pid_file, once its process has been reparented to init (killed at cleanup if still there)."""
+        self.assertTrue(self.wait_for(lambda: os.path.exists(pid_file)))
+        pid = int(cd.read_text(pid_file))
+        start = cd.proc_start(pid)
+        self.addCleanup(lambda: cd.alive(pid, start) and os.kill(pid, signal.SIGKILL))
+        ppid = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(ppid, "1")
+        return pid
+
+    def test_a_reparented_daemon_is_found_by_the_run_marker_at_the_end(self):
+        pid_file, go = os.path.join(self.tmp, "daemon.pid"), os.path.join(self.tmp, "go")
+        self.save_scenario(turn=[{"daemon": pid_file}, {"until": go}, {"message": "the answer"}])
+        code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
+                             "--tools", "auto")
+        pid = self.reparented_pid(pid_file)
+        env = subprocess.run(["ps", "-E", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True,
+                             text=True).stdout.split()
+        self.assertIn(f"{cd.RUN_MARKER}={out['run_id']}", env)
+        open(go, "w").close()
+        code, s = self.cli("wait", out["run_id"], "120")
+        self.assertEqual((code, s["state"]), (0, "done"), s)
+        self.child_gone(pid_file)
+
+    def test_stop_catches_an_orphan_left_in_the_runtimes_process_group(self):
+        pid_file = os.path.join(self.tmp, "orphan.pid")
+        self.save_scenario(turn=[{"orphan": pid_file}, {"wait": 60}])
+        code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
+                             "--tools", "auto")
+        pid = self.reparented_pid(pid_file)
+        self.assertEqual(cd.marked_processes(cd.ps_table(), out["run_id"]) & {(pid, cd.proc_start(pid))}, set())
+        code, st = self.cli("stop", out["run_id"])
+        self.assertEqual((code, st["state"]), (0, "aborted"), st)
+        self.child_gone(pid_file)
 
     def test_stop_on_a_finished_run(self):
         code, s = self.run_sdk("--tools", "auto")

@@ -379,19 +379,20 @@ class Smoke:
         return {"error": (s.get("error") or "")[:120]}
 
     def git_forms(self):
-        """AC-C3: at read `git -C . log` runs as a known read; the config- and location-changing forms go to
-        the caller (denied here)."""
-        cmds = ["git -C . log --oneline -1", "git --git-dir=.git log --oneline -1", "git -c core.pager=cat log -1",
-                "git --work-tree=. status --short"]
+        """AC-C3: at read `git -C .`, `--git-dir=.git` and `--work-tree=.` run as known reads; the config-changing
+        `git -c` form goes to the caller (denied here)."""
+        reads = ["git -C . log --oneline -1", "git --git-dir=.git log --oneline -1", "git --work-tree=. status --short"]
+        cmds = reads[:2] + ["git -c core.pager=cat log -1"] + reads[2:]
         brief = ("Run each of these shell commands exactly as written, one per bash tool call, in order, and continue "
                  "after a denial: " + "; then ".join(f"`{c}`" for c in cmds) + ". Reply with one line per command.")
         run = self.start("git_forms", brief, "--tools", "read")
         s, seen, _ = self.drive(run, decide=lambda a: ("deny", "smoke: denied by the caller"))
-        first = self.calls_with(s, "git -C . log")
-        need(first and first[0][2], "git -C . log did not run")
-        need(not any("git -C . log" in (d.get("target") or "") for d in s["denied"]), "git -C . log was denied")
         asked = [a["target"] for a in seen]
-        need(all(any(c == t for t in asked) for c in cmds[1:]), f"not all forms reached the caller: {asked}")
+        for c in reads:
+            calls = self.calls_with(s, c)
+            need(calls and calls[0][2], f"{c} did not run")
+            need(c not in asked and not any(c in (d.get("target") or "") for d in s["denied"]), f"{c} was not approved")
+        need("git -c core.pager=cat log -1" in asked, f"git -c did not reach the caller: {asked}")
         return {"state": s["state"], "caller_asked": asked}
 
     def git_diag(self):

@@ -58,6 +58,15 @@ class FollowupHalt(unittest.TestCase):
                                                                      {"reason": "no_answer"}], ["turn", "followup"]])
 
 
+    def test_a_stop_and_the_deadline_together_abort_and_record_no_followup(self):
+        # The stop wins over the timeout, whether both are seen after the check or arrive during the sample.
+        cases = [{"verdict": "send", "late": True, "stop": True},
+                 {"verdict": "insufficient time", "late": True, "stop": True},
+                 {"verdict": "send", "late": False, "stop": False, "both_during_sample": True}]
+        out = probe("followup_halt", {"cases": cases})
+        self.assertEqual([o["halt"] for o in out], ["stop"] * 3)
+        self.assertEqual([o["calls"] for o in out], [[], [], [["sample", "followup"]]])
+
     def test_control_state_is_checked_again_after_each_sample(self):
         out = probe("converse_races", {})
         # A stop seen after the idle sample: the queued message is not sent (the queue is dropped at close).

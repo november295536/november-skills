@@ -149,12 +149,15 @@ def supervise_hook(arg):
 
 
 def followup_halt(arg):
-    """sdk_engine.followup with a check that returns after the deadline passed (or with a stop wanted): which calls
-    and records follow, and whether it halts."""
-    calls = []
+    """sdk_engine.followup with a check that returns after the deadline passed (or with a stop wanted, or both, or
+    both arriving during the follow-up's sample): which calls and records follow, and whether it halts."""
+    calls, cur = [], {}
 
     async def sample(session, rec, stage, gt=None):
         calls.append(["sample", stage])
+        if cur["case"].get("both_during_sample"):  # a stop and the deadline both arrive while it samples
+            cur["case"]["stop"] = True
+            cur["req"]["deadline"] = time.time() - 1
 
     class Ctl:
         ending, fifo = False, ()
@@ -169,6 +172,7 @@ def followup_halt(arg):
     for case in arg["cases"]:
         calls.clear()
         req = {"deadline": time.time() + 3600, "followup_min": 0, "followup_prompt": "p"}
+        cur.update(case=case, req=req)
 
         class Rec:
             @staticmethod

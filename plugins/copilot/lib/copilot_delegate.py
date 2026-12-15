@@ -1746,9 +1746,9 @@ class EngineFailed(Exception):
     """An SDK engine call failed: `reason` is a failure_reason (account_mismatch, engine_mismatch, timeout,
     copilot_error)."""
 
-    def __init__(self, reason, message):
+    def __init__(self, reason, message, auth=None):
         super().__init__(message)
-        self.reason = reason
+        self.reason, self.auth = reason, auth
 
 
 def killpg_quietly(pgid):
@@ -1831,7 +1831,7 @@ def run_sdk_call(command, eng, info, account, extra=None):
             tail = engine_setup.tail(stderr_log, 500).strip()
             if reply.get("failure_reason") in ("copilot_error", "timeout") and tail:
                 error += f"; runtime stderr: {tail}"
-            raise EngineFailed(reply.get("failure_reason") or "copilot_error", error)
+            raise EngineFailed(reply.get("failure_reason") or "copilot_error", error, reply.get("auth"))
         return reply
     finally:
         # Both process groups go before the lock and the pid file, on every way out (timeout, interrupt, crash).
@@ -1864,12 +1864,14 @@ def models_cache_key(auth, eng):
     return {"host": norm_host(auth.get("host")), "login": str(auth.get("login")).lower(), "engine": eng["hash"]}
 
 
-def usable_models_cache(path, key):
+def fresh_models_cache(path, eng):
+    """The cache when it is well formed, fresh and of this engine, else None; its login is checked by the caller."""
     try:
         cached = read_json(path)
     except (OSError, ValueError):
         return None
-    if not (isinstance(cached, dict) and cached.get("key") == key and isinstance(cached.get("fetched"), (int, float))
+    if not (isinstance(cached, dict) and isinstance(cached.get("key"), dict)
+            and cached["key"].get("engine") == eng["hash"] and isinstance(cached.get("fetched"), (int, float))
             and isinstance(cached.get("models"), list) and all(isinstance(m, dict) for m in cached["models"])):
         return None
     return cached if time.time() - cached["fetched"] < MODELS_TTL else None
@@ -1885,11 +1887,11 @@ def cmd_models(args):
     account = expected_account()
     cache = os.path.join(state_dir(), "models-sdk.json")
     try:
-        if not args.refresh and os.path.exists(cache):
-            # The cache is served only once the runtime confirms the login it was listed for.
+        cached = None if args.refresh else fresh_models_cache(cache, eng)
+        if cached is not None:
+            # Served only once the runtime confirms the login it was listed for.
             reply = sdk_call("check", eng, info, account)
-            cached = usable_models_cache(cache, models_cache_key(reply["auth"], eng))
-            if cached is not None:
+            if cached["key"] == models_cache_key(reply["auth"], eng):
                 emit({"models": cached["models"], "cached_at": cached["fetched"], "source": "sdk", "cached": True})
                 return EXIT_OK
         reply = sdk_call("models", eng, info, account)
@@ -2013,6 +2015,8 @@ def cmd_doctor(args):
             host_support = reply.get("host_support")
         except EngineFailed as e:
             out["runtime"] = {"failure_reason": e.reason, "error": str(e)}
+            if e.auth:  # the gate refused the login, which is still the one in use
+                out["account"]["in_use"] = {"login": e.auth.get("login"), "host": e.auth.get("host")}
             problems.append(f"the runtime check failed ({e.reason}): {e}")
         except UsageError as e:
             problems.append(f"the runtime check could not start: {e}")

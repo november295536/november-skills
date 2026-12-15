@@ -29,6 +29,10 @@ pid, session) and every request to scenario["record"], and answers from the scen
                                         as sent is recorded as {"sent_event": ...}
       {"child": PID_FILE}               start a process in a new session that ignores SIGTERM and inherits the
                                         runtime's environment; it writes its pid to PID_FILE and sleeps
+      {"daemon": PID_FILE}              a process reparented at once (its launcher exits), in a new session, with
+                                        the runtime's environment: found only by the run marker
+      {"orphan": PID_FILE}              a process reparented at once in the runtime's process group, without the run
+                                        marker in its environment: found only by the group
       {"message": TEXT}                 an assistant.message from the main agent
       {"tool": {"name", "args", "id", "auto": bool, "effect": PATH, "typed": {...} or [{...}, ...],
                 "assessment": {...}, "assessment_on": "hook"|"typed"|"both", "agent": ID}}
@@ -354,6 +358,22 @@ class Fake:
             done["shellExecution"] = {"exitCode": 0}
         self.event("tool.execution_complete", done)
 
+    @staticmethod
+    def reparented(pid_file, daemon):
+        """Start a launcher that starts the process and exits; return once the process has written its pid."""
+        sleeper = ("import os, sys, time; f = open(sys.argv[1] + '.tmp', 'w'); f.write(str(os.getpid())); f.close(); "
+                   "os.replace(sys.argv[1] + '.tmp', sys.argv[1]); time.sleep(600)")
+        env = dict(os.environ)
+        if not daemon:
+            env.pop("COPILOT_DELEGATE_RUN", None)
+        launcher = ("import subprocess, sys; subprocess.Popen([sys.executable, '-I', '-c', sys.argv[1], sys.argv[2]], "
+                    f"start_new_session={daemon}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
+                    "stderr=subprocess.DEVNULL)")
+        subprocess.run([sys.executable, "-I", "-c", launcher, sleeper, pid_file], env=env, timeout=10)
+        deadline = time.time() + 10
+        while not os.path.exists(pid_file) and time.time() < deadline:
+            time.sleep(0.05)
+
     def tool(self, t):
         tcid, steps = self.tool_start(t)
         ok = steps is not None
@@ -490,6 +510,8 @@ class Fake:
                     deadline = time.time() + 10
                     while not os.path.exists(step["child"]) and time.time() < deadline:
                         time.sleep(0.05)
+                elif "daemon" in step or "orphan" in step:
+                    self.reparented(step.get("daemon") or step["orphan"], daemon="daemon" in step)
                 elif "message" in step:
                     text = step["message"].replace("{answer}", self.last_answer)
                     self.event("assistant.message", {"messageId": str(uuid.uuid4()), "content": text,

@@ -42,9 +42,9 @@ ENV_FILE = "runtime-env.json"
 
 
 class GateFailed(Exception):
-    def __init__(self, reason, message):
+    def __init__(self, reason, message, auth=None):
         super().__init__(message)
-        self.reason = reason
+        self.reason, self.auth = reason, auth
 
 
 def check_env(env):
@@ -107,9 +107,9 @@ def check_account(auth, expected):
     else:
         return got
     if expected is None:
-        raise GateFailed("account_mismatch", f"{problem}; run `copilot login`")
+        raise GateFailed("account_mismatch", f"{problem}; run `copilot login`", got)
     raise GateFailed("account_mismatch", f"{problem}; run `copilot login` as the expected account or change "
-                                         "`account` in the copilot-delegate config")
+                                         "`account` in the copilot-delegate config", got)
 
 
 def model_entry(m):
@@ -218,7 +218,8 @@ async def operate(command, req):
 
         return await asyncio.wait_for(work(), work_budget)
     except GateFailed as e:
-        return {"ok": False, "failure_reason": e.reason, "error": str(e), "stage": stage[0]}
+        return {"ok": False, "failure_reason": e.reason, "error": str(e), "stage": stage[0],
+                **({"auth": e.auth} if e.auth else {})}
     except asyncio.TimeoutError:
         return {"ok": False, "failure_reason": "timeout", "stage": stage[0],
                 "error": f"the Copilot runtime did not answer within {work_budget:g} s (at {stage[0]})"}

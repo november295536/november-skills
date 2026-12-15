@@ -1,6 +1,6 @@
 """Phase 2: the runtime bootstrap (lib/runtime_shim.py, lib/sdk_engine.py) and `models` / `doctor` on the SDK engine,
 with the real SDK against tests/fake_runtime.py."""
-from sdk_helpers import ACCOUNT, AUTH, SDK_ENGINE, SHIM, SdkEnv, cd, model, require_sdk, sdk_python
+from sdk_helpers import ACCOUNT, AUTH, SDK_ENGINE, SHIM, SdkEnv, cd, model
 
 import ast
 
@@ -338,6 +338,20 @@ class Models(SdkEnv):
         code, out = self.models()
         self.assertEqual((code, out["cached"]), (cd.EXIT_OK, False), out)
 
+    def test_an_unusable_cache_starts_the_runtime_once(self):
+        # Expired, malformed or another engine's: known before any runtime call, so only the listing runs.
+        self.models()
+        cache = os.path.join(self.state, "models-sdk.json")
+        rec = cd.read_json(cache)
+        for bad in (dict(rec, fetched=rec["fetched"] - cd.MODELS_TTL - 1), dict(rec, models=5),
+                    dict(rec, key=dict(rec["key"], engine="0" * 16)), dict(rec, key="x")):
+            with self.subTest(cache=bad):
+                cd.write_json_atomic(cache, bad)
+                before = self.methods().count("connect")
+                code, out = self.models()
+                self.assertEqual((code, out["cached"]), (cd.EXIT_OK, False), out)
+                self.assertEqual(self.methods().count("connect") - before, 1)
+
     def test_gate_failure_exit_and_shape(self):
         self.save_scenario(auth=dict(AUTH, login="other"))
         code, out = self.models("--refresh")
@@ -626,6 +640,7 @@ class Doctor(SdkEnv):
         self.assertEqual((code, out["ok"], out["runtime"]["failure_reason"]), (cd.EXIT_INTERNAL, False,
                                                                                 "account_mismatch"))
         self.assertTrue(out["problems"][0].startswith("the runtime check failed (account_mismatch)"))
+        self.assertEqual(out["account"]["in_use"], {"login": "other", "host": "https://github.com"})
 
     def test_without_an_account_it_shows_the_login_in_use(self):
         cd.write_json_atomic(cd.config_path(), {})
