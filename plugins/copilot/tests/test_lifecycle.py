@@ -1,3 +1,6 @@
+import contextlib
+import errno
+import io
 import json
 import lzma
 import os
@@ -210,6 +213,66 @@ class Pruning(Env):
             self.assertEqual(f.read(), xz)
         self.assertEqual(cd.compress_stream(os.path.join(self.tmp, "gone")), 0)
 
+
+    def test_untracked_means_changes_that_may_be_missing_from_the_patch(self):
+        changed = [{"status": "A", "path": "x"}]
+        cases = [(None, None, True), (None, "d.patch", True), (changed, None, True), (changed, "d.patch", False),
+                 ([], None, False)]
+        self.assertEqual([cd.untracked({"files_changed": f, "diff_file": d}) for f, d, _ in cases],
+                         [u for _, _, u in cases])
+
+    def test_compression_never_writes_through_a_scratch_path_left_there(self):
+        rdir, target = os.path.join(self.tmp, "r"), os.path.join(self.tmp, "elsewhere")
+        write_tree(rdir, {"events.jsonl": b"events\n" * 100})
+        with open(target, "wb") as f:
+            f.write(b"keep")
+        os.symlink(target, os.path.join(rdir, "events.jsonl.xz.tmp"))
+        cd.compress_stream(rdir)
+        self.assertEqual(os.listdir(rdir), ["events.jsonl.xz"])
+        self.assertFalse(os.path.islink(os.path.join(rdir, "events.jsonl.xz")))
+        with open(os.path.join(rdir, "events.jsonl.xz"), "rb") as f:
+            self.assertEqual(lzma.decompress(f.read()), b"events\n" * 100)
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), b"keep")
+
+    def test_compression_leaves_a_scratch_file_another_process_created_meanwhile(self):
+        rdir = write_tree(os.path.join(self.tmp, "r"), {"events.jsonl": b"events\n", "events.jsonl.xz.tmp": b"theirs"})
+        unlink, calls = os.unlink, []
+
+        def late(path):  # the other process creates its file again right after the leftover is deleted
+            unlink(path)
+            if not calls:
+                with open(path, "wb") as f:
+                    f.write(b"theirs")
+            calls.append(path)
+
+        with mock.patch.object(cd.os, "unlink", late):
+            with self.assertRaises(FileExistsError):
+                cd.compress_stream(rdir)
+        self.assertEqual(read_tree(rdir), {"events.jsonl": b"events\n", "events.jsonl.xz.tmp": b"theirs"})
+
+    def test_a_compression_that_cannot_be_published_leaves_only_the_raw_stream(self):
+        rdir = write_tree(os.path.join(self.tmp, "r"), {"events.jsonl": b"events\n"})
+        with mock.patch.object(cd.os, "replace", side_effect=OSError(errno.EXDEV, "cross-device")):
+            with self.assertRaises(OSError):
+                cd.compress_stream(rdir)
+        self.assertEqual(os.listdir(rdir), ["events.jsonl"])
+
+    def test_a_stream_that_cannot_be_compressed_at_the_end_is_left_whole_for_gc(self):
+        # compress_ended_stream, after the summary: a failure is one line on stderr (supervisor.log).
+        raw = b"events\n" * 1000
+        for failure in (OSError(errno.ENOSPC, "No space left on device"), lzma.LZMAError("bad")):
+            rdir = write_tree(os.path.join(self.tmp, type(failure).__name__), {"events.jsonl": raw})
+
+            def failing(src, dst, *args):
+                dst.write(src.read(100))
+                raise failure
+
+            err = io.StringIO()
+            with mock.patch.object(cd.shutil, "copyfileobj", failing), contextlib.redirect_stderr(err):
+                cd.compress_ended_stream(rdir)
+            self.assertEqual(read_tree(rdir), {"events.jsonl": raw})
+            self.assertIn(f"could not compress {rdir}/events.jsonl ({failure})", err.getvalue())
     def test_a_prune_never_follows_a_symlinked_home_or_session_state(self):
         outside = write_tree(os.path.join(self.tmp, "outside"), {"u/events.jsonl": b"e", "u/files/f": b"f"})
         linked_state, linked_home = (write_tree(os.path.join(self.tmp, n), {"run.json": b"{}"}) for n in ("a", "b"))

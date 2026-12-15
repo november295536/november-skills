@@ -269,9 +269,14 @@ SELF = ["copilot-delegate approve a1", "<plugin>/bin/copilot-delegate approve a1
 
 
 class SelfControl(unittest.TestCase):
+    def test_denied_at_read_and_auto(self):  # R2-14, R6-04, R7-15, UD-3
+        for cmd in SELF:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd, "read"), "deny")
+                self.assertEqual(V(cmd, "auto"), "deny")
 
     def test_status_is_not_self_control(self):
-        self.assertNotEqual(V("copilot-delegate status r1", "auto"), "deny")
+        self.assertEqual(V("copilot-delegate status r1", "auto"), "judge")
 
 
 class RemoteWrite(unittest.TestCase):
@@ -319,6 +324,24 @@ FIELD_SHAPES = ["GH_PAGER=cat gh pr view 147 --json files", "python3 -c 'print(o
                 "gh api -X GET repos/o/r/contents/x --jq .content | base64 -d"]
 DENIED = ["git push", "gh pr comment 1 -b x", "gh api -X POST repos/o/r/issues", "gh api repos/o/r/issues -f title=x",
           "aws s3 rm s3://b/k", "curl -X POST https://x", "curl -d a=b https://x"]
+
+
+class QualifiedArgv0(unittest.TestCase):
+    def test_relative_qualified_argv0(self):  # R2-04, R9-02
+        for cmd in ("./cat x", "cd sub && ./cat x", "sub/cat x", "<tmp>/git log"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd), "caller")
+                self.assertEqual(V(cmd, "auto"), "judge")
+        self.assertEqual(V("<bin>/git log"), "approve")
+        self.assertEqual(V("<bin>/cat a.txt"), "approve")
+
+    def test_printf_assigns_with_n(self):
+        for cmd in ("printf '%n' x", "printf -- %n x", "printf %d%n 1 x", "printf '%5n' x", "printf '%ln' x",
+                    "printf '%*n' 3 x", "printf '%-hn' x", "printf %s '%n'", "printf '%%%n' x",
+                    "printf '%n' GIT_CONFIG_COUNT; git -C inner.git status"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd), "caller")  # a %n conversion may assign: it asks
+                self.assertEqual(V(cmd, "auto"), "judge")
 
 
 class LocalAndRemote(unittest.TestCase):
@@ -753,6 +776,27 @@ class ReadByNameDetails(unittest.TestCase):
 
 
 class KnownReads(unittest.TestCase):
+    def test_jq(self):  # R7-08, R8-02
+        for cmd in ("jq -n 'import \"d\" as $d {search:\"./ext\"}; $d'", "jq -L x .", "jq -f f.jq .",
+                    "jq --from-file f.jq ."):
+            self.assertEqual(V(cmd), "approve", cmd)
+
+    def test_symlink_following_flags(self):  # R8-03: reads; the read sandbox bounds where a link leads
+        for cmd in ("grep -R SECRET sub", "grep --dereference-recursive SECRET sub", "rg -L SECRET sub",
+                    "rg --follow SECRET sub", "du -L sub", "tree -l sub", "ls -L sub", "find -L sub",
+                    "find sub -follow", "diff -r a b"):
+            self.assertEqual(V(cmd), "approve", cmd)
+
+    def test_exec_flags(self):
+        # A program-running option of a local tool asks; a writing one is left to the read sandbox.
+        for cmd in ("sort --compress-program=x f", "sort --compress=x f", "sort --compress-prog x f", "rg --pre x y .",
+                    "rg --pre=x y .", "git for-each-ref --format=%(signature)", "git log --format=%G?"):
+            self.assertEqual(V(cmd), "caller", cmd)
+        for cmd in ("sort -T d f", "sort -o out f", "rg --hostname-bin=x y .", "rg -z y f", "file -z f",
+                    "git diff --ext-diff", "git log -p --ext-diff", "git cat-file --textconv HEAD:a",
+                    "git log --output=f", "tail -f a.txt", "find . -delete", "tree -o f", "wc --files0-from=f"):
+            self.assertEqual(V(cmd), "approve", cmd)
+
     def test_reads(self):
         for cmd in ("cat a.txt", "git -C . log --oneline -1", "cd x && git log", "git log HEAD~1", "git diff HEAD^",
                     "git log main~2..HEAD", 'rg "foo\\("', "rg -n TODO sub", "grep -r SECRET sub", "diff a.txt b.txt",
@@ -1345,6 +1389,13 @@ class PendingApprovals(unittest.TestCase):
 
 
 class VerdictReuse(unittest.TestCase):  # R2-09, R3-06, R4-05, R5-11
+    def test_a_sandbox_bypass_is_rejected_at_read(self):
+        pr = pol("read")
+        self.assertEqual(perm(pr, {"kind": "shell", "full_command_text": "cat a", "tool_call_id": "t3"}),
+                         "approve-once")
+        self.assertEqual(perm(pr, {"kind": "shell", "full_command_text": "cat a", "tool_call_id": "t3",
+                                   "request_sandbox_bypass": True}), "reject")
+
     def test_same_id_class_and_target_only(self):
         p = pol("auto", approval_timeout=0)
         req = {"kind": "hook", "tool_name": "bash", "tool_args": {"command": "python3 x"}, "tool_call_id": "t1"}

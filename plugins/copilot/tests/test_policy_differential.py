@@ -275,8 +275,11 @@ class Model:
         return self.exit
 
 
+CD_NAMES = frozenset(["cd", "pushd", "popd"])
+
+
 def cd_untracked(p):
-    return any(s.name in P.CD_NAMES and not s.tracked_cd for s in p.segments)
+    return any(s.name in CD_NAMES and not s.tracked_cd for s in p.segments)
 
 
 def excluded(p, tree, stubs, work, home):

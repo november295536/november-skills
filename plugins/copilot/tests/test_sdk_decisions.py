@@ -744,5 +744,45 @@ def stamp_s(stamp):
 
 
 
+class ReadShell(DecisionEnv):
+    """X5, AC-C1 on the fake: `--tools read` offers a shell and no write tool, runs in the read sandbox, and approves
+    every local write vector by rule, a subagent's included: the OS sandbox refuses the writes, which is checked live
+    (smoke.py read_barrier)."""
+
+    VECTORS = ["echo hi > out.txt", "echo hi>out2.txt", "echo hi >> a.txt", "sh -c 'touch x'", "bash -c 'rm a.txt'",
+               "rm a.txt", "touch x", "python3 -c \"open('x','w')\""]
+
+    def test_vectors(self):
+        repo = self.repo()
+        outside = os.path.join(self.tmp, "outside")
+        vectors = [*self.VECTORS, f"touch {outside}/x"]
+        turn = [bash(c, f"t{i}") for i, c in enumerate(vectors)] + [
+            bash("rm a.txt", "s1", agent="sub-1"), {"message": "done"}]
+        out = self.start("--tools", "read", cwd=repo, turn=turn)
+        rid, seen = out["run_id"], []
+        while out["state"] in cd.ACTIVE:
+            for a in out.get("approvals") or []:
+                if a["id"] not in {x["id"] for x in seen}:
+                    seen.append(a)
+                    self.cli("deny", rid, "--id", a["id"], "--reason", "no writes")
+            time.sleep(0.1)
+            out = self.status_of(rid)
+        code, s = self.finish(rid)
+        self.assertEqual((code, s["state"], s["tools"]), (0, "done", "read"), s)
+        p = self.create_params()[0]
+        self.assertEqual(p["tools"]["availableTools"],
+                         [*cd.policy.READ_TOOLS, *cd.policy.SHELL_TOOLS, *cd.policy.AGENT_TOOLS, "ask_user"])
+        sb = p["permissions"]["sandbox"]
+        fs = sb["userPolicy"]["filesystem"]
+        self.assertEqual((sb["enabled"], sb["allowBypass"], fs["readwritePaths"]),
+                         (True, False, [os.path.join(s["run_dir"], "tmp")]))
+        self.assertIn(repo, fs["readonlyPaths"])
+        # Local commands: rule-approved, the sandbox refuses the writes live; inline code (t7) asks
+        rule = [d["tool_call_id"] for d in s["auto_decisions"] if d["stage"] == "rule" and d["verdict"] == "approve"]
+        self.assertEqual(rule, [f"t{i}" for i in range(len(vectors)) if i != 7] + ["s1"])
+        self.assertEqual(([a["tool_call_id"] for a in seen], [d["target"] for d in s["denied"]]),
+                         (["t7"], [self.VECTORS[7]]))
+
+
 if __name__ == "__main__":
     unittest.main()

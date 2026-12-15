@@ -635,10 +635,38 @@ class Lifecycle(SdkRunEnv):
         self.runtime_gone(s)
 
 
+    def test_the_runtime_env_never_outlives_the_run(self):
+        # runtime-env.json holds the runtime's whole environment; each terminal path removes it.
+        code, s = self.run_sdk("--tools", "auto")
+        self.assertEqual((code, s["state"]), (0, "done"), s)
+        self.assertFalse(os.path.exists(os.path.join(s["run_dir"], cd.RUNTIME_ENV)))
+        # A stop requested before the supervisor starts the runtime: _supervise's early-stop return.
+        os.unlink(self.runtime_record)
+        run_dir = self.prepare_here("--tools", "auto")
+        self.assertTrue(os.path.exists(os.path.join(run_dir, cd.RUNTIME_ENV)))
+        open(os.path.join(run_dir, "stop-requested"), "w").close()
+        self.assertEqual(self.supervise_here(run_dir)["state"], "aborted")
+        self.assertEqual(self.runtime_calls(), [])  # the runtime never started
+        self.assertFalse(os.path.exists(os.path.join(run_dir, cd.RUNTIME_ENV)))
+        # A supervisor killed before the runtime has started: settle writes the summary.
+        self.save_scenario(hang="connect")
+        code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
+                             "--tools", "auto")
+        self.started("connect")
+        self.assertTrue(os.path.exists(os.path.join(out["run_dir"], cd.RUNTIME_ENV)))
+        sup = cd.read_json(os.path.join(out["run_dir"], "supervisor.json"))
+        os.kill(sup["pid"], 9)
+        self.assertTrue(self.wait_for(lambda: not cd.alive(sup["pid"], sup["start"]), 30))
+        code, s = self.cli("result", out["run_id"])
+        self.assertEqual((s["state"], s["failure_reason"]), ("failed", "supervisor_lost"), s)
+        self.assertFalse(os.path.exists(os.path.join(out["run_dir"], cd.RUNTIME_ENV)))
+
+
 SUMMARY_KEYS = {"run_id", "run_dir", "state", "failure_reason", "error", "warnings", "denied",
                 "answer_file", "premium_requests"}
 ERROR_KEYS = {"error", "kind"}
 NO_RUN = "20990101-000000-abcdef"
+
 
 
 class Contract(SdkRunEnv):
