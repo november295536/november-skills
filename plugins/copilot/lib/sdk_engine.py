@@ -1115,7 +1115,13 @@ async def supervise(req, host):
                 await asyncio.wait_for(body, STOP_TIMEOUT)
             except BaseException:  # noqa: BLE001
                 pass
-            if halted == "runtime_exited":
+            for _ in range(10 if halted == "runtime_exited" else 0):  # a TERM to both may reach us second
+                if host.stop_wanted():
+                    break
+                await asyncio.sleep(0.05)
+            if halted == "runtime_exited" and host.stop_wanted():
+                halted = "stop"  # a stop that took the runtime down first is still a stop
+            elif halted == "runtime_exited":
                 gate_error(rec, None, f"the Copilot runtime exited (at {state['stage'][0]})")
         else:
             watch.cancel()
@@ -1123,6 +1129,11 @@ async def supervise(req, host):
                 body.result()
             except Halt as h:
                 halted = h.why
+                await resolve_pending(state, halted)
+            except Exception:  # noqa: BLE001 - re-raised unless a stop explains it
+                if not host.stop_wanted():
+                    raise
+                halted = "stop"
                 await resolve_pending(state, halted)
     except GateFailed as e:
         gate_error(rec, e.reason, str(e))
