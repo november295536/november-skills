@@ -73,6 +73,10 @@ There are no policy files, no allow or deny lists, and no level above `auto`.
   `COPILOT_SDK_AUTH_TOKEN`, so it uses the `copilot login` account, which is checked against the setting. The shells
   still get the caller's full environment, tokens included.
 - Pagers are always set to `cat` so no command waits on a key press.
+- Three exceptions to "unchanged": Copilot's own settings (`COPILOT_*`, `GITHUB_COPILOT_*`) are not passed, so a
+  caller setting such as `COPILOT_ALLOW_ALL` cannot change the run's permissions; at `read` the caller's `GIT_*` are
+  dropped, so git uses only the run's hardened config; `PATH` loses relative entries and entries inside the run's
+  roots or scratch directory, where the model could place a binary.
 
 ## End report
 
