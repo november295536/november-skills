@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 
 import offline  # noqa: F401
@@ -977,6 +978,49 @@ class CdTracking(unittest.TestCase):
                     "curl https://e", "time X=1 git log"):
             with self.subTest(cmd=cmd):
                 self.assertNotEqual(V(cmd), "outward")
+
+    def test_write_classification_skips_unknown_options_before_the_subcommand(self):
+        cmds = ["pnpm -r publish", "pnpm --filter x publish", "pnpm -C x publish", "npm --prefix pkg publish",
+                "npm --otp 123 publish", "npm --access=public publish", "npm --tag=beta publish",
+                "terraform -no-color apply", "terraform -chdir=infra apply",
+                "aws --endpoint-url https://r s3 rm s3://b/k",
+                "aws --endpoint-url=https://r s3 rm s3://b/k", "aws --debug s3 rb s3://b",
+                "aws --no-verify-ssl s3 rm s3://b/k", "aws --no-verify-ssl ec2 terminate-instances --instance-ids i-1"]
+        for cmd in cmds:
+            for form in ("{}", "time X=1 {}", "env --split-string='{}'"):
+                for level in ("read", "auto"):
+                    with self.subTest(cmd=form.format(cmd), level=level):
+                        self.assertEqual(V(form.format(cmd), level), "outward")
+        for cmd in ("npm ls", "pnpm -r list", "terraform -chdir=infra plan", "aws --debug s3 ls"):
+            with self.subTest(cmd=cmd):
+                self.assertNotEqual(V(cmd), "outward")
+
+    def test_http_writes_with_a_dynamic_url_and_graphql_mutations(self):
+        for cmd in ('xh "https://e/$id" a=b', 'http "https://e/$id" a=b', 'sh -c \'xh "https://e/$id" a=b\'',
+                    "gh api graphql -f query='mutation { addStar }'", 'gh api graphql -f query="mutation{x}"'):
+            for level in ("read", "auto"):
+                with self.subTest(cmd=cmd, level=level):
+                    self.assertEqual(V(cmd, level), "outward")
+        for cmd in ('xh "https://e/$id"', "gh api graphql -f query='query { viewer { login } }'"):
+            with self.subTest(cmd=cmd):
+                self.assertNotEqual(V(cmd), "outward")
+
+    def test_backstop_sees_through_split_quotes_and_stays_linear(self):
+        for level in ("read", "auto"):
+            self.assertEqual(V('sh -c "gi\'\'t push $b"', level), "outward")
+        start = time.monotonic()
+        V("echo " + " ".join(["curl"] * 5000))
+        self.assertLess(time.monotonic() - start, 2)
+
+    def test_programs_a_read_command_may_start(self):
+        for cmd in ("diff --p a b", "diff --pag a b", 'diff "$o" a b', "find . $p", 'find "$d" -name x',
+                    "find . ( -name a -o $q )", "RIPGREP_CONFIG_PATH=x rg y", "export RIPGREP_CONFIG_PATH=x; rg y"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd), "caller")
+        for cmd in ('find "./$d" -name x', 'find . -name "$x"', "rg y", "diff -u a b"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd), "approve")
+        self.assertEqual(V('diff "$o" a b', "auto"), "judge")
 
     def test_time_and_sudo_skip_assignments(self):
         self.assertEqual(V("time X=1 cat a.txt"), "approve")

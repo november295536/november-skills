@@ -1100,7 +1100,8 @@ AUTO_READ = frozenset("""basename cat df diff dirname du file grep head ls pwd r
 # Variables that make a command load code or run another program, or point git, a pager or a loader elsewhere.
 RISKY_ENV = re.compile(r"GIT_\w*|\w*PAGER|EDITOR|VISUAL|\w*BROWSER|PATH|LD_\w+|DYLD_\w+|BASH_ENV|ENV|PROMPT_COMMAND"
                        r"|PS4|SHELLOPTS|BASHOPTS|ZDOTDIR|HOME|XDG_CONFIG_HOME|NODE_OPTIONS|PYTHON\w*|RUBYOPT|RUBYLIB"
-                       r"|PERL5OPT|PERL5LIB|PERLLIB|LESSOPEN|LESSCLOSE|KUBECONFIG|AWS_CONFIG_FILE|\w*_EXTERNAL_DIFF")
+                       r"|PERL5OPT|PERL5LIB|PERLLIB|LESSOPEN|LESSCLOSE|KUBECONFIG|AWS_CONFIG_FILE|\w*_EXTERNAL_DIFF"
+                       r"|RIPGREP_CONFIG_PATH")
 SAFE_PAGERS = frozenset(["", "cat"])
 ASSIGNING = frozenset(["export", "declare", "typeset", "readonly", "local", "read", "printf", "mapfile", "readarray",
                        "unset", "let", "getopts"])
@@ -1168,6 +1169,7 @@ HELM_READ_FLAGS = "-a --all -A --all-namespaces -o= --output= --revision= -m= --
 HELM_WRITES = frozenset(["install", "upgrade", "uninstall", "delete", "del", "un", "rollback", "push"])
 
 
+WRITE_WINDOW = 32  # words after a tool name the write classification looks at for a subcommand, and the backstop
 # Tool names whose arguments the remote-write classification decides; the text backstop looks only at these.
 TEXT_TOOLS = frozenset("""git curl wget http https xh xhs helm kubectl docker podman gcloud vercel npx gh aws terraform
     tofu npm pnpm yarn""".split())
@@ -1513,12 +1515,36 @@ def _deploy_write(name, args):
     return None
 
 
+FIND_VALUE = frozenset("""-name -iname -path -ipath -wholename -iwholename -regex -iregex -lname -ilname -type -xtype
+    -user -group -uid -gid -perm -size -mtime -atime -ctime -mmin -amin -cmin -Btime -Bmin -newer -anewer -cnewer
+    -samefile -links -inum -maxdepth -mindepth -fstype -flags""".split())
+
+
+def _find_dynamic_predicate(args, dyn):
+    """A word built at run time where find expects a predicate: it may be -delete or -exec."""
+    k = 0
+    while k < len(args) and args[k] in ("-H", "-L", "-P", "-E", "-X", "-s", "-x", "-d", "-f"):
+        k += 2 if args[k] == "-f" else 1
+    while k < len(args) and not args[k].startswith("-") and args[k] not in ("(", "!", ")", ","):
+        if dyn[k] and not args[k]:  # no literal start: it may expand to a predicate
+            return "find with a path built at run time"
+        k += 1
+    while k < len(args):
+        if dyn[k]:
+            return "find with a predicate built at run time"
+        if args[k] in FIND_EXEC:
+            while k < len(args) and args[k] not in (";", "+"):
+                k += 1
+        k += 2 if args[k:k + 1] and args[k] in FIND_VALUE else 1
+    return None
+
+
 def _diff_paginates(args):
     """Apple's diff -l / --paginate pipes its output through pr."""
     for a in args:
         if a == "--":
             return False
-        if a.startswith("--") and len(a) > 3 and "--paginate".startswith(a.partition("=")[0]) or \
+        if a.startswith("--") and len(a.partition("=")[0]) > 2 and "--paginate".startswith(a.partition("=")[0]) or \
                 a[:1] == "-" and a[1:2] != "-" and "l" in a:
             return True
     return False
@@ -1585,6 +1611,8 @@ HELM_CALLER = _pflag(HELM_GLOBALS_CALLER)
 def _neutral(w):
     """A word built at run time with its literal option name or prefix kept and the rest read as GET (lower case
     after a short option, so `-s` does not become curl's -sG)."""
+    if "://" in w or w.startswith(("http", ":", "/")):
+        return w  # a URL stays a URL (HTTPie: a method in its place would turn a data item into the URL)
     m = re.match(r"[^=]+=+", w)
     if m:  # every = kept: HTTPie's q==v is a query, q=v a body field
         return m.group() + "GET"
@@ -2284,6 +2312,8 @@ class Policy:
                     return "gh api with a write method or fields"
             elif endpoint != "graphql" and ((method is not None and method != "GET") or (fields and method is None)):
                 return "gh api with a write method or fields"
+            elif endpoint == "graphql" and any("mutation" in v.casefold() for _, v in fields):
+                return "gh api graphql mutation"
         if name == "aws" and len(sub) >= 2:
             service, op = sub[0], sub[1]
             if op.casefold().startswith(AWS_WRITE_PREFIXES):
@@ -2472,7 +2502,18 @@ class Policy:
             return None
         if name in ("docker", "podman", "gcloud", "vercel", "npx"):
             return _deploy_write(name, args)
-        return self.remote_write(seg) if seg is not None else None
+        why = self.remote_write(seg) if seg is not None else None
+        if why or name not in SKIP:
+            return why
+        # options the read side does not know may stand before the subcommand, and an option's value may look like
+        # one: try each later word as the subcommand's start
+        for j, a in enumerate(args[:WRITE_WINDOW]):
+            if j and not a.startswith("-"):
+                later = self._read_seg([name, *args[j:]])
+                why = self.remote_write(later) if later is not None else None
+                if why:
+                    return why
+        return None
 
     def _read_wrapped(self, name, args, dyn, cmd, depth):
         """The verdict for a command that runs other commands (wrappers, find -exec, shells, eval, watch), else
@@ -2535,6 +2576,9 @@ class Policy:
                     inner, idyn = inner + ["…"], idyn + ["q"]
             return self._read_cmd(Cmd(inner, idyn, (), cmd.stdin), depth + 1)
         if name == "find":
+            why = _find_dynamic_predicate(args, dyn)
+            if why:
+                return Decision("caller", why)
             out, k = [], 0
             while k < len(args):
                 if args[k] in FIND_EXEC:
@@ -2677,8 +2721,9 @@ class Policy:
                       if w and not (maybe and w == SED_UNPARSED)), None)
             if why:
                 return Decision("caller", f"sed: {why}")
-        if name == "diff" and _diff_paginates(args):
-            return Decision("caller", "diff -l runs pr")
+        if name == "diff" and (_diff_paginates(args) or
+                               any(d and (not w or w.startswith("-")) for w, d in zip(args, cmd.dyn[1:]))):
+            return Decision("caller", "diff -l runs pr, and a word built at run time may be -l")
         if name in PROGRAM_OPTIONS and any(cmd.dyn[1:]):
             return Decision("caller", f"{name} with a word built at run time, which may name a program option")
         for a in args if name in PROGRAM_OPTIONS else ():
@@ -2786,23 +2831,32 @@ class Policy:
         """A known outward command written anywhere in `text` as words, also inside quotes or behind any wrapper: the
         remote-write classification at every tool word. A backstop that only escalates, so a false hit (a message
         that mentions `git push`) only asks the caller."""
-        for part in re.split(r"[;&|()<>{}`\n]", re.sub(r"[\\'\"]", " ", text)):
-            words = part.split()
-            for k in range(len(words) - 2, -1, -1):  # --opt="$v" became `--opt= $v`: one word again
-                if words[k].startswith("-") and words[k].endswith("="):
-                    words[k:k + 2] = [words[k] + words[k + 1]]
-            # an expansion counts as GET, as in the structured path
-            plain = [_neutral(w) if "$" in w else w for w in words]
-            split = [x for w in plain for x in (w.split("=", 1) if w.startswith("-") else [w]) if x]
-            for words in (plain, split):
-                for i, w in enumerate(words):
-                    name = w.rsplit("/", 1)[-1].casefold().lstrip("!").partition("@")[0]  # npx vercel@latest
-                    if name not in TEXT_TOOLS:
-                        continue
-                    argv = [name] + words[i + 1:]
-                    why = self._read_remote_write(name, self._read_seg(argv), argv[1:])
-                    if why:
-                        return why
+        for flat in (re.sub(r"[\\'\"]", " ", text), re.sub(r"[\\'\"]", "", text)):
+            for part in re.split(r"[;&|()<>{}`\n]", flat):
+                why = self._text_part(part.split())
+                if why:
+                    return why
+        return None
+
+    def _text_part(self, words):
+        for k in range(len(words) - 2, -1, -1):  # --opt="$v" became `--opt= $v`: one word again
+            if words[k].startswith("-") and words[k].endswith("="):
+                words[k:k + 2] = [words[k] + words[k + 1]]
+        # a word that is only an expansion counts as GET, as in the structured path; a URL with one stays a URL
+        plain = []
+        for w in words:
+            m = re.fullmatch(r"(--?[\w-]+=|-[A-Za-z]+)?\$(\w+|\{[^}]*\})", w)
+            plain.append(_neutral(m.group(1) or "") if m else w)
+        split = [x for w in plain for x in (w.split("=", 1) if w.startswith("-") else [w]) if x]
+        for words in (plain, split):
+            for i, w in enumerate(words):
+                name = w.rsplit("/", 1)[-1].casefold().lstrip("!").partition("@")[0]  # npx vercel@latest
+                if name not in TEXT_TOOLS:
+                    continue
+                argv = [name] + words[i + 1:i + 1 + WRITE_WINDOW]
+                why = self._read_remote_write(name, self._read_seg(argv), argv[1:])
+                if why:
+                    return why
         return None
 
     def decide_shell(self, text, level=None):
