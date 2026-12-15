@@ -5,6 +5,7 @@ from sdk_helpers import AUTH, cd  # noqa: F401 (first: offline guard)
 import os
 import stat
 import subprocess
+import sys
 from unittest import mock
 
 from test_sdk_decisions import DecisionEnv, bash
@@ -91,7 +92,8 @@ class Chain(DecisionEnv):
     def test_outward_actions_behind_env_and_wrappers_reach_the_caller(self):
         cmds = ["GIT_TERMINAL_PROMPT=0 git push origin main", "env HOME=/x gh pr merge 1",
                 "timeout 30 env GIT_SSH_COMMAND=x git push", "docker push r/i", "time X=1 git push",
-                "sudo X=1 git push", "env -S 'git push'", 'sh -c "git push $x"']
+                "sudo X=1 git push", "env -S 'git push'", 'sh -c "git push $x"', "time X=1 curl -X POST https://e",
+                "env -S'git push'", 'sh -c "wget --post-data=x https://e/$id"', "time X=1 aws s3 cp f s3://b/k"]
         for level in ("read", "auto"):
             with self.subTest(level=level):
                 if os.path.exists(self.runtime_record):
@@ -148,6 +150,28 @@ class Environment(DecisionEnv):
         self.assertNotEqual(code, 0, out)
         [run_dir] = [os.path.join(cd.runs_dir(), r) for r in os.listdir(cd.runs_dir())]
         self.assertTrue(os.path.exists(os.path.join(run_dir, "run.json")))
+        for name in (cd.SHELL_WRAPPER, cd.RUNTIME_ENV):
+            self.assertFalse(os.path.exists(os.path.join(run_dir, name)), name)
+
+    def test_a_supervisor_that_records_itself_then_dies_leaves_no_token_files(self):
+        real = subprocess.Popen
+        record = ("import os, sys; sys.path.insert(0, sys.argv[1]); import copilot_delegate as cd; "
+                  "cd.write_json_atomic(os.path.join(sys.argv[2], 'supervisor.json'), "
+                  "{'pid': os.getpid(), 'start': cd.proc_start(os.getpid())})")
+
+        def popen(argv, *a, **kw):
+            if "_supervise" in argv:
+                argv = [sys.executable, "-c", record, os.path.dirname(cd.__file__), argv[argv.index("_supervise") + 1]]
+                kw["env"] = dict(os.environ)
+            return real(argv, *a, **kw)
+
+        with mock.patch.object(cd.subprocess, "Popen", popen):
+            code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
+                                 "--tools", "read")
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("the supervisor ended before the run started", out["error"])
+        [run_dir] = [os.path.join(cd.runs_dir(), r) for r in os.listdir(cd.runs_dir())]
+        self.assertTrue(cd.read_json(os.path.join(run_dir, "supervisor.json"))["pid"])
         for name in (cd.SHELL_WRAPPER, cd.RUNTIME_ENV):
             self.assertFalse(os.path.exists(os.path.join(run_dir, name)), name)
 

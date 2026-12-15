@@ -959,7 +959,8 @@ def start_run(opts, brief, sdk, resume=None, held=None):
             if isinstance(e, Exception) and os.path.exists(ready):
                 raise RuntimeError(f"run {run_id} had already started, so it is stopped: "
                                    f"{e}") from e
-            if not os.path.exists(os.path.join(run_dir, "supervisor.json")):
+            sup = read_json(os.path.join(run_dir, "supervisor.json"), {})
+            if not alive(sup.get("pid"), sup.get("start")):
                 drop_secrets(run_dir)  # no supervisor will finalize it; this launcher still holds the lock
         else:
             shutil.rmtree(run_dir, ignore_errors=True)
@@ -978,6 +979,7 @@ def start_run(opts, brief, sdk, resume=None, held=None):
 
 def wait_ready(run_dir):
     deadline = time.time() + LAUNCH_TIMEOUT
+    check = time.time() + 0.5  # how often to look whether the recorded supervisor still lives (a ps call)
     while not os.path.exists(os.path.join(run_dir, "ready")):
         if os.path.exists(os.path.join(run_dir, "summary.json")) and not os.path.exists(os.path.join(run_dir, "ready")):
             sup, end = read_json(os.path.join(run_dir, "supervisor.json")) or {}, time.time() + 2
@@ -985,6 +987,11 @@ def wait_ready(run_dir):
                 time.sleep(0.05)
             raise RuntimeError(f"run {os.path.basename(run_dir)} stopped or failed before it started; see "
                                f"{run_dir}/supervisor.log")
+        if time.time() > check:
+            check, sup = time.time() + 0.5, read_json(os.path.join(run_dir, "supervisor.json"), {})
+            if sup.get("pid") and not alive(sup["pid"], sup.get("start")) and \
+                    not os.path.exists(os.path.join(run_dir, "ready")):
+                raise RuntimeError(f"the supervisor ended before the run started; see {run_dir}/supervisor.log")
         if time.time() > deadline:
             raise RuntimeError(f"supervisor did not start in time, so the run is stopped; see {run_dir}/supervisor.log")
         time.sleep(0.05)
