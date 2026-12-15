@@ -1,6 +1,5 @@
-"""Isolate, snapshots, gc, the watchdog and leftover processes on the SDK engine (phase 6): the SDK counterparts of
-test_lifecycle's isolate cases, Gc, Watchdog and Leftovers and of test_snapshot.py, gc of a state directory that
-mixes both engines (AC-E8), and gc of the shared models home and call dirs."""
+"""Isolate, snapshots, gc, the watchdog and leftover processes end to end: gc of runs, resumed chains and isolated
+chains (AC-E8), and of the shared models home and call dirs."""
 from sdk_helpers import cd  # noqa: F401 (first: offline guard)
 
 import json
@@ -11,7 +10,7 @@ from unittest import mock
 
 from helpers import stop_leftovers
 from test_lifecycle import PRUNED, Killed, read_tree, write_tree
-from test_sdk_sessions import SdkConversationEnv
+from test_sdk_resume import SdkConversationEnv
 
 
 def git_out(repo, *args):
@@ -19,13 +18,13 @@ def git_out(repo, *args):
 
 
 class SdkIsolate(SdkConversationEnv):
-    """--isolate on SDK runs, session turns, resumes and follow-ups."""
+    """--isolate on runs, resumes and follow-ups."""
 
     def test_isolate_returns_apply_cmd_and_leaves_checkout(self):
         r = self.repo()
         self.save_scenario(turn=[{"tool": {"name": "bash", "args": {"command": "touch made.txt"},
                                            "effect": "made.txt"}}, {"message": "made"}])
-        code, s = self.run_sdk("--tools", "all", "--isolate", cwd=os.path.join(r, "sub"))
+        code, s = self.run_sdk("--tools", "auto", "--isolate", cwd=os.path.join(r, "sub"))
         self.assertEqual((code, s["state"]), (0, "done"), s)
         work = os.path.join(s["run_dir"], "work")
         self.assertEqual(s["cwd"], os.path.join(work, "sub"))
@@ -44,7 +43,7 @@ class SdkIsolate(SdkConversationEnv):
         # AC-E6: each in its own clone, neither a concurrent writer of the other.
         r = self.repo()
         self.save_scenario(turn=[{"wait": 2}, {"append": {"path": "same.txt", "text": "x\n"}}, {"message": "ok"}])
-        started = [self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", r, "--tools", "all",
+        started = [self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", r, "--tools", "auto",
                             "--isolate")[1] for _ in range(2)]
         done = [self.quiet(self.cli("wait", o["run_id"], "180")[1]) for o in started]
         self.assertEqual([(s["state"], s["files_changed"], s["concurrent_writers"]) for s in done],
@@ -52,53 +51,13 @@ class SdkIsolate(SdkConversationEnv):
         self.assertEqual(len({s["cwd"] for s in done}), 2)
         self.assertFalse(os.path.exists(os.path.join(r, "same.txt")))
 
-    def test_a_deny_path_in_the_checkout_is_denied_in_the_clone_too(self):
-        r = self.repo()
-        with open(os.path.join(r, "private.txt"), "w") as f:
-            f.write("private\n")
-        subprocess.run(["git", "-C", r, "add", "private.txt"], check=True)
-        subprocess.run(["git", "-C", r, "commit", "-qm", "private"], check=True)
-        given = [os.path.join(r, "private.txt"), "/elsewhere/x"]
-        deny = [x for d in given for x in ("--deny-path", d)]
-        for level in (("--tools", "all", "--sandbox"), ("--tools", "read")):
-            code, s = self.run_sdk(*level, "--isolate", *deny, cwd=r)
-            self.assertEqual((code, s["state"]), (0, "done"), s)
-            clone = os.path.join(s["run_dir"], "work", "private.txt")
-            self.assertTrue(os.path.exists(clone))  # precondition: the clone has the file
-            fs = self.create_params()[-1]["permissions"]["sandbox"]["userPolicy"]["filesystem"]
-            self.assertEqual(fs["deniedPaths"], given + [clone], level)
-            self.assertEqual(self.meta(s)["options"]["deny_paths"], given)  # recorded as given
-        # The CLI engine's settings.json too.
-        os.environ["COPILOT_DELEGATE_ENGINE"] = "cli"
-        _, c = self.run_and_wait("--tools", "all", "--isolate", "--sandbox", *deny, cwd=r)
-        settings = cd.read_json(os.path.join(self.meta(c)["home"], "settings.json"))
-        self.assertEqual(settings["sandbox"]["userPolicy"]["filesystem"]["deniedPaths"],
-                         given + [os.path.join(c["run_dir"], "work", "private.txt")])
-
     def test_an_isolated_run_may_start_in_an_empty_subdirectory(self):
         r = self.repo()
         os.makedirs(os.path.join(r, "src", "new"))
         self.save_scenario(turn=[{"append": {"path": "first.py", "text": "x = 1\n"}}, {"message": "made"}])
-        code, s = self.run_sdk("--tools", "all", "--isolate", cwd=os.path.join(r, "src", "new"))
+        code, s = self.run_sdk("--tools", "auto", "--isolate", cwd=os.path.join(r, "src", "new"))
         self.assertEqual((code, s["state"], s["cwd"]), (0, "done", os.path.join(s["run_dir"], "work", "src", "new")), s)
         self.assertEqual(s["files_changed"], [{"status": "A", "path": "src/new/first.py"}])
-
-    def test_a_cli_engine_isolated_run_is_resumed_in_its_clone_on_the_sdk_engine(self):
-        r = self.repo()
-        os.environ.update(COPILOT_DELEGATE_ENGINE="cli", FAKE_MODE="create,replay", FAKE_CREATE="one.txt")
-        _, a = self.run_and_wait("--tools", "all", "--isolate", cwd=os.path.join(r, "sub"))
-        self.assertEqual((a["state"], self.meta(a)["engine"], a["files_changed"]),
-                         ("done", "cli", [{"status": "A", "path": "sub/one.txt"}]), a)
-        os.environ["COPILOT_DELEGATE_ENGINE"] = "sdk"
-        self.save_scenario(turn=[{"append": {"path": "two.txt", "text": "new file\n"}}, {"message": "two"}])
-        code, b = self.resume(a)
-        self.assertEqual((code, b["state"], b["engine"], b["cwd"], b["pre_tree"]),
-                         (0, "done", "sdk", a["cwd"], a["post_tree"]), b)
-        self.assertEqual(self.params_of(b, "session.resume")[0]["workingDirectory"], a["cwd"])
-        self.assertEqual(b["files_changed"], [{"status": "A", "path": "sub/two.txt"}])
-        for s in (a, b):
-            subprocess.run(s["apply_cmd"], shell=True, check=True, cwd=self.tmp)
-        self.assertTrue(all(os.path.exists(os.path.join(r, "sub", n)) for n in ("one.txt", "two.txt")))
 
     def test_an_isolated_read_run_is_sandboxed_in_the_clone(self):
         r = self.repo()
@@ -112,73 +71,11 @@ class SdkIsolate(SdkConversationEnv):
         self.assertIn(work, fs["readonlyPaths"])
         self.assertFalse([p for p in fs["readonlyPaths"] + fs["readwritePaths"] if p == r or p.startswith(r + "/")])
         self.assertEqual(self.meta(s)["copilot_cwd"], os.path.join(work, "sub"))
-        self.assertFalse(os.path.exists(os.path.join(s["run_dir"], "git-config.json")))  # read: no backup
-
-    def test_an_isolated_sandboxed_run_restores_the_clones_config(self):
-        # AC-C8 with --isolate: the opt-in sandbox at `all`, the clone's config restored before the snapshot.
-        r = self.repo()
-        with open(os.path.join(r, ".git", "config")) as f:
-            caller_config = f.read()
-        self.save_scenario(turn=[{"append": {"path": ".git/config", "text": "[core]\n\tfsmonitor = true\n"}},
-                                 {"tool": {"name": "bash", "args": {"command": "touch one.txt"}, "effect": "one.txt"}},
-                                 {"message": "done"}])
-        code, s = self.run_sdk("--tools", "all", "--isolate", "--sandbox", "--deny-path", "/secret", cwd=r)
-        self.assertEqual((code, s["state"]), (0, "done"), s)
-        work = os.path.join(s["run_dir"], "work")
-        sb = self.create_params()[0]["permissions"]["sandbox"]
-        self.assertEqual((sb["enabled"], sb["allowBypass"], sb["userPolicy"]["filesystem"]["deniedPaths"]),
-                         (True, False, ["/secret"]))
-        self.assertIn(f"Copilot changed {os.path.join(work, '.git', 'config')}; restored it before reading the result",
-                      s["warnings"])
-        self.assertNotIn("fsmonitor", cd.read_text(os.path.join(work, ".git", "config")))
-        self.assertEqual(cd.read_text(os.path.join(r, ".git", "config")), caller_config)
-        self.assertEqual(s["files_changed"], [{"status": "A", "path": "one.txt"}])
-        subprocess.run(s["apply_cmd"], shell=True, check=True)
-        self.assertTrue(os.path.exists(os.path.join(r, "one.txt")))
-
-    def test_an_isolated_session_keeps_its_clone_and_a_cumulative_patch(self):
-        r = self.repo()
-        work = os.path.join(self.state, "sessions", "iso", "work")
-        self.save_scenario(turn=[{"append": {"path": "one.txt", "text": "new file\n"}}, {"message": "one"}])
-        code, t1 = self.session_turn("iso", "--tools", "all", "--isolate", cwd=r)
-        self.assertEqual((code, t1["state"], t1["cwd"]), (0, "done", work), t1)
-        self.save_scenario(turn=[{"append": {"path": "two.txt", "text": "new file\n"}}, {"message": "two"}])
-        code, t2 = self.session_turn("iso", "--tools", "all", "--isolate", cwd=r)
-        self.assertEqual((code, t2["state"], t2["cwd"], t2["resumed"]), (0, "done", work, True), t2)
-        self.assertEqual(t2["files_changed"], [{"status": "A", "path": "two.txt"}])
-        self.assertEqual([self.params_of(t, m)[0]["workingDirectory"] for t, m in
-                          ((t1, "session.create"), (t2, "session.resume"))], [work, work])
-        # --isolate is pinned (AC-A9).
-        code, out = self.session_turn("iso", "--tools", "all", cwd=r)
-        self.assertEqual((code, out.get("kind")), (cd.EXIT_USAGE, "usage"), out)
-        self.assertIn("pinned", out["error"])
-        subprocess.run(t2["session_apply_cmd"], shell=True, check=True)
-        self.assertEqual(git_out(r, "status", "--porcelain", "--untracked-files=all"), "?? one.txt\n?? two.txt\n")
-
-    def test_an_isolated_session_recovers_from_an_interrupted_clone(self):
-        r = self.repo()
-        sdir = os.path.join(self.state, "sessions", "iso2")
-        os.makedirs(os.path.join(sdir, "work", "junk"))
-        cd.write_json_atomic(os.path.join(sdir, "session.json"), {"attempted": True})
-        self.save_scenario(turn=[{"append": {"path": "n.txt", "text": "n\n"}}, {"message": "n"}])
-        code, t = self.session_turn("iso2", "--tools", "all", "--isolate", cwd=r)
-        self.assertEqual((code, t["state"], t["files_changed"]), (0, "done", [{"status": "A", "path": "n.txt"}]), t)
-
-    def test_an_isolated_turn_with_untracked_changes_marks_its_session(self):
-        r = self.repo()
-        sess = lambda: cd.read_json(os.path.join(self.state, "sessions", "u", "session.json"))  # noqa: E731
-        code, t1 = self.session_turn("u", "--tools", "all", "--isolate", cwd=r)
-        self.assertEqual((code, t1["state"]), (0, "done"), t1)
-        self.assertNotIn("untracked_changes", sess())
-        with self.unreadable(os.path.join(self.state, "sessions", "u", "work", "unreadable")):
-            code, t2 = self.session_turn("u", "--tools", "all", "--isolate", cwd=r)
-        self.assertEqual((t2["state"], t2["files_changed"], t2["diff_file"]), ("done", None, None), t2)
-        self.assertIs(sess()["untracked_changes"], True)
 
     def test_an_isolated_run_is_resumed_in_its_clone(self):
         r = self.repo()
         self.save_scenario(turn=[{"append": {"path": "one.txt", "text": "new file\n"}}, {"message": "one"}])
-        code, a = self.run_sdk("--tools", "all", "--isolate", cwd=os.path.join(r, "sub"))
+        code, a = self.run_sdk("--tools", "auto", "--isolate", cwd=os.path.join(r, "sub"))
         self.assertEqual((code, a["state"]), (0, "done"), a)
         self.save_scenario(turn=[{"append": {"path": "two.txt", "text": "new file\n"}}, {"message": "two"}])
         code, b = self.resume(a)
@@ -195,13 +92,13 @@ class SdkIsolate(SdkConversationEnv):
         r = self.repo()
         # Changes in the clone and no answer: no follow-up.
         self.save_scenario(turns=[[{"append": {"path": "one.txt", "text": "x\n"}}], [{"message": "late"}]])
-        code, s = self.run_sdk("--tools", "all", "--isolate", cwd=r)
+        code, s = self.run_sdk("--tools", "auto", "--isolate", cwd=r)
         self.assertEqual((s["state"], s["followup"], s["files_changed"]),
                          ("done", None, [{"status": "A", "path": "one.txt"}]), s)
         self.assertEqual(len(self.prompts_of(s)), 1)
         # No change and no answer: the follow-up, on the same session in the clone.
         self.save_scenario(turns=[[], [{"message": "final"}]])
-        code, s = self.run_sdk("--tools", "all", "--isolate", cwd=r)
+        code, s = self.run_sdk("--tools", "auto", "--isolate", cwd=r)
         self.assertEqual((code, s["state"], s["followup"]),
                          (0, "done", {"attempted": True, "reason": "no_answer", "answered": True}), s)
         self.assertEqual(self.prompts_of(s), ["Do the task.", cd.FOLLOWUP_PROMPT])
@@ -221,7 +118,7 @@ class SdkSnapshots(SdkConversationEnv):
                           GIT_CONFIG_GLOBAL=os.path.join(self.tmp, "gitconfig"))
         self.save_scenario(turn=[{"append": {"path": "a.txt", "text": "copilot edit\n"}},
                                  {"append": {"path": "new.txt", "text": "n\n"}}, {"message": "edited"}])
-        code, s = self.run_sdk("--tools", "all", cwd=r)
+        code, s = self.run_sdk("--tools", "auto", cwd=r)
         self.assertEqual((code, s["state"]), (0, "done"), s)
         self.assertEqual(sorted(s["files_changed"], key=lambda c: c["path"]),
                          [{"status": "M", "path": "a.txt"}, {"status": "A", "path": "new.txt"}])
@@ -238,13 +135,13 @@ class SdkSnapshots(SdkConversationEnv):
     def test_non_git_and_submodule_warnings(self):
         plain = os.path.join(self.tmp, "plain")
         os.makedirs(plain)
-        code, s = self.run_sdk("--tools", "all", cwd=plain)
+        code, s = self.run_sdk("--tools", "auto", cwd=plain)
         self.assertEqual((s["files_changed"], s["diff_file"]), (None, None))
         self.assertIn("cwd is not a git repository: files_changed cannot be determined", s["warnings"])
         r = self.repo()
         with open(os.path.join(r, ".gitmodules"), "w") as f:
             f.write("")
-        code, s = self.run_sdk("--tools", "all", cwd=r)
+        code, s = self.run_sdk("--tools", "auto", cwd=r)
         self.assertTrue(any(w.startswith("changes inside submodules are not tracked") for w in s["warnings"]), s)
 
     def test_the_clone_reproduces_the_callers_state_and_leaves_it_alone(self):
@@ -258,7 +155,7 @@ class SdkSnapshots(SdkConversationEnv):
             f.write("u\n")
         status = git_out(r, "status", "--porcelain")
         head = git_out(r, "rev-parse", "HEAD")
-        code, s = self.run_sdk("--tools", "all", "--isolate", cwd=r)
+        code, s = self.run_sdk("--tools", "auto", "--isolate", cwd=r)
         self.assertEqual((code, s["state"], s["files_changed"]), (0, "done", []), s)
         work = os.path.join(s["run_dir"], "work")
         for name, text in (("a.txt", "one\ndirty\n"), ("staged.txt", "staged\n"), ("untracked.txt", "u\n")):
@@ -268,9 +165,8 @@ class SdkSnapshots(SdkConversationEnv):
 
 
 class SdkGc(SdkConversationEnv):
-    """gc of SDK-engine runs and sessions, of a state dir with both engines' records, and of the shared models
-    home and call dirs."""
-    PRUNED_AWAY = {"tmp", "work", "work.tmp", "git-config.json", "caller-dirty.patch", "events.jsonl",
+    """gc of runs and conversations, and of the shared models home and call dirs."""
+    PRUNED_AWAY = {"tmp", "work", "work.tmp", "caller-dirty.patch", "events.jsonl",
                    "events.jsonl.xz.tmp", cd.RUNTIME_ENV, "control", "progress.json", "waiting.json"}
     MODELS_FILES = ("files/shot.png", "checkpoints/1.md", "research/r.md", "plan.md")
 
@@ -279,15 +175,10 @@ class SdkGc(SdkConversationEnv):
             cd.write_json_atomic(os.path.join(s["run_dir"], "run.json"),
                                  dict(self.meta(s), created=time.time() - days * 86400))
 
-    def age_session(self, name, days):
-        sdir, t = os.path.join(self.state, "sessions", name), time.time() - days * 86400
-        for p in [os.path.join(sdir, f) for f in os.listdir(sdir)] + [sdir]:
-            os.utime(p, (t, t))
-
     def assert_refused(self, s):
         runs = sorted(os.listdir(cd.runs_dir()))
         day = time.strftime("%Y-%m-%d", time.localtime(self.meta(s)["pruned"]))
-        code, out = self.cli("resume", s["run_id"], "--wait", "30")
+        code, out = self.cli("resume", s["run_id"])
         self.assertEqual((code, out), (3, {"error": PRUNED.format(s["run_id"], day), "kind": "usage"}))
         self.assertEqual(sorted(os.listdir(cd.runs_dir())), runs)
 
@@ -310,7 +201,7 @@ class SdkGc(SdkConversationEnv):
         with open(os.path.join(r, "a.txt"), "a") as f:
             f.write("the caller's own edit\n")
         self.save_scenario(turn=[{"append": {"path": "one.txt", "text": "new file\n"}}, {"message": "one"}])
-        code, a = self.run_sdk("--tools", "all", "--isolate", "--sandbox", cwd=r)
+        code, a = self.run_sdk("--tools", "auto", "--isolate", cwd=r)
         self.assertEqual((code, a["state"]), (0, "done"), a)
         rdir, conv = a["run_dir"], f"home/session-state/{a['session_uuid']}/"
         # What later phases' runs also leave (control inbox, progress and waiting files), and the runtime's logs.
@@ -318,7 +209,7 @@ class SdkGc(SdkConversationEnv):
             "home/logs/process-1.log": b"log", "control/done/x.json": b"{}", "progress.json": b"{}",
             "waiting.json": b"{}", cd.RUNTIME_ENV: b"{}", "events.jsonl.xz.tmp": b"left by a stopped gc"}))
         before, stream = read_tree(rdir), self.stream(a)
-        self.assertLessEqual({"work/one.txt", "git-config.json", "caller-dirty.patch", conv + "events.jsonl",
+        self.assertLessEqual({"work/one.txt", "caller-dirty.patch", conv + "events.jsonl",
                               "diff.patch", "answer.md", "summary.json", "events.jsonl.xz"}, set(before))
         self.aged(8, a)
         code, out = self.cli("gc")
@@ -338,7 +229,7 @@ class SdkGc(SdkConversationEnv):
         self.assertEqual((self.cli("gc")[1]["pruned"], read_tree(rdir)), ([], whole))
 
     def test_a_gc_stopped_after_dropping_some_parts_is_completed_by_the_next(self):
-        code, a = self.run_sdk("--tools", "all")
+        code, a = self.run_sdk("--tools", "auto")
         write_tree(a["run_dir"], {"progress.json": b"{}", "tmp/x": b"x"})
         self.aged(8, a)
         stream, rename, renamed = self.stream(a), os.rename, []
@@ -360,42 +251,30 @@ class SdkGc(SdkConversationEnv):
         self.assert_trimmed(a, stream)
         self.assertEqual(os.listdir(os.path.join(self.state, "trash")), [])
 
-    def test_a_state_dir_with_both_engines_records_is_pruned_and_purged_by_one_rule(self):
-        # AC-E8: old-engine and SDK-engine runs, a resumed chain, an isolated chain with untracked changes, sessions.
+    def test_runs_and_chains_are_pruned_and_purged_by_one_rule(self):
+        # AC-E8: a run, a resumed chain and an isolated chain with untracked changes.
         r = self.repo()
-        os.environ["COPILOT_DELEGATE_ENGINE"] = "cli"
-        _, cli_run = self.run_and_wait(cwd=r)
-        _, cli_turn = self.run_and_wait("--session", "c", cwd=r)
-        os.environ["COPILOT_DELEGATE_ENGINE"] = "sdk"
-        self.assertEqual((cli_run["state"], cli_turn["state"], "engine" in self.meta(cli_run)), ("done", "done", True))
-        self.assertEqual(self.meta(cli_run)["engine"], "cli")
-        _, sdk_run = self.run_sdk("--tools", "all", cwd=r)
-        _, sdk_next = self.resume(sdk_run)
-        _, sdk_turn = self.session_turn("s", "--tools", "all")
-        _, iso = self.run_sdk("--tools", "all", "--isolate", cwd=r)
+        _, one = self.run_sdk("--tools", "auto", cwd=r)
+        _, first = self.run_sdk("--tools", "auto", cwd=r)
+        _, nxt = self.resume(first)
+        _, iso = self.run_sdk("--tools", "auto", "--isolate", cwd=r)
         with self.unreadable(os.path.join(iso["run_dir"], "work", "unreadable")):
             _, iso_next = self.resume(iso)
-        _, young = self.run_sdk("--tools", "all")
-        self.assertEqual([s["state"] for s in (sdk_run, sdk_next, sdk_turn, iso, iso_next, young)], ["done"] * 6)
+        _, young = self.run_sdk("--tools", "auto")
+        self.assertEqual([s["state"] for s in (one, first, nxt, iso, iso_next, young)], ["done"] * 6)
         self.assertEqual((iso_next["files_changed"], iso_next["diff_file"]), (None, None))
-        old = (cli_run, cli_turn, sdk_run, sdk_next, sdk_turn, iso, iso_next)
+        old = (one, first, nxt, iso, iso_next)
         self.aged(8, *old)
-        for name in ("c", "s"):
-            self.age_session(name, 8)
         code, out = self.cli("gc")
         iso_ids = sorted([iso["run_id"], iso_next["run_id"]])
         self.assertEqual((code, sorted(out["pruned"]), out["removed"], out["warnings"]),
-                         (0, sorted([cli_run["run_id"], cli_turn["run_id"], sdk_run["run_id"], sdk_next["run_id"],
-                                     sdk_turn["run_id"], "session:c", "session:s"]), [],
+                         (0, sorted([one["run_id"], first["run_id"], nxt["run_id"]]), [],
                           [f"kept whole: isolated changes not fully tracked: {', '.join(iso_ids)}"]), out)
-        for s in (cli_run, sdk_run, sdk_next):
+        for s in (one, first, nxt):
             self.assert_refused(s)
+            self.assertEqual(self.cli("result", s["run_id"])[1]["state"], "done")
         self.assertTrue(os.path.exists(os.path.join(iso["run_dir"], "work")))
         self.assertNotIn("pruned", self.meta(young))
-        self.assertEqual(sorted(n.split("-")[0] for n in os.listdir(os.path.join(self.state, "pruned-sessions"))),
-                         ["c", "s"])
-        for s in (cli_run, sdk_run, sdk_turn):
-            self.assertEqual(self.cli("result", s["run_id"])[1]["state"], "done")
         # At the purge age everything old goes whole, the kept-whole chain too; the young run stays.
         self.aged(181, *old)
         code, out = self.cli("gc")
@@ -437,7 +316,7 @@ class SdkGc(SdkConversationEnv):
 
 
 class SdkWatchdog(SdkConversationEnv):
-    """AC-E3 (c) on the SDK engine: the supervisor's watchdog."""
+    """AC-E3 (c): the supervisor's watchdog."""
 
     @staticmethod
     def lifetime(sup, until):
@@ -451,16 +330,16 @@ class SdkWatchdog(SdkConversationEnv):
                 return last, None
             time.sleep(0.05)
 
-    def test_a_supervisor_hung_past_its_deadline_is_ended_and_its_turn_settled_as_lost(self):
+    def test_a_supervisor_hung_past_its_deadline_is_ended_and_its_run_settled_as_lost(self):
         # A turn that never ends times out; the run lock held here then keeps the supervisor in finalize_once, once
-        # it has stopped the runtime, and its watchdog ends it at the deadline plus the margin. The turn, which has no
-        # result, is settled as lost, and the session's next turn continues its conversation. The margin covers the
-        # bounded shutdown after the timeout.
+        # it has stopped the runtime, and its watchdog ends it at the deadline plus the margin. The run, which has no
+        # result, is settled as lost, and a resume continues its conversation. The margin covers the bounded shutdown
+        # after the timeout.
         timeout, margin = 20, 10
         os.environ["COPILOT_DELEGATE_WATCHDOG_SECONDS"] = str(margin)
         self.save_scenario(turn=[{"no_idle": True}])
         code, t1 = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp, "--tools",
-                            "all", "--session", "w", "--timeout", str(timeout))
+                            "auto", "--timeout", str(timeout))
         self.assertEqual(code, 0, t1)
         summary, deadline = os.path.join(t1["run_dir"], "summary.json"), self.meta(t1)["created"] + timeout
         held = cd.flock(os.path.join(t1["run_dir"], "lock"))
@@ -483,14 +362,14 @@ class SdkWatchdog(SdkConversationEnv):
         code, st = self.cli("status", t1["run_id"])
         self.assertEqual((st["state"], st["failure_reason"]), ("failed", "supervisor_lost"))
         self.save_scenario(turn=[{"message": "the answer"}])
-        code, t2 = self.session_turn("w", "--tools", "all")
+        code, t2 = self.resume(t1)
         self.assertEqual((code, t2["state"], t2["resumed"], t2["session_uuid"]), (0, "done", True, t1["session_uuid"]))
 
     def test_a_supervisor_that_ends_normally_takes_its_watchdog_with_it(self):
         # The turn outlasts the margin alone: the cutoff counts from the deadline.
         os.environ["COPILOT_DELEGATE_WATCHDOG_SECONDS"] = "3"
         self.save_scenario(turn=[{"wait": 4}, {"message": "the answer"}])
-        code, s = self.run_sdk("--tools", "all", "--timeout", "600")
+        code, s = self.run_sdk("--tools", "auto", "--timeout", "600")
         self.assertEqual((code, s["state"]), (0, "done"), s)
         self.assertGreater(s["duration_s"], 3)
         sup = cd.read_json(os.path.join(s["run_dir"], "supervisor.json"))
@@ -506,7 +385,7 @@ class SdkLeftovers(SdkConversationEnv):
         pid_file = os.path.join(self.tmp, "child.pid")
         self.save_scenario(turn=[{"child": pid_file}, {"wait": 120}])
         code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
-                             "--tools", "all")
+                             "--tools", "auto")
         self.assertEqual(code, 0, out)
         child = self.wait_pid_file(pid_file)
         sup = self.wait_for_copilot(out["run_dir"])

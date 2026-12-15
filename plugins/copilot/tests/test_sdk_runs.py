@@ -1,6 +1,6 @@
-"""Runs on the SDK engine (phase 4b): run, wait, result, status and stop with --engine sdk against
-tests/fake_runtime.py, the read sandbox and git variables, the policy adapters and the hang scenarios."""
-from sdk_helpers import SdkEnv, cd  # noqa: F401 (first: offline guard)
+"""Runs: run, wait, result, status and stop against tests/fake_runtime.py, the read sandbox and git variables, the
+policy adapters and the hang scenarios."""
+from sdk_helpers import JUDGE_APPROVES, SdkEnv, cd  # noqa: F401 (first: offline guard)
 
 import json
 import lzma
@@ -19,12 +19,10 @@ class SdkRunEnv(SdkEnv):
     def setUp(self):
         super().setUp()
         self.install_engine()
-        os.environ["COPILOT_DELEGATE_ENGINE"] = "sdk"
+        self.save_scenario(judge=JUDGE_APPROVES)  # at auto the judge lets each call through unless a test says no
 
     def run_sdk(self, *extra, cwd=None, wait=180, brief="Do the task."):
-        code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(brief), "--cwd", cwd or self.tmp,
-                             "--wait", str(wait), *extra)
-        return code, self.quiet(out)
+        return self.run_and_wait(*extra, cwd=cwd, wait=wait, brief=brief)
 
     def until_ended(self, out, limit=180):
         """`wait` returns at once while the run waits for the caller: poll until it has ended."""
@@ -73,14 +71,13 @@ class SdkRunEnv(SdkEnv):
 class SdkRuns(SdkRunEnv):
     def test_run_wait_done_and_json_contract(self):
         code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
-                             "--tools", "all")
+                             "--tools", "auto")
         self.assertEqual((code, out["state"]), (0, "running"), out)
         code, summary = self.cli("wait", out["run_id"], "180")
         self.quiet(summary)
         self.assertEqual((code, summary["state"]), (0, "done"), summary)
         with open(summary["answer_file"]) as f:
             self.assertEqual(f.read(), "the answer")
-        self.assertEqual(summary["engine"], "sdk")
         self.assertEqual(summary["premium_requests"], 1)
         code, again = self.cli("result", out["run_id"])
         self.assertEqual((code, again["state"]), (0, "done"))
@@ -109,7 +106,8 @@ class SdkRuns(SdkRunEnv):
         self.assertEqual(sb["userPolicy"]["network"], {"allowOutbound": True})
         if sys.platform == "darwin":
             self.assertEqual(sb["userPolicy"]["seatbelt"], {"keychainAccess": True})
-        self.assertEqual(p["tools"], {"availableTools": list(cd.policy.READ_TOOLS + cd.policy.AGENT_TOOLS)})
+        self.assertEqual(p["tools"], {"availableTools": list(cd.policy.READ_TOOLS + cd.policy.SHELL_TOOLS
+                                                             + cd.policy.AGENT_TOOLS) + ["ask_user"]})
         self.assertEqual((p["skills"], p["extensions"], p["enableConfigDiscovery"]),
                          ({"enabled": False}, {"enabled": False}, False))
         self.assertEqual((p["hooks"]["enableRepositoryHooks"], p["hooks"]["enableHostHooks"]), (False, False))
@@ -122,51 +120,26 @@ class SdkRuns(SdkRunEnv):
         self.assertFalse(os.path.exists(os.path.join(s["run_dir"], cd.RUNTIME_ENV)))
         self.assertEqual(sorted(n for n in os.listdir(s["run_dir"]) if n.startswith("events")), ["events.jsonl.xz"])
         sent = [e["params"]["prompt"] for e in self.runtime_calls() if e.get("method") == "session.send"]
-        self.assertEqual(sent, ["Do the task."])
+        self.assertEqual(sent, [cd.READ_SHELL_LINE + "\n\nDo the task."])
+        self.assertEqual(s["disabled_tools"], ["create", "edit", "apply_patch", "skill"])
 
-    def test_read_with_shell_offers_it_and_prefixes_the_read_line(self):
-        code, s = self.run_sdk("--tools", "read", "--allow-shell", "tf-readonly", "--subagents", "off")
+    def test_auto_level_payload(self):
+        code, s = self.run_sdk("--tools", "auto")
         self.assertEqual((code, s["state"]), (0, "done"), s)
         p = self.create_params()[0]
-        self.assertEqual(p["tools"]["availableTools"], list(cd.policy.READ_TOOLS + cd.policy.SHELL_TOOLS))
-        sent = [e["params"]["prompt"] for e in self.runtime_calls() if e.get("method") == "session.send"]
-        self.assertEqual(sent, [cd.READ_SHELL_LINE + "\n" + cd.TF_READONLY_LINE + "\n\nDo the task."])
-        self.assertEqual(s["disabled_tools"], ["create", "edit", "apply_patch", *cd.policy.AGENT_TOOLS, "skill",
-                                               "ask_user"])
-
-    def test_all_level_payload(self):
-        code, s = self.run_sdk("--tools", "all", "--subagents", "off")
-        self.assertEqual((code, s["state"]), (0, "done"), s)
-        p = self.create_params()[0]
-        self.assertEqual(p["permissions"]["mode"], "manual")
+        self.assertEqual(p["permissions"]["mode"], "assisted")
         self.assertNotIn("sandbox", p["permissions"])
-        self.assertEqual(p["tools"], {"excludedTools": ["skill", *cd.policy.AGENT_TOOLS, "ask_user"]})
+        self.assertEqual(p["tools"], {"excludedTools": ["skill"]})
         self.assertNotIn("sandbox.getHostSupport", self.methods())
         self.assertNotIn("sandbox_read_paths", s)
         sent = [e["params"]["prompt"] for e in self.runtime_calls() if e.get("method") == "session.send"]
         self.assertEqual(sent, ["Do the task."])
-        self.assertEqual(s["disabled_tools"], ["skill", *cd.policy.AGENT_TOOLS, "ask_user"])
-
-    def test_sandbox_at_all_checks_host_support(self):
-        code, s = self.run_sdk("--tools", "all", "--sandbox", "--deny-path", "/secret")
-        self.assertEqual((code, s["state"]), (0, "done"), s)
-        sb = self.create_params()[0]["permissions"]["sandbox"]
-        self.assertEqual((sb["enabled"], sb["allowBypass"], sb["allowDevToolAccess"]), (True, False, False))
-        self.assertEqual(sb["userPolicy"]["filesystem"]["deniedPaths"], ["/secret"])
-        self.assertIn("sandbox.getHostSupport", self.methods())
-
-    def test_long_context_only_when_asked(self):
-        self.run_sdk("--tools", "all")
-        self.run_sdk("--tools", "all", "--long-context", "--effort", "high")
-        first, second = self.create_params()
-        self.assertNotIn("contextTier", first.get("inference") or {})
-        self.assertNotIn('"contextTier"', json.dumps(first))
-        self.assertEqual(second["inference"], {"contextTier": "long_context", "reasoningEffort": "high"})
+        self.assertEqual(s["disabled_tools"], ["skill"])
 
     def test_runtime_env_is_cleared_and_hardened_at_read(self):
         os.environ.update(GH_TOKEN="dummy-token-1", AWS_SECRET_ACCESS_KEY="dummy-secret-2", GIT_DIR="/elsewhere",
                           GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.extraHeader", GIT_CONFIG_VALUE_0="x")
-        code, s = self.run_sdk("--tools", "read", "--env", "GIT_DIR", "--env", "GIT_CONFIG_COUNT")
+        code, s = self.run_sdk("--tools", "read")
         self.assertEqual(code, 0, s)
         env = self.starts()[0]["env"]
         for name in ("GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "GIT_DIR"):
@@ -185,45 +158,16 @@ class SdkRuns(SdkRunEnv):
                 self.assertNotIn(b"dummy-token-1", data, name)
                 self.assertNotIn(b"dummy-secret-2", data, name)
 
-    def test_env_values_never_outlive_the_run(self):
-        # C1: runtime-env.json holds every --env value; each terminal path removes it.
-        os.environ["CD_DUMMY"] = "dummy-secret-c1"
-        code, s = self.run_sdk("--tools", "read", "--env", "CD_DUMMY")
-        self.assertEqual((code, s["state"]), (0, "done"), s)
-        self.assertEqual(self.starts()[0]["env"]["CD_DUMMY"], "dummy-secret-c1")
-        self.assert_nowhere(s["run_dir"], "dummy-secret-c1")
-        # A stop requested before the supervisor starts the runtime: _supervise's early-stop return.
-        os.unlink(self.runtime_record)
-        run_dir = self.prepare_here("--tools", "read", "--env", "CD_DUMMY", sdk=True)
-        with open(os.path.join(run_dir, cd.RUNTIME_ENV)) as f:
-            self.assertEqual(json.load(f)["CD_DUMMY"], "dummy-secret-c1")
-        open(os.path.join(run_dir, "stop-requested"), "w").close()
-        self.assertEqual(self.supervise_here(run_dir)["state"], "aborted")
-        self.assertEqual(self.runtime_calls(), [])  # the runtime never started
-        self.assert_nowhere(run_dir, "dummy-secret-c1")
-        # A supervisor killed before the runtime has started: settle writes the summary.
-        self.save_scenario(hang="connect")
-        code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
-                             "--tools", "read", "--env", "CD_DUMMY")
-        self.started("connect")
-        self.assertTrue(os.path.exists(os.path.join(out["run_dir"], cd.RUNTIME_ENV)))
-        sup = cd.read_json(os.path.join(out["run_dir"], "supervisor.json"))
-        os.kill(sup["pid"], 9)
-        self.assertTrue(self.wait_for(lambda: not cd.alive(sup["pid"], sup["start"]), 30))
-        code, s = self.cli("result", out["run_id"])
-        self.assertEqual((s["state"], s["failure_reason"]), ("failed", "supervisor_lost"), s)
-        self.assert_nowhere(out["run_dir"], "dummy-secret-c1")
-
     def test_events_file_exists_after_compression(self):
         # C7: the summary's events_file names the stream that exists.
-        code, s = self.run_sdk("--tools", "all")
+        code, s = self.run_sdk("--tools", "auto")
         code, r = self.cli("result", s["run_id"])
         self.assertTrue(r["events_file"].endswith("events.jsonl.xz"), r["events_file"])
         self.assertTrue(os.path.exists(r["events_file"]))
         # Compression fails: the raw stream stays and is named.
         self.save_scenario(turn=[{"wait": 2}, {"message": "the answer"}])
         code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
-                             "--tools", "all")
+                             "--tools", "auto")
         os.mkdir(os.path.join(out["run_dir"], "events.jsonl.xz"))  # os.replace onto a directory fails
         code, s = self.cli("wait", out["run_id"], "180")
         self.quiet(s)
@@ -241,7 +185,7 @@ class SdkRuns(SdkRunEnv):
                  {"message": "the answer"},
                  {"event": {"type": "session.idle", "data": {"mode": "future-mode"}, "ephemeral": True}}]
         self.save_scenario(turn=steps)
-        code, s = self.run_sdk("--tools", "all")
+        code, s = self.run_sdk("--tools", "auto")
         self.assertEqual((code, s["state"]), (0, "done"), s)
         sent = [e["sent_event"] for e in self.runtime_calls() if "sent_event" in e]
         self.assertEqual(len(sent), 4)
@@ -279,25 +223,15 @@ class SdkRuns(SdkRunEnv):
                              "--tools", "read")
         self.assertEqual(code, cd.EXIT_USAGE, out)
         self.assertEqual(os.listdir(cd.runs_dir()) if os.path.isdir(cd.runs_dir()) else [], [])
-        code, s = self.run_sdk("--tools", "all")
+        code, s = self.run_sdk("--tools", "auto")
         self.assertEqual((code, s["state"]), (0, "done"), s)
-
-    def test_sandbox_flag_at_read_is_a_no_op(self):
-        # C4: no git-config backup, and the read sandbox, not the opt-in one.
-        repo = self.repo()
-        code, s = self.run_sdk("--tools", "read", "--sandbox", cwd=repo)
-        self.assertEqual((code, s["state"]), (0, "done"), s)
-        self.assertTrue(self.meta(s)["options"]["sandbox"])  # recorded as given, for pinning and resume
-        self.assertFalse(os.path.exists(os.path.join(s["run_dir"], "git-config.json")))
-        sb = self.create_params()[0]["permissions"]["sandbox"]
-        self.assertEqual(sb["userPolicy"]["filesystem"]["readonlyPaths"][0], repo)
 
     def test_subagents_inherit_the_model(self):
         defs = os.path.join(self.tmp, "definitions")
         os.makedirs(defs)
         with open(os.path.join(defs, "explore.agent.yaml"), "w") as f:
             f.write("name: explore\n")
-        code, s = self.run_sdk("--tools", "all")
+        code, s = self.run_sdk("--tools", "auto")
         with open(os.path.join(self.meta(s)["home"], "settings.json")) as f:
             settings = json.load(f)
         self.assertEqual(sorted(settings["subagents"]["agents"]), ["explore", "general-purpose"])
@@ -305,8 +239,8 @@ class SdkRuns(SdkRunEnv):
         self.assertNotIn("sandbox", settings)
         self.assertFalse(settings["includeCoAuthoredBy"])
 
-    def test_all_level_gets_no_git_hardening(self):
-        code, s = self.run_sdk("--tools", "all")
+    def test_auto_level_gets_no_git_hardening(self):
+        code, s = self.run_sdk("--tools", "auto")
         env = self.starts()[0]["env"]
         self.assertNotIn("GIT_CONFIG_GLOBAL", env)
         self.assertNotIn("GIT_CONFIG_COUNT", env)
@@ -314,50 +248,26 @@ class SdkRuns(SdkRunEnv):
 
 class SdkOptions(SdkRunEnv):
     def test_levels_and_options_this_release_refuses(self):
-        for argv, text in ((("--tools", "edit"), "--tools edit was removed; use --tools auto"),
-                           (("--tools", "all", "--allow-shell", "x"), "not valid with --tools all"),
-                           (("--tools", "all", "--deny-path", "/x"), "--deny-path")):
-            code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp, *argv)
-            self.assertEqual(code, cd.EXIT_USAGE, argv)
-            self.assertIn(text, out["error"], argv)
-        self.assertEqual(os.listdir(cd.runs_dir()) if os.path.isdir(cd.runs_dir()) else [], [])
-
-    def test_the_default_engine_is_sdk(self):
-        os.environ.pop("COPILOT_DELEGATE_ENGINE")
-        self.save_scenario(turn=[{"message": "done"}])
-        code, s = self.run_sdk("--tools", "all")
-        self.assertEqual((code, s["state"]), (0, "done"), s)
-        self.assertEqual(cd.read_json(os.path.join(s["run_dir"], "run.json"))["engine"], "sdk")
-        self.assertNotIn(cd.CLI_FALLBACK, s["warnings"])
-        self.assertEqual(len(self.create_params()), 1)
-
-    def test_cli_engine_is_a_narrower_fallback(self):
-        # X8, plan §1 Migration: read without shell and all only; read-shell and auto need the SDK engine.
-        os.environ["COPILOT_DELEGATE_ENGINE"] = "cli"
-        for argv, text in ((("--tools", "edit"), "--tools edit was removed; use --tools auto"),
-                           (("--tools", "auto"), "--tools auto needs the SDK engine"),
-                           (("--tools", "read", "--allow-shell", "x"), "read-shell needs the SDK engine"),
-                           (("--policy", "read-shell"), "read-shell needs the SDK engine"),
-                           (("--tools", "all", "--allow-shell", "x"), "not valid with --tools all")):
+        for argv in (("--tools", "edit"), ("--tools", "all"), ("--allow-shell", "x"), ("--policy", "read-shell"),
+                     ("--engine", "cli"), ("--sandbox",), ("--env", "X"), ("--session", "s1"), ("--wait", "5")):
             code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp, *argv)
             self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), argv)
-            self.assertIn(text, out["error"], argv)
         self.assertEqual(os.listdir(cd.runs_dir()) if os.path.isdir(cd.runs_dir()) else [], [])
 
     def test_unknown_model_exits_3_with_no_premium_and_no_session(self):
-        code, s = self.run_sdk("--model", "nope", "--tools", "all")
+        code, s = self.run_sdk("--model", "nope", "--tools", "auto")
         self.assertEqual((code, s["state"], s["failure_reason"]), (cd.EXIT_USAGE, "failed", "invalid_request"), s)
         self.assertEqual(s["premium_requests"], 0)
         self.assertNotIn("session.create", self.methods())
 
     def test_unsupported_effort_exits_3(self):
         self.save_scenario(create_error="Reasoning effort xhigh is not supported for model m1")
-        code, s = self.run_sdk("--tools", "all", "--effort", "xhigh")
+        code, s = self.run_sdk("--tools", "auto", "--effort", "xhigh")
         self.assertEqual((code, s["failure_reason"], s["premium_requests"]), (cd.EXIT_USAGE, "invalid_request", 0))
         self.assertIn("xhigh", " ".join(s["error"]))
         self.save_scenario(create_error="session construction failed: Model 'm1' does not support reasoning effort "
                                         "configuration. Use models.list to check which models support reasoning effort.")
-        code, s = self.run_sdk("--tools", "all", "--effort", "high")
+        code, s = self.run_sdk("--tools", "auto", "--effort", "high")
         self.assertEqual((code, s["failure_reason"], s["premium_requests"]), (cd.EXIT_USAGE, "invalid_request", 0))
 
 
@@ -384,25 +294,10 @@ class HostSupport(SdkRunEnv):
         self.refused({"supported": True, "capabilities": self.caps(shell=False)})
         self.refused({"supported": True, "capabilities": self.caps(network=False)})
 
-    def test_denied_paths_needed_only_with_deny_path(self):
-        answer = {"supported": True, "capabilities": self.caps(denied_paths=False)}
-        self.refused(answer, "--deny-path", "/secret")
-        self.save_scenario(host_support=answer)
-        code, s = self.run_sdk("--tools", "read")
-        self.assertEqual((code, s["state"]), (0, "done"), s)
-
     def test_required_capability_absent(self):
         # R8-05 (decided): an absent required capability refuses.
         self.assertTrue(cd.sandbox_config.ABSENT_CAPABILITY_REFUSES)
         self.refused({"supported": True, "capabilities": self.caps(shell=None)})
-
-    def test_opt_in_sandbox_at_all_listed_false_or_absent(self):
-        # R8-05 with --sandbox at `all`: a required capability listed false, or absent (not only `shell`).
-        level = ("--tools", "all", "--sandbox")
-        self.refused({"supported": True, "capabilities": self.caps(network=False)}, level=level)
-        self.refused({"supported": True, "capabilities": self.caps(network=None)}, level=level)
-        self.refused({"supported": True, "capabilities": self.caps(denied_paths=None)}, "--deny-path", "/secret",
-                     level=level)
 
     def test_unknown_capabilities_are_ignored(self):
         self.save_scenario(host_support={"supported": True, "capabilities": self.caps() + [
@@ -410,14 +305,6 @@ class HostSupport(SdkRunEnv):
         code, s = self.run_sdk("--tools", "read")
         self.assertEqual((code, s["state"]), (0, "done"), s)
 
-    def test_opt_in_sandbox_at_all_refuses_too(self):
-        self.save_scenario(host_support={"supported": False, "capabilities": []})
-        code, s = self.run_sdk("--tools", "all", "--sandbox")
-        self.assertEqual((code, s["failure_reason"]), (cd.EXIT_RUN_FAILED, "sandbox_unsupported"))
-        self.assertNotIn("session.create", self.methods())
-        self.assertEqual(s["premium_requests"], 0)
-        code, s = self.run_sdk("--tools", "all")
-        self.assertEqual((code, s["state"]), (0, "done"))
 
 
 class ExpiredLogin(SdkRunEnv):
@@ -426,7 +313,7 @@ class ExpiredLogin(SdkRunEnv):
     def test_at_start_fails_the_account_gate(self):
         self.save_scenario(auth={"isAuthenticated": False, "authType": "user", "host": "https://github.com",
                                  "login": "someone", "statusMessage": "The GitHub token has expired"})
-        code, s = self.run_sdk("--tools", "all")
+        code, s = self.run_sdk("--tools", "auto")
         self.assertEqual((code, s["state"], s["failure_reason"]), (cd.EXIT_RUN_FAILED, "failed", "account_mismatch"),
                          s)
         self.assertEqual(s["premium_requests"], 0)
@@ -435,13 +322,17 @@ class ExpiredLogin(SdkRunEnv):
     def test_during_a_turn_fails_the_run_with_the_error(self):
         self.save_scenario(turn=[{"event": {"type": "session.error", "data": {
             "errorType": "authentication", "message": "The GitHub token has expired"}}}])
-        code, s = self.run_sdk("--tools", "all")
+        code, s = self.run_sdk("--tools", "auto")
         self.assertEqual((code, s["state"], s["failure_reason"]), (cd.EXIT_RUN_FAILED, "failed", "copilot_error"), s)
         self.assertIn("The GitHub token has expired", " ".join(s["error"]))
 
 
 class Decisions(SdkRunEnv):
     """The policy adapters end to end: the hook, the permission handler and the caller's approval timeout."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ["COPILOT_DELEGATE_DECISION_TIMEOUT"] = "1"
 
     def tool(self, command, tcid, **extra):
         return {"tool": {"name": "bash", "args": {"command": command}, "id": tcid, **extra}}
@@ -450,8 +341,7 @@ class Decisions(SdkRunEnv):
         repo = self.repo()
         self.save_scenario(turn=[self.tool("git log --oneline", "t1"), self.tool("curl https://example.com", "t2"),
                                  {"message": "done"}])
-        code, s = self.until_ended(self.run_sdk("--tools", "read", "--allow-shell", "tf-readonly",
-                                                "--approval-timeout", "1", cwd=repo)[1])
+        code, s = self.until_ended(self.run_sdk("--tools", "read", cwd=repo)[1])
         self.assertEqual((code, s["state"]), (0, "done"), s)
         self.assertEqual(self.outcomes(), {"t1": "ran", "t2": "denied"})
         answers = self.answers()
@@ -470,7 +360,7 @@ class Decisions(SdkRunEnv):
         effect = os.path.join(self.tmp, "PUSHED")
         self.save_scenario(turn=[self.tool("git push origin main", "t1", effect=effect),
                                  self.tool("gh pr merge 1", "t2", auto=True, effect=effect), {"message": "done"}])
-        code, s = self.run_sdk("--tools", "read", "--allow-shell", "tf-readonly")
+        code, s = self.run_sdk("--tools", "read")
         self.assertEqual(self.outcomes(), {"t1": "denied", "t2": "denied"})
         self.assertFalse(os.path.exists(effect))
         self.assertFalse([a for a in self.answers() if "permission" in a])
@@ -489,8 +379,7 @@ class Decisions(SdkRunEnv):
             os.makedirs(effects)
             self.save_scenario(turn=[self.tool(c, t, auto=auto, effect=os.path.join(effects, t)) for c, t in calls]
                                + [{"message": "done"}])
-            code, s = self.until_ended(self.run_sdk("--tools", "read", "--allow-shell", "tf-readonly",
-                                                    "--approval-timeout", "1", cwd=repo)[1])
+            code, s = self.until_ended(self.run_sdk("--tools", "read", cwd=repo)[1])
             self.assertEqual((code, s["state"]), (0, "done"), s)
             seen.append((self.outcomes(), sorted(os.listdir(effects))))
             answers = self.answers()
@@ -518,7 +407,7 @@ class Decisions(SdkRunEnv):
                      "canOfferSessionApproval": False, flag: True}
             self.save_scenario(turn=[self.tool("git log --oneline", "t1", effect=effect, typed=typed),
                                      {"message": "done"}])
-            code, s = self.run_sdk("--tools", "read", "--allow-shell", "tf-readonly", cwd=repo)
+            code, s = self.run_sdk("--tools", "read", cwd=repo)
             self.assertEqual(self.outcomes(), {"t1": "denied"}, flag)
             perm = [a for a in self.answers() if "permission" in a]
             self.assertEqual([a["result"]["kind"] for a in perm], ["reject"], flag)
@@ -533,13 +422,12 @@ class Decisions(SdkRunEnv):
         home, tmpdir = os.path.join(call, "home"), os.path.join(call, "tmp")
         os.makedirs(home)
         os.makedirs(tmpdir)
-        req = {"runtime": self.runtime, "env": cd.build_runtime_env([], home, tmpdir), "home": home, "cwd": self.tmp,
+        req = {"runtime": self.runtime, "env": cd.build_runtime_env(home, tmpdir), "home": home, "cwd": self.tmp,
                "pid_file": os.path.join(call, "runtime.pid"), "stderr_log": os.path.join(call, "stderr.log"),
                "expected": dict(ACCOUNT), "pin": {k: PIN[k] for k in ("sdk", "cli", "protocol")},
                "events": os.path.join(call, "events.jsonl"), "progress": None, "session_id": str(uuid.uuid4()),
-               "level": "read", "model": "m1", "effort": None, "long_context": False, "subagents": False,
-               "allow_shell": ["tf-readonly"], "deny_shell": [], "deny_paths": [], "add_dirs": [],
-               "instructions": True, "disabled_servers": [], "sandbox": None, "roots": [tmpdir],
+               "level": "read", "model": "m1", "effort": None, "subagents": False, "add_dirs": [],
+               "disabled_servers": [], "sandbox": None, "roots": [tmpdir],
                "deadline": time.time() + 120, "prompt": "Do the task.", "gate_timeout": 10}
         start = time.monotonic()
         proc = subprocess.run([sdk_python(), "-I", os.path.join(HERE, "sdk_probe.py"), LIB, "supervise_hook"],
@@ -574,24 +462,11 @@ class Decisions(SdkRunEnv):
         # test_hook_raises_through_the_runtime).
         self.save_scenario(turn=[{"tool": {"name": "bash", "args": "{not json", "id": "t1", "auto": True}},
                                  {"message": "done"}])
-        code, s = self.run_sdk("--tools", "read", "--allow-shell", "tf-readonly")
+        code, s = self.run_sdk("--tools", "read")
         self.assertEqual(self.outcomes(), {"t1": "denied"})
         hook = next(a for a in self.answers() if a.get("hook") == "t1")
         self.assertEqual(hook["result"]["permissionDecision"], "deny")
 
-    def test_all_level_approves_and_logs_only_denials(self):
-        effect = os.path.join(self.tmp, "RAN")
-        self.save_scenario(turn=[self.tool("touch x", "t1", effect=effect), {"message": "done"}])
-        code, s = self.run_sdk("--tools", "all")
-        self.assertEqual((code, self.outcomes()), (0, {"t1": "ran"}))
-        self.assertEqual(s["auto_decisions"], [])
-        self.assertEqual(s["denied"], [])
-
-    def test_deny_shell_at_all(self):
-        self.save_scenario(turn=[self.tool("npm publish", "t1"), {"message": "done"}])
-        code, s = self.run_sdk("--tools", "all", "--deny-shell", "npm publish")
-        self.assertEqual(self.outcomes(), {"t1": "denied"})
-        self.assertEqual([d["target"] for d in s["denied"]], ["npm publish"])
 
 
 class Lifecycle(SdkRunEnv):
@@ -637,7 +512,7 @@ class Lifecycle(SdkRunEnv):
     def test_metrics_that_hang_or_fail_leave_the_cost_unknown(self):
         for change in ({"hang": "session.usage.getMetrics"}, {"usage": "error"}):
             self.save_scenario(**change)
-            code, s = self.run_sdk("--tools", "all", wait=180)
+            code, s = self.run_sdk("--tools", "auto", wait=180)
             self.assertEqual(s["state"], "done", (change, s))
             self.assertIsNone(s["premium_requests"])
             self.assertTrue(any("premium_requests unknown" in w for w in s["warnings"]), s["warnings"])
@@ -649,7 +524,7 @@ class Lifecycle(SdkRunEnv):
 
     def test_a_turn_that_never_ends_times_out(self):
         self.save_scenario(turn=[{"no_idle": True}])
-        code, s = self.run_sdk("--tools", "all", "--timeout", str(self.REACH))
+        code, s = self.run_sdk("--tools", "auto", "--timeout", str(self.REACH))
         self.assertIn("session.send", self.methods(), "the run never reached its turn")
         self.assertEqual((code, s["state"], s["failure_reason"]), (cd.EXIT_RUN_FAILED, "timeout", "timeout"), s)
         self.assertIn("session.abort", self.methods())
@@ -660,7 +535,7 @@ class Lifecycle(SdkRunEnv):
     def test_stop_during_a_turn(self):
         self.save_scenario(turn=[{"wait": 60}, {"message": "late"}])
         code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
-                             "--tools", "all")
+                             "--tools", "auto")
         self.assertEqual(code, 0, out)
         self.started("session.send")
         code, st = self.cli("status", out["run_id"])
@@ -674,13 +549,13 @@ class Lifecycle(SdkRunEnv):
 
     def test_runtime_crash_mid_turn(self):
         self.save_scenario(turn=[{"message": "partial"}, {"exit": 9}])
-        code, s = self.run_sdk("--tools", "all", wait=180)
+        code, s = self.run_sdk("--tools", "auto", wait=180)
         self.assertEqual((code, s["state"], s["failure_reason"]), (cd.EXIT_RUN_FAILED, "failed", "copilot_error"), s)
         self.runtime_gone(s)
 
     def test_hung_shutdown_is_bounded(self):
         self.save_scenario(hang="session.detach")
-        code, s = self.run_sdk("--tools", "all")
+        code, s = self.run_sdk("--tools", "auto")
         self.assertIn("session.detach", self.methods(), "the run never reached the hung shutdown")
         self.assertEqual(s["state"], "done", s)
         # Supervisor's clock: stop then force_stop, STOP_TIMEOUT each, 2x plus slack; unbounded if a stage hung.
@@ -691,7 +566,7 @@ class Lifecycle(SdkRunEnv):
         # AC-E5: a setsid, SIGTERM-ignoring child carrying the run marker.
         pid_file = os.path.join(self.tmp, "child.pid")
         self.save_scenario(turn=[{"child": pid_file}, {"message": "the answer"}])
-        code, s = self.run_sdk("--tools", "all", wait=180)
+        code, s = self.run_sdk("--tools", "auto", wait=180)
         self.assertEqual((code, s["state"]), (0, "done"), s)
         self.child_gone(pid_file)
         self.runtime_gone(s)
@@ -701,7 +576,7 @@ class Lifecycle(SdkRunEnv):
         pid_file = os.path.join(self.tmp, "child.pid")
         self.save_scenario(turn=[{"child": pid_file}, {"wait": 60}])
         code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
-                             "--tools", "all")
+                             "--tools", "auto")
         self.assertTrue(self.wait_for(lambda: os.path.exists(pid_file)))
         code, st = self.cli("stop", out["run_id"])
         self.assertEqual((code, st["state"]), (0, "aborted"), st)
@@ -710,13 +585,13 @@ class Lifecycle(SdkRunEnv):
         self.runtime_gone(self.quiet(s))
 
     def test_stop_on_a_finished_run(self):
-        code, s = self.run_sdk("--tools", "all")
+        code, s = self.run_sdk("--tools", "auto")
         code, out = self.cli("stop", s["run_id"])
         self.assertEqual((code, out["state"]), (0, "done"))
 
     def test_a_lost_summary_is_regenerated_from_the_stream(self):
         # AC-A10: from events.jsonl.xz.
-        code, s = self.run_sdk("--tools", "all")
+        code, s = self.run_sdk("--tools", "auto")
         self.assertTrue(os.path.exists(os.path.join(s["run_dir"], "events.jsonl.xz")))
         os.unlink(os.path.join(s["run_dir"], "summary.json"))
         code, again = self.cli("result", s["run_id"])
@@ -729,7 +604,7 @@ class Lifecycle(SdkRunEnv):
         # AC-E3: --timeout below the gate timeout.
         os.environ["COPILOT_DELEGATE_SDK_TIMEOUT"] = "300"
         self.save_scenario(hang="auth.getStatus")
-        code, s = self.run_sdk("--tools", "all", "--timeout", str(self.REACH))
+        code, s = self.run_sdk("--tools", "auto", "--timeout", str(self.REACH))
         self.assertIn("auth.getStatus", self.methods(), "the run never reached the hung gate")
         self.assertEqual((code, s["state"], s["failure_reason"]), (cd.EXIT_RUN_FAILED, "timeout", "timeout"), s)
         # Supervisor's clock: the run timeout, 2x plus slack, far below the 300 s gate timeout.
@@ -739,7 +614,7 @@ class Lifecycle(SdkRunEnv):
     def test_settle_after_a_lost_supervisor(self):
         self.save_scenario(turn=[{"wait": 60}])
         code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
-                             "--tools", "all")
+                             "--tools", "auto")
         self.started("session.send")
         sup = cd.read_json(os.path.join(out["run_dir"], "supervisor.json"))
         os.kill(sup["pid"], 9)
@@ -749,18 +624,14 @@ class Lifecycle(SdkRunEnv):
         self.runtime_gone(s)
 
 
-SUMMARY_KEYS = {"run_id", "run_dir", "state", "failure_reason", "error", "engine", "warnings", "denied",
+SUMMARY_KEYS = {"run_id", "run_dir", "state", "failure_reason", "error", "warnings", "denied",
                 "answer_file", "premium_requests"}
 ERROR_KEYS = {"error", "kind"}
 NO_RUN = "20990101-000000-abcdef"
 
 
-class DefaultEngine(SdkRunEnv):
-    """AC-A1, AC-A3, AC-A5, AC-A8, AC-F3 with no --engine and no COPILOT_DELEGATE_ENGINE: the default sdk engine."""
-
-    def setUp(self):
-        super().setUp()
-        os.environ.pop("COPILOT_DELEGATE_ENGINE")
+class Contract(SdkRunEnv):
+    """AC-A1, AC-A5, AC-A8, AC-F3: the JSON contract, the brief and home, and failures before the session."""
 
     def has(self, result, keys, code=0):
         self.assertEqual(result[0], code, result[1])
@@ -769,46 +640,28 @@ class DefaultEngine(SdkRunEnv):
 
     def test_every_subcommand_prints_one_json_object(self):  # AC-A1 (Env.cli asserts the single JSON line)
         brief = self.brief()
-        out = self.has(self.cli("run", "--model", "m1", "--prompt-file", brief, "--cwd", self.tmp, "--tools", "all"),
+        out = self.has(self.cli("run", "--model", "m1", "--prompt-file", brief, "--cwd", self.tmp, "--tools", "auto"),
                        {"run_id", "run_dir", "state"})
         rid = out["run_id"]
         s = self.quiet(self.has(self.cli("wait", rid, "180"), SUMMARY_KEYS))
-        self.assertEqual((s["state"], s["engine"]), ("done", "sdk"), s)
+        self.assertEqual(s["state"], "done", s)
         for argv in (("result", rid), ("status", rid)):
             self.assertEqual(self.has(self.cli(*argv), SUMMARY_KEYS)["state"], "done", argv)
         self.assertEqual(self.has(self.cli("stop", rid), {"run_id", "state"})["state"], "done")
         self.assertIn(rid, [r["run_id"] for r in self.has(self.cli("status"), {"runs"})["runs"]])
-        r = self.quiet(self.has(self.cli("resume", rid, "--prompt-file", self.brief("Go on."), "--wait", "180"),
-                                SUMMARY_KEYS))
-        self.assertEqual((r["state"], r["resumed_from"], r["engine"]), ("done", rid, "sdk"), r)
-        t = self.quiet(self.has(self.cli("run", "--model", "m1", "--prompt-file", brief, "--cwd", self.tmp,
-                                         "--tools", "all", "--session", "s1", "--wait", "180"), SUMMARY_KEYS))
-        self.assertEqual((t["state"], t["session"], t["engine"]), ("done", "s1", "sdk"), t)
+        r = self.has(self.cli("resume", rid, "--prompt-file", self.brief("Go on."), "--tools", "read"),
+                     {"run_id", "run_dir", "state"})
+        r = self.quiet(self.has(self.cli("wait", r["run_id"], "180"), SUMMARY_KEYS))
+        self.assertEqual((r["state"], r["resumed_from"], r["tools"]), ("done", rid, "read"), r)
         self.assertEqual(self.has(self.cli("models", "--refresh"), {"models", "source"})["source"], "sdk")
         self.has(self.cli("gc"), {"removed", "pruned", "warnings", "freed_bytes"})
         for argv in (("run", "--prompt-file", brief, "--cwd", self.tmp),
                      ("run", "--model", "m1", "--prompt-file", brief, "--cwd", self.tmp, "--tools", "bogus"),
-                     ("run", "--model", "m1", "--prompt-file", brief, "--cwd", self.tmp, "--session", ".s"),
                      ("resume", NO_RUN, "--prompt-file", brief), ("wait", "not-a-run"), ("result", NO_RUN),
-                     ("status", NO_RUN), ("stop", NO_RUN), ("models", "--engine", "bogus"),
+                     ("status", NO_RUN), ("stop", NO_RUN), ("models", "--picks"),
                      ("gc", "--purge-after", "soon")):
             code, out = self.cli(*argv)
             self.assertEqual((code, set(out), out["kind"]), (cd.EXIT_USAGE, ERROR_KEYS, "usage"), argv)
-
-    def test_option_refusals_and_the_read_shell_policy(self):  # AC-A3
-        for argv, text in ((("--tools", "auto", "--deny-path", "/x"), "--deny-path is only valid with --sandbox"),
-                           (("--tools", "all", "--deny-path", "/x"), "--deny-path is only valid with --sandbox"),
-                           (("--tools", "all", "--session", ".s"), "may not start with '.'")):
-            code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp, *argv)
-            self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), argv)
-            self.assertIn(text, out["error"], argv)
-        self.assertEqual(os.listdir(cd.runs_dir()) if os.path.isdir(cd.runs_dir()) else [], [])
-        code, s = self.run_sdk("--policy", "read-shell")
-        self.assertEqual((code, s["state"], s["tools"], s["engine"]), (0, "done", "read", "sdk"), s)
-        opts = self.meta(s)["options"]
-        self.assertEqual((opts["tools"], opts["allow_shell"]), ("read", ["tf-readonly"]))
-        self.assertEqual(self.create_params()[0]["tools"]["availableTools"],
-                         list(cd.policy.READ_TOOLS + cd.policy.SHELL_TOOLS + cd.policy.AGENT_TOOLS))
 
     def test_a_large_brief_the_skill_tool_and_the_runs_own_home(self):  # AC-A5
         big = "Do the task.\n" + "x" * cd.LARGE_BRIEF
@@ -823,7 +676,7 @@ class DefaultEngine(SdkRunEnv):
         self.assertIn(inputs, p["permissions"]["sandbox"]["userPolicy"]["filesystem"]["readonlyPaths"])
         self.assertNotIn("skill", p["tools"]["availableTools"])
         self.assertIn("skill", s["disabled_tools"])
-        code, s2 = self.run_sdk("--tools", "all")
+        code, s2 = self.run_sdk("--tools", "auto")
         self.assertEqual((code, s2["state"]), (0, "done"), s2)
         self.assertIn("skill", self.create_params()[1]["tools"]["excludedTools"])
         user = cd.load_commented_json(os.path.join(self.user_home, "config.json"))
@@ -841,16 +694,16 @@ class DefaultEngine(SdkRunEnv):
 
     def test_content_filtered_exits_2(self):  # AC-A8
         self.save_scenario(turn=[{"message": cd.sdk_events.CONTENT_FILTER + "."}])
-        code, s = self.run_sdk("--tools", "all")
+        code, s = self.run_sdk("--tools", "auto")
         self.assertEqual((code, s["state"], s["failure_reason"]), (cd.EXIT_RUN_FAILED, "failed", "content_filtered"),
                          s)
         self.save_scenario(turn=[{"message": "The notice reads: " + cd.sdk_events.CONTENT_FILTER}])
-        code, s = self.run_sdk("--tools", "all")
+        code, s = self.run_sdk("--tools", "auto")
         self.assertEqual((code, s["state"]), (0, "done"), s)
 
     def test_a_runtime_on_another_protocol_fails_before_the_session(self):  # AC-F3
         self.save_scenario(protocol=99)
-        code, s = self.run_sdk("--tools", "all")
+        code, s = self.run_sdk("--tools", "auto")
         self.assertEqual((code, s["state"], s["failure_reason"]), (cd.EXIT_RUN_FAILED, "failed", "engine_mismatch"),
                          s)
         self.assertIn("protocol", " ".join(s["error"]))
@@ -872,18 +725,16 @@ class UserCopilotHome(SdkRunEnv):
         try:
             before = {h: snapshot(h) for h in homes}
             code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
-                                 "--tools", "all")
+                                 "--tools", "auto")
             self.assertEqual(code, 0, out)
             code, s = self.cli("wait", out["run_id"], "180")
             self.assertEqual((code, self.quiet(s)["state"]), (0, "done"), s)
             self.assertEqual(self.cli("status", s["run_id"])[1]["state"], "done")
             self.assertEqual(self.cli("result", s["run_id"])[1]["state"], "done")
-            code, r = self.cli("resume", s["run_id"], "--prompt-file", self.brief("Go on."), "--wait", "180")
-            self.assertEqual((code, self.quiet(r)["state"]), (0, "done"), r)
-            for _ in range(2):
-                code, t = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
-                                   "--tools", "read", "--session", "s1", "--wait", "180")
-                self.assertEqual((code, self.quiet(t)["state"]), (0, "done"), t)
+            code, r = self.resume_and_wait(s["run_id"])
+            self.assertEqual((code, r["state"]), (0, "done"), r)
+            code, t = self.run_and_wait("--tools", "read")
+            self.assertEqual((code, t["state"]), (0, "done"), t)
             os.unlink(self.runtime_record)
             self.save_scenario(turn=[{"wait": 60}])
             code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,

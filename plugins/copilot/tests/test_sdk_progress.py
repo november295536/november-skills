@@ -39,7 +39,7 @@ class SdkProgress(SdkRunEnv):
 
     def start(self):
         code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
-                             "--tools", "all", "--subagents", "off")
+                             "--tools", "auto")
         self.assertEqual((code, out["state"]), (0, "running"), out)
         return out["run_id"], out["run_dir"]
 
@@ -185,8 +185,8 @@ class SdkProgress(SdkRunEnv):
                                                               "options": {"model": "m1"}})
         code, out = self.cli("tail", "20260101-000000-abcdef")
         self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), out)
-        self.assertIn("CLI engine", out["error"])
-        # A CLI-engine run.json without options (a v1 record has no engine field) is refused too.
+        self.assertIn("another copilot-delegate version", out["error"])
+        # A run.json without format_version or engine is refused too.
         cd.write_json_atomic(os.path.join(rdir, "run.json"), {"run_id": "20260101-000000-abcdef"})
         self.assertEqual(self.cli("tail", "20260101-000000-abcdef")[0], cd.EXIT_USAGE)
         # No run.json yet (a run being created): allowed, nothing to show.

@@ -4,7 +4,7 @@ COPILOT_DELEGATE_TEST_SDK_PYTHON names a Python with the pinned SDK installed (C
 Without it these tests are skipped, except in CI, where they fail. That venv is never written to: each test process
 layers its own venv on it, whose site-packages adds the SDK's and carries the network guard as a .pth file, because
 the engine starts its Pythons with -I, which ignores PYTHONPATH."""
-from helpers import Env, cd  # noqa: F401 (helpers first: offline guard)
+from helpers import ACCOUNT, Env, cd  # noqa: F401 (helpers first: offline guard)
 
 import atexit
 import json
@@ -33,8 +33,9 @@ sys.exit(code)
 NETGUARD = os.path.join(HERE, "sitecustomize", "netguard.py")
 SOURCE_PYTHON = os.environ.get("COPILOT_DELEGATE_TEST_SDK_PYTHON")
 PIN = cd.engine_setup.load_pin()
-ACCOUNT = {"host": "https://github.com", "login": "someone"}
 AUTH = {"isAuthenticated": True, "authType": "user", "host": "https://github.com", "login": "someone"}
+# The judge's verdict for a call it lets through.
+JUDGE_APPROVES = {"status": "completed", "recommendation": "approve", "rationale": "fine"}
 _LAYERED = []
 
 
@@ -145,7 +146,7 @@ class SdkEnv(Env):
         os.makedirs(home, exist_ok=True)
         tmpdir = os.path.join(call, "tmp")
         os.makedirs(tmpdir)
-        req = {"runtime": self.runtime, "env": cd.build_runtime_env([], home, tmpdir), "home": home, "cwd": tmpdir,
+        req = {"runtime": self.runtime, "env": cd.build_runtime_env(home, tmpdir), "home": home, "cwd": tmpdir,
                "pid_file": os.path.join(call, "runtime.pid"), "stderr_log": os.path.join(call, "stderr.log"),
                "expected": dict(ACCOUNT), "pin": {k: PIN[k] for k in ("sdk", "cli", "protocol")}, "timeout": 10}
         req.update(changes)

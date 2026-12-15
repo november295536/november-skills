@@ -1,17 +1,15 @@
 """Tool-call policy for the SDK engine (plan §4): shell parser, predicates, decision functions, the preToolUse hook,
 the permission handler and pending caller approvals. Stdlib only: never imports the SDK, so it is testable on the
 system Python and the engine's adapters translate SDK objects to and from the plain values used here."""
-import ast
 import asyncio
 import json
 import os
 import re
 import shutil
-import sys
 import threading
 import time
 
-LEVELS = ("read", "auto", "all")
+LEVELS = ("read", "auto")
 READ_TOOLS = ("view", "grep", "rg", "glob", "web_fetch", "web_search")
 PATH_TOOLS = ("view", "grep", "rg", "glob")
 WEB_TOOLS = ("web_fetch", "web_search")
@@ -97,10 +95,6 @@ class Segment:
     @property
     def inputs(self):
         return [r.target for r in self.redirs if r.kind in ("r", "rw")]
-
-    @property
-    def outputs(self):
-        return [r.target for r in self.redirs if r.kind in ("w", "a", "rw", "both")]
 
     @property
     def norm(self):
@@ -498,231 +492,7 @@ class Scan:
 
 # --- built-in rule tables -------------------------------------------------------------------------------------------
 
-F = Flags
-BASE_FLAGS = {
-    "pwd": F("-L -P"),
-    "ls": F("-1 -A -a -B -b -C -c -d -e -F -f -G -g -h -i -k -l -m -n -o -p -q -R -r -S -s -T -t -u -U -v -w -x "
-            "--all --almost-all --human-readable --si --color? --colour? --classify --directory --reverse --recursive "
-            "--size --sort= --time= --format= --group-directories-first --full-time --inode --numeric-uid-gid "
-            "--no-group --literal --quoting-style= --indicator-style= --width= --time-style= --hide= --ignore= "
-            "--block-size= --escape --file-type --hide-control-chars --show-control-chars",
-            "-L -H --dereference --dereference-command-line --dereference-command-line-symlink-to-dir"),
-    "cat": F("-b -e -l -n -s -t -u -v -A -E -T --number --number-nonblank --squeeze-blank --show-all --show-ends "
-             "--show-tabs --show-nonprinting"),
-    "head": F("-n= -c= -q -v --lines= --bytes= --quiet --silent --verbose", numeric=True),
-    "tail": F("-n= -c= -b= -r -q -v --lines= --bytes= --quiet --silent --verbose", "-f -F --follow --retry --pid",
-              numeric=True),
-    "wc": F("-c -l -m -w -L --bytes --chars --lines --words --max-line-length", "--files0-from"),
-    "nl": F("-b= -d= -f= -h= -i= -l= -n= -s= -v= -w= -p --body-numbering= --section-delimiter= --footer-numbering= "
-            "--header-numbering= --line-increment= --join-blank-lines= --number-format= --no-renumber "
-            "--number-separator= --starting-line-number= --number-width="),
-    "sort": F("-b -c -C -d -f -g -h -i -M -m -n -R -r -s -u -V -z -k= -t= -S= --ignore-leading-blanks --check? "
-              "--dictionary-order --ignore-case --general-numeric-sort --human-numeric-sort --ignore-nonprinting "
-              "--month-sort --numeric-sort --random-sort --reverse --version-sort --merge --key= --field-separator= "
-              "--unique --stable --zero-terminated --buffer-size= --parallel= --debug --sort=",
-              "-o -T --compress-program --files0-from --output --temporary-directory --random-source --batch-size"),
-    "uniq": F("-c -d -D? -u -i -f= -s= --count --repeated --all-repeated? --unique --ignore-case --skip-fields= "
-              "--skip-chars= --check-chars= --zero-terminated"),
-    "grep": F("-a -b -c -E -F -G -H -h -I -i -L -l -n -o -p -P -q -r -s -U -u -v -w -x -y -z -A= -B= -C= -D= -d= -e= "
-              "-f@ -m= --extended-regexp --fixed-strings --basic-regexp --perl-regexp --ignore-case --no-ignore-case "
-              "--invert-match --word-regexp --line-regexp --count --color? --colour? --files-with-matches "
-              "--files-without-match --max-count= --only-matching --quiet --silent --no-messages --byte-offset "
-              "--with-filename --no-filename --label= --line-number --line-buffered --null --null-data --text "
-              "--binary-files= --recursive --include= --exclude= --exclude-dir= --include-dir= --exclude-from@ "
-              "--after-context= --before-context= --context? --regexp= --file@ --directories= --devices=",
-              "-R -S -O -J -M -Z -X --dereference-recursive --decompress --bz2decompress --lzma --xz --mmap "
-              "--initab", numeric=True),
-    "rg": F("-A= -B= -C= -a -b -c -e= -E= -f@ -F -g= -H -i -I -j= -l -m= -M= -n -N -o -p -q -r= -s -S -t= -T= -u -U "
-            "-v -w -x -0 -. -d= --after-context= --before-context= --context= --context-separator= --text --binary "
-            "--byte-offset --case-sensitive --color= --colors= --column --count --count-matches --crlf --no-crlf "
-            "--engine= --encoding= --field-context-separator= --field-match-separator= --file@ --files "
-            "--files-with-matches --files-without-match --fixed-strings --glob= --glob-case-insensitive --heading "
-            "--no-heading --hidden --no-hidden --iglob= --ignore-case --ignore-file@ --ignore-file-case-insensitive "
-            "--include-zero --invert-match --json --no-json --line-buffered --block-buffered --line-number "
-            "--no-line-number --line-regexp --max-columns= --max-columns-preview --max-count= --max-depth= "
-            "--maxdepth= --max-filesize= --mmap --no-mmap --multiline --no-multiline --multiline-dotall --no-config "
-            "--no-ignore --no-ignore-dot --no-ignore-exclude --no-ignore-files --no-ignore-global --no-ignore-parent "
-            "--no-ignore-vcs --no-require-git --no-messages --no-unicode --null --null-data --one-file-system "
-            "--only-matching --passthru --path-separator= --pcre2 --no-pcre2 --pretty --quiet --regex-size-limit= "
-            "--dfa-size-limit= --regexp= --replace= --smart-case --sort= --sortr= --sort-files --stats --no-stats "
-            "--threads= --trim --no-trim --type= --type-not= --type-add= --type-clear= --type-list --unrestricted "
-            "--vimgrep --with-filename --no-filename --word-regexp --auto-hybrid-regex",
-            "-L -z --follow --pre --pre-glob --hostname-bin --hyperlink-format --search-zip",
-            abbrev=False, pflag=True),
-    "file": F("-b -E -h -I -i -k -N -n -0 -r -e= --brief --mime --mime-type --mime-encoding --no-dereference "
-              "--keep-going --raw --print0 --no-pad --no-buffer --exclude=",
-              "-L -z -Z -m -f -C -P -s --dereference --uncompress --uncompress-noreport --magic-file --files-from "
-              "--compile --parameter"),
-    "stat": F("-F -f= -L -l -n -q -r -s -t= -x -c= --format= --printf= --terse --dereference"),
-    "du": F("-A -a -B= -c -d= -g -H -h -I= -k -m -n -P -r -s -t= -x --all --apparent-size --block-size= --bytes "
-            "--total --max-depth= --human-readable --si --summarize --threshold= --exclude= --exclude-from@ "
-            "--one-file-system --inodes --null --count-links -l",
-            "-L -X --dereference --files0-from --dereference-args -D"),
-    "tree": F("-a -d -f -x -L= -P= -I= -q -N -Q -p -u -g -s -h -D -F -v -t -c -U -r -i -A -S -n -C -X -J --gitignore "
-              "--gitfile@ --ignore-case --matchdirs --metafirst --prune --info --noreport --charset= --filelimit= "
-              "--timefmt= --si --du --inodes --device --dirsfirst --filesfirst --sort=",
-              "-l -o -R -H -T --fromfile --fromtabfile --hyperlink"),
-    "diff": F("-a -b -B -c -C= -d -D= -e -f -H -i -I= -L= -n -N -P -p -q -s -S= -t -T -u -U= -w -W= -x= -X@ -y "
-              "--brief --report-identical-files --context? --unified? --ed --normal --rcs --side-by-side --width= "
-              "--left-column --suppress-common-lines --text --ignore-case --ignore-tab-expansion "
-              "--ignore-trailing-space --ignore-space-change --ignore-all-space --ignore-blank-lines "
-              "--ignore-matching-lines= --ignore-file-name-case --no-ignore-file-name-case --strip-trailing-cr "
-              "--expand-tabs --initial-tab --label= --new-file --unidirectional-new-file --show-c-function "
-              "--show-function-line= --minimal --speed-large-files --horizon-lines= --to-file@ --from-file@ "
-              "--exclude= --exclude-from@ --color? --suppress-blank-empty --tabsize= --line-format= "
-              "--old-line-format= --new-line-format= --unchanged-line-format= --old-group-format= "
-              "--new-group-format= --changed-group-format= --unchanged-group-format= --ifdef= --no-dereference "
-              "--palette=",
-              "-r -l --recursive --paginate --starting-file"),
-    "jq": F("-r -j -a -c -n -e -s -S -C -M -R --raw-output --raw-output0 --join-output --ascii-output "
-            "--compact-output --null-input --exit-status --slurp --sort-keys --color-output --monochrome-output "
-            "--raw-input --tab --indent= --unbuffered --stream --stream-errors --seq --arg== --argjson== "
-            "--slurpfile=@ --rawfile=@ --args --jsonargs",
-            "-f -L --from-file --library-path", abbrev=False),
-    "date": F("-j -n -R -u -r@ -v= -f@ -d= -I? --utc --universal --rfc-email --rfc-3339= --iso-8601? --date= "
-              "--reference@", "-s --set --file"),
-    "basename": F("-a -s= -z --multiple --suffix= --zero"),
-    "dirname": F("-z --zero"),
-    "realpath": F("-e -m -L -P -q -s -z --canonicalize-existing --canonicalize-missing --logical --physical "
-                  "--quiet --strip --no-symlinks --zero --relative-to@ --relative-base@"),
-    "which": F("-a -s"),
-    "cut": F("-b= -c= -d= -f= -n -s -w -z --complement --output-delimiter= --only-delimited --delimiter= --fields= "
-             "--characters= --bytes= --zero-terminated"),
-    "tr": F("-C -c -d -s -u --complement --delete --squeeze-repeats --truncate-set1"),
-    "comm": F("-1 -2 -3 -i -z --check-order --nocheck-order --output-delimiter= --total --zero-terminated"),
-    "column": F("-t -x -c= -s= -n -e -o= --table --fillrows --columns= --separator= --output-separator="),
-    "uname": F("-a -m -n -p -r -s -v -o -i --all --kernel-name --nodename --kernel-release --kernel-version "
-               "--machine --processor --hardware-platform --operating-system"),
-    "type": F("-a -f -p -P -t"),
-    "cd": F(""),
-}
 PRINTF_ASSIGN = re.compile(r"%[^A-Za-z%]*[hlLqjzt]*n")
-TEXT_ALL = frozenset(["echo", "printf", "true", "test", "[", "tr"])
-FIND_GLOBAL = frozenset(["-H", "-P", "-E", "-X", "-d", "-s", "-x"])
-FIND_NOARG = frozenset(["-print", "-print0", "-prune", "-empty", "-depth", "-xdev", "-mount", "-true", "-false",
-                        "-not", "!", "-o", "-or", "-a", "-and", "-nouser", "-nogroup", "-ls", "-quit", "-readable",
-                        "-writable", "-executable", "(", ")", ","])
-FIND_TEXT = frozenset(["-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-lname", "-ilname",
-                       "-regex", "-iregex", "-type", "-xtype", "-maxdepth", "-mindepth", "-size", "-mtime", "-mmin",
-                       "-atime", "-amin", "-ctime", "-cmin", "-Btime", "-Bmin", "-perm", "-user", "-group", "-uid",
-                       "-gid", "-links", "-inum", "-fstype", "-flags", "-printf", "-newermt"])
-FIND_FILE = frozenset(["-newer", "-anewer", "-cnewer", "-samefile"])
-
-G = Flags
-_DIFF = ("-p -u -s --patch --no-patch -U? --unified? --raw --patch-with-raw --patch-with-stat --stat? "
-         "--compact-summary --numstat --shortstat --dirstat? --cumulative --summary --name-only --name-status "
-         "--submodule? --color? --no-color --color-moved? --no-color-moved --color-moved-ws= --no-color-moved-ws "
-         "--word-diff? --word-diff-regex= --color-words? --no-renames --rename-empty --no-rename-empty --check "
-         "--ws-error-highlight= --full-index --binary --abbrev? --no-abbrev -B? --break-rewrites? -M? --find-renames? "
-         "-C? --find-copies? --find-copies-harder -D --irreversible-delete -l= -S= -G= --find-object= --pickaxe-all "
-         "--pickaxe-regex -R --relative? --no-relative -a --text --ignore-cr-at-eol --ignore-space-at-eol -b "
-         "--ignore-space-change -w --ignore-all-space --ignore-blank-lines -I= --ignore-matching-lines= "
-         "--inter-hunk-context= -W --function-context --exit-code --quiet --no-ext-diff --no-textconv "
-         "--ignore-submodules? --src-prefix= --dst-prefix= --no-prefix --default-prefix --line-prefix= "
-         "--ita-invisible-in-index --ita-visible-in-index --diff-filter= --diff-algorithm= --minimal --patience "
-         "--histogram --anchored= --indent-heuristic --no-indent-heuristic --output-indicator-new= "
-         "--output-indicator-old= --output-indicator-context= -z")
-_GIT_BLOCKED = ("-O --ext-diff --textconv --output --no-index --show-signature --open-files-in-pager --paginate "
-                "--filters --exec --upload-pack --receive-pack")
-_REVS = ("--all --branches? --tags? --remotes? --glob= --exclude= --exclude-hidden= --not --since= --after= "
-         "--until= --before= --author= --committer= --grep= --grep-reflog= --all-match --invert-grep -i "
-         "--regexp-ignore-case --basic-regexp -E --extended-regexp -F --fixed-strings -P --perl-regexp -n= "
-         "--max-count= --skip= --merges --no-merges --min-parents= --max-parents= --no-min-parents --no-max-parents "
-         "--first-parent --exclude-first-parent-only --reflog --alternate-refs --single-worktree --ignore-missing "
-         "--bisect --cherry-mark --cherry-pick --left-only --right-only --cherry --walk-reflogs -g --merge --boundary "
-         "--simplify-by-decoration --show-pulls --full-history --dense --sparse --simplify-merges --ancestry-path? "
-         "--date-order --author-date-order --topo-order --reverse --no-walk? --do-walk --remove-empty "
-         "--since-as-filter= --parents --children --left-right")
-_LOG = ("--pretty? --format= --abbrev-commit --no-abbrev-commit --oneline --encoding= --expand-tabs? "
-        "--no-expand-tabs --notes? --no-notes --show-notes? --show-notes-by-default --standard-notes "
-        "--no-standard-notes --relative-date --date= --graph --show-linear-break? --decorate? --no-decorate "
-        "--decorate-refs= --decorate-refs-exclude= --clear-decorations --source --mailmap --no-mailmap --use-mailmap "
-        "--no-use-mailmap --full-diff --log-size -L= --follow --no-follow -m -c --cc --combined-all-paths "
-        "--diff-merges= --no-diff-merges --remerge-diff -t")
-
-
-def _respec(spec, drop=(), stuck=()):
-    """`spec` without the options named in `drop`, and with those in `stuck` taking their value only attached."""
-    out = []
-    for tok in spec.split():
-        name = re.sub(r"[=@?!]+$", "", tok)
-        if name in drop:
-            continue
-        out.append(name + "=!" if name in stuck else tok)
-    return " ".join(out)
-
-
-# git takes these only as --x=v; a separate word would be parsed as the next option
-_LOG_STUCK = ("--format", "--min-parents", "--max-parents")
-_LOG_ALL = _respec(_DIFF + " " + _REVS + " " + _LOG, stuck=_LOG_STUCK)
-# rev-list rejects these log options (git 2.50)
-_REV_LIST_DROP = ("--notes", "--show-notes", "--show-notes-by-default", "--decorate", "--no-decorate",
-                  "--decorate-refs", "--decorate-refs-exclude", "--clear-decorations", "--source", "--mailmap",
-                  "--no-mailmap", "--use-mailmap", "--no-use-mailmap", "--full-diff", "--cc", "--remerge-diff", "-c",
-                  "-t", "-L")
-GIT_FLAGS = {
-    "log": G(_LOG_ALL, _GIT_BLOCKED, numeric=True),
-    "show": G(_LOG_ALL, _GIT_BLOCKED, numeric=True),
-    "diff": G(_DIFF + " --cached --staged --merge-base", _GIT_BLOCKED),
-    "grep": G("-i --ignore-case -I -w --word-regexp -v --invert-match -h -H --full-name -E --extended-regexp -G "
-              "--basic-regexp -F --fixed-strings -P --perl-regexp -n --line-number --column -l --files-with-matches "
-              "--name-only -L --files-without-match -z --null -o --only-matching -c --count --color? --no-color "
-              "--break --heading -p --show-function -A= --after-context= -B= --before-context= -C= --context= -W "
-              "--function-context -m= --max-count= --threads= -f@ -e= --and --or --not --all-match -q --quiet "
-              "--cached --untracked --exclude-standard --no-exclude-standard --recurse-submodules --max-depth= -r "
-              "--recursive --no-recursive -a --text --no-textconv", _GIT_BLOCKED, numeric=True),
-    "blame": G("-b --root --show-stats --score-debug -f --show-name -n --show-number -p --porcelain "
-               "--line-porcelain -c -t -l -s -e --show-email -w --ignore-rev= --ignore-revs-file@ --color-lines "
-               "--color-by-age --minimal --progress --no-progress -L= -S@ --contents@ --reverse --first-parent "
-               "--encoding= --date= -M? -C? --abbrev? --since= --incremental", _GIT_BLOCKED),
-    "ls-tree": G("-d -r -t -l --long -z --name-only --name-status --object-only --full-name --full-tree --abbrev? "
-                 "--format=", _GIT_BLOCKED),
-    "ls-files": G("-c --cached -d --deleted -m --modified -o --others -i --ignored -s --stage -u --unmerged -k "
-                  "--killed -t -v -f -z --directory --no-empty-directory --eol --deduplicate -x= --exclude= -X@ "
-                  "--exclude-from@ --exclude-per-directory= --exclude-standard --error-unmatch --with-tree= "
-                  "--full-name --recurse-submodules --abbrev? --format= --debug --sparse --resolve-undo",
-                  _GIT_BLOCKED),
-    # rev-parse takes these values only attached (`--since=x`); a bare one is passed through as a revision flag
-    "rev-parse": G("--verify -q --quiet --sq --short? --abbrev-ref? --symbolic --symbolic-full-name --all "
-                   "--branches? --tags? --remotes? --glob=! --exclude=! --exclude-hidden=! --disambiguate=! "
-                   "--local-env-vars --path-format= --git-dir --git-common-dir --absolute-git-dir "
-                   "--is-inside-git-dir --is-inside-work-tree --is-bare-repository --is-shallow-repository "
-                   "--resolve-git-dir@ --git-path= --show-toplevel --show-superproject-working-tree "
-                   "--shared-index-path --show-object-format? --show-ref-format --show-cdup --show-prefix --since=! "
-                   "--after=! --until=! --before=! --revs-only --no-revs --flags --no-flags --default= --prefix= --not "
-                   "--end-of-options", _GIT_BLOCKED),
-    "cat-file": G("-t -s -e -p --batch? --batch-check? --batch-command? --batch-all-objects --buffer --unordered "
-                  "--follow-symlinks -Z --allow-unknown-type --use-mailmap --no-use-mailmap --mailmap --no-mailmap "
-                  "--path=", _GIT_BLOCKED),
-    "status": G("-s --short -b --branch --show-stash --porcelain? --long -v --verbose -u? --untracked-files? "
-                "--ignore-submodules? --ignored? -z --column? --no-column --ahead-behind --no-ahead-behind --renames "
-                "--no-renames --find-renames?", _GIT_BLOCKED),
-    # shortlog's -n and --committer differ from the revision options of the same name
-    "shortlog": G("-n --numbered -s --summary -e --email -c --committer? --format= --group= -w? " +
-                  " ".join(t for t in _REVS.split() if t not in ("-n=", "--committer=")),
-                  _GIT_BLOCKED),
-    "describe": G("--dirty? --broken? --all --tags --contains --abbrev? --candidates= --exact-match --debug --long "
-                  "--match= --exclude= --always --first-parent", _GIT_BLOCKED),
-    "merge-base": G("-a --all --octopus --independent --is-ancestor --fork-point", _GIT_BLOCKED),
-    "show-ref": G("--head --branches --tags -d --dereference -s --hash? --verify --abbrev? -q --quiet --exists",
-                  _GIT_BLOCKED),
-    "for-each-ref": G("--count= --sort= --format= --color? -s --shell -p --perl --python --tcl --points-at= "
-                      "--merged? --no-merged? --contains? --no-contains? --ignore-case --omit-empty --exclude= "
-                      "--include-root-refs --start-after=", _GIT_BLOCKED),
-    "name-rev": G("--tags --refs= --exclude= --all --no-undefined --always --name-only", _GIT_BLOCKED),
-    "rev-list": G(_respec(_REVS + " " + _LOG + " --count --objects --objects-edge --objects-edge-aggressive "
-                          "--unpacked --object-names --no-object-names --filter= --no-filter --filter-print-omitted "
-                          "--missing= --exclude-promisor-objects --header --timestamp --disk-usage? --quiet "
-                          "--bisect-vars --bisect-all --use-bitmap-index", drop=_REV_LIST_DROP,
-                          stuck=_LOG_STUCK + ("--filter", "--missing")), _GIT_BLOCKED, numeric=True),
-}
-# Placeholders that verify signatures run gpg.program (V4). git's pretty parser allows only non-letters (magic
-# byte, <(..), C(..)) between % and the letter, so %[^A-Za-z]*G is every %G placeholder named in argv; atoms may be
-# any case.
-SIGNATURE_FORMAT = re.compile(r"%[^A-Za-z]*G|(?i:signature)")
-# Named formats git builds in; any other name may be a pretty.<name> alias from config, a format never checked here.
-GIT_PRETTY_NAMES = frozenset("oneline short medium full fuller reference email mboxrd raw".split())
-GIT_GROUP_NAMES = frozenset(("author", "committer"))
 
 _GH_COMMON = "-R= --repo= --json= -q= --jq= -t= --template="
 
@@ -1320,7 +1090,7 @@ LOCAL_TOOLS = frozenset("""
     gawk getconf getopts grep groups gunzip gzip head hexdump iconv id jobs join jq let ln local locale ls mapfile
     mawk md5 md5sum mkdir mktemp mv nawk nl nproc numfmt od paste popd pr print printenv printf ps pushd pwd read
     readarray readlink readonly realpath return rev rg rm rmdir sed seq set sha1sum sha256sum sha512sum shasum
-    shift shopt shuf sleep sort split stat strings sum sw_vers tac tail tee test tf-readonly times touch tr tree
+    shift shopt shuf sleep sort split stat strings sum sw_vers tac tail tee test times touch tr tree
     true truncate tsort tty type typeset ulimit umask uname unexpand uniq unset unxz unzip uptime wait wc whence
     which whoami xxd xz xzcat yes yq zcat""".split())
 # Variables that make a command load code or run another program, or point git, a pager or a loader elsewhere.
@@ -2156,12 +1926,10 @@ REUSE_CLASSES = ("shell", "read-path", "write-path")
 
 # --- the level's tool options (plan §1 Policy mapping) ---
 
-def tools_option(level, subagents, allow_shell, ask=False):
-    """`tools` for create/resume: `read` lists what is offered; `auto`/`all` only exclude (plan §1 Policy mapping)."""
+def tools_option(level, subagents, ask=False):
+    """`tools` for create/resume: `read` lists what is offered; `auto` only excludes."""
     if level == "read":
-        tools = list(READ_TOOLS)
-        if allow_shell:
-            tools += SHELL_TOOLS
+        tools = [*READ_TOOLS, *SHELL_TOOLS]
         if subagents:
             tools += AGENT_TOOLS
         if ask:
@@ -2171,31 +1939,27 @@ def tools_option(level, subagents, allow_shell, ask=False):
     return {"excluded_tools": excluded}
 
 
-def removed_tools(level, subagents, allow_shell, ask=False):
+def removed_tools(level, subagents, ask=False):
     """What the level removes, for `disabled_tools` when the runtime does not list them."""
     if level == "read":
-        return [*WRITE_TOOLS, *([] if allow_shell else SHELL_TOOLS),
-                *([] if subagents else AGENT_TOOLS), "skill", *([] if ask else ["ask_user"])]
-    return tools_option(level, subagents, allow_shell, ask)["excluded_tools"]
+        return [*WRITE_TOOLS, *([] if subagents else AGENT_TOOLS), "skill", *([] if ask else ["ask_user"])]
+    return tools_option(level, subagents, ask)["excluded_tools"]
 
 
 class Policy:
     """One run's policy. `cwd` is the session's working_directory; `roots` are the other read roots (add_dirs, the
     run's inputs/ and tmp/, the session's state directory); `path` is build_env's PATH; `home` its HOME."""
 
-    def __init__(self, level, *, cwd, home, path, roots=(), allow_shell=(), deny_shell=(), subagents=True, ask=False,
-                 sandbox=False, approval_timeout=600, ask_timeout=300, run_deadline=None, clock=time.time,
-                 on_decision=None, on_waiting=None, on_approval=None, on_question=None):
+    def __init__(self, level, *, cwd, home, path, roots=(), subagents=True, ask=False, approval_timeout=600,
+                 ask_timeout=300, run_deadline=None, clock=time.time, on_decision=None, on_waiting=None,
+                 on_approval=None, on_question=None):
         if level not in LEVELS:
             raise ValueError(f"unknown tool level {level!r}")
         self.level, self.home, self.path = level, home, path
         self.cwd = os.path.realpath(cwd)
         self.roots = [self.cwd] + [os.path.realpath(r) for r in roots]
-        self.allow_shell = list(allow_shell)
-        self.allow_rules = [t for t in (r.split() for r in self.allow_shell) if t]
-        self.deny_shell = list(deny_shell)
         self.subagents, self.ask = subagents, ask
-        self.sandbox = sandbox or level == "read"
+        self.sandbox = level == "read"
         self.on_decision = on_decision
         self.approvals = Approvals(approval_timeout, run_deadline, clock, on_waiting, on_approval)
         self.questions = Questions(ask_timeout, run_deadline, clock, on_event=on_question)
@@ -2210,9 +1974,7 @@ class Policy:
     # -- tool sets
 
     def level_tools(self):
-        tools = list(READ_TOOLS)
-        if self.allow_shell:
-            tools += SHELL_TOOLS
+        tools = [*READ_TOOLS, *SHELL_TOOLS]
         if self.subagents:
             tools += AGENT_TOOLS
         if self.ask:
@@ -2252,13 +2014,6 @@ class Policy:
             self._which[name] = os.path.realpath(w) if w else None
         return self._which[name]
 
-    def _qualified_ok(self, seg):
-        if not seg.qualified:
-            return True
-        a0 = seg.argv[0]
-        w = self._which_real(seg.name)
-        return a0.startswith("/") and w is not None and os.path.realpath(a0) == w
-
     # -- parsing with base tracking
 
     def parse(self, text):
@@ -2290,75 +2045,19 @@ class Policy:
     # -- per-segment analysis
 
     def builtin(self, seg):
-        """The built-in rule that governs this segment, or None: {rule, flags_ok, form_ok, why}."""
+        """The built-in read rule for a gh, aws or terraform segment, or None: {rule, flags_ok, form_ok, why}."""
         name = seg.name
-        if name == "git":
-            return self._git(seg)
         if name == "gh":
             return self._gh(seg)
         if name == "aws":
             return self._aws(seg)
         if name == "terraform":
             return self._terraform(seg)
-        if name == "tf-readonly":
-            return self._check("tf-readonly")
-        if name == "find":
-            return self._find(seg)
-        if name == "printf" and seg.args[:1] and seg.args[0].startswith("-") and seg.args[0] not in ("-", "--"):
-            # printf -v assigns any variable, including the GIT_CONFIG_* hardening and PATH
-            return self._check(name, flags_ok=False, why=f"printf option {seg.args[0]}")
-        if name == "printf" and any(PRINTF_ASSIGN.search(a.replace("%%", "")) for a in seg.args):
-            # %n assigns the argument variable; bash reuses the format, so every argument is checked
-            return self._check(name, flags_ok=False, why="printf %n assigns a variable")
-        if name == "tr":
-            scan = BASE_FLAGS["tr"].scan(seg.args)
-            return self._check(name, flags_ok=scan.ok, why=scan.why)
-        if name in TEXT_ALL:
-            return self._check(name)
-        if name == "command" and seg.argv[1:2] == ["-v"]:
-            return self._check("command -v")
-        if name == "cd":
-            return self._check("cd")
-        if name not in BASE_FLAGS:
-            return None
-        scan = BASE_FLAGS[name].scan(seg.args)
-        return self._check(name, flags_ok=scan.ok, why=scan.why)
+        return None
 
     @staticmethod
     def _check(rule, flags_ok=True, form_ok=True, why=""):
         return {"rule": rule, "flags_ok": flags_ok, "form_ok": form_ok, "why": why}
-
-    def _find(self, seg):
-        args, i, chk = seg.args, 0, self._check("find")
-        while i < len(args) and args[i] in FIND_GLOBAL:
-            i += 1
-        while i < len(args) and not (args[i].startswith("-") or args[i] in ("(", ")", "!", ",")):
-            i += 1
-        while i < len(args):
-            a = args[i]
-            if a in FIND_NOARG:
-                i += 1
-            elif a in FIND_TEXT and i + 1 < len(args):
-                i += 2
-            elif a in FIND_FILE and i + 1 < len(args):
-                i += 2
-            else:
-                chk.update(flags_ok=False, why=f"find primary {a} is not on the allowlist")
-                break
-        return chk
-
-    def _git(self, seg):
-        if not seg.sub or seg.sub[0] not in GIT_FLAGS:
-            return None
-        sub = seg.sub[0]
-        scan = GIT_FLAGS[sub].scan(seg.args)
-        chk = self._check(f"git {sub}", flags_ok=scan.ok, why=scan.why)
-        # every option value: any option that carries a format is covered without listing it
-        if scan.ok and any(SIGNATURE_FORMAT.search(v) for v in scan.values + scan.files):
-            chk.update(flags_ok=False, why="a format that verifies signatures (runs gpg)")
-        if scan.ok and sub != "for-each-ref" and any(_git_named_format(f, v) for f, v in scan.pairs):
-            chk.update(flags_ok=False, why="a named format that is not built in (a config alias)")
-        return chk
 
     @staticmethod
     def _gh_api(args):
@@ -2480,21 +2179,7 @@ class Policy:
             chk.update(form_ok=False, why=f"terraform {sub[0]} with operands")
         return chk
 
-    def _allow_match(self, seg):
-        norm = _submitted(seg)
-        return any(norm[:len(r)] == r for r in self.allow_rules)
-
     # -- predicates (plan §4)
-
-    def allow_hit(self, seg):
-        if not seg.plain or seg.opaque or not self._qualified_ok(seg) or not self._allow_match(seg):
-            return False
-        chk = self.builtin(seg)
-        return chk is None or chk["flags_ok"]
-
-    @staticmethod
-    def plain_outputs(seg):
-        return all(t == "/dev/null" for t in seg.outputs)
 
     @staticmethod
     def _secret_op(seg):
@@ -2580,13 +2265,13 @@ class Policy:
                 return f"gh api graphql with method {method}"
         return None
 
-    def deny_hit(self, text, rules=None):
-        """The matching `--deny-shell` rule (a command's leading words, or the raw text), or None."""
+    def deny_hit(self, text, rules):
+        """The matching rule (a command's leading words, or the raw text), or None."""
         try:
             cmds = [self._read_seg(c.argv) or self._plain_seg(c.argv) for c in extract(text, self.home) if c.argv]
         except Undecidable:
             cmds = []
-        for rule in (self.deny_shell if rules is None else rules):
+        for rule in rules:
             tokens = rule_tokens(rule)
             if tokens and (any([w.casefold() for w in _submitted(s)[:len(tokens)]] == tokens for s in cmds) or
                            raw_hit(text, tokens)):
@@ -2598,10 +2283,8 @@ class Policy:
 
     # -- decision functions (plan §4)
 
-    def _deny_checks(self, text, self_check):
-        rule = self.deny_hit(text)
-        if rule is None and self_check:
-            rule = self.self_control(text)
+    def _deny_checks(self, text):
+        rule = self.self_control(text)
         if rule is not None:
             return Decision("deny", DENY_FEEDBACK.format(rule=rule))
         return None
@@ -2609,9 +2292,7 @@ class Policy:
     def decide_shell_read(self, text):
         """Known local commands and shell grammar run: the sandbox blocks local writes. A known remote mutation is
         denied, a known read of a remote tool approved, anything else goes to the caller."""
-        if not self.allow_shell:
-            return Decision("deny", "shell is not offered at this level")
-        return self._deny_checks(text, True) or self._read_text(text, 0)
+        return self._deny_checks(text) or self._read_text(text, 0)
 
     def _read_text(self, text, depth):
         funcs = set()
@@ -2683,12 +2364,10 @@ class Policy:
                 why = _risky_assignment(*a.partition("=")[::2])
                 if why:
                     return Decision("caller", why)
-        # what a wrapper runs is decided on its own: an allow rule for `time` is not one for `time git push`
+        # what a wrapper runs is decided on its own: `time git push` is not a read because `time` is
         d = self._read_wrapped(name, args, dyn[1:], cmd, depth)
         if d:
             return d
-        if seg is not None and self._allow_match(seg):
-            return Decision("approve", "matches --allow-shell")
         return self._read_tool(name, seg, args, cmd, depth)
 
     @staticmethod
@@ -2987,7 +2666,7 @@ class Policy:
 
     def decide_shell_auto(self, text):
         p = self.parse(text)
-        d = self._deny_checks(text, True)
+        d = self._deny_checks(text)
         if d:
             return d
         try:
@@ -2996,35 +2675,25 @@ class Policy:
             cds = 0
         if cds > sum(s.tracked_cd for s in p.segments):
             return Decision("judge", "a cd, pushd or popd outside the tracked cd prefix")
-        if p.decidable and all(self.allow_hit(s) and self.plain_outputs(s) for s in p.segments):
-            return Decision("approve", "matches --allow-shell")
         return Decision("judge", f"undecidable: {p.undecidable}" if not p.decidable else "not decided by the rules")
-
-    def decide_shell_all(self, text):
-        return self._deny_checks(text, False) or Decision("approve", "all")
 
     def decide_shell(self, text, level=None):
         level = level or self.level
-        return {"read": self.decide_shell_read, "auto": self.decide_shell_auto, "all": self.decide_shell_all}[level](
-            text)
+        return {"read": self.decide_shell_read, "auto": self.decide_shell_auto}[level](text)
 
     def decide_bash_input(self, level, text, every=None):
         """`text` is the input, or None when the arguments carry no single input; `every` is all their string
         values, which the deny checks also cover."""
         for extra in ([every] if every and every != text else []):
-            d = self._deny_checks(extra, level != "all")
+            d = self._deny_checks(extra)
             if d:
                 return d
         if text is None:
             return {"read": Decision("caller", "write_bash without a single input"),
-                    "auto": Decision("judge", "write_bash without a single input"),
-                    "all": Decision("deny", "policy error: write_bash without a single input")}[level]
+                    "auto": Decision("judge", "write_bash without a single input")}[level]
         if level == "read":
             return self.decide_shell_read(text)
-        d = self._deny_checks(text, level == "auto")
-        if d:
-            return d
-        return Decision("judge", "input to a running shell") if level == "auto" else Decision("approve", "all")
+        return self._deny_checks(text) or Decision("judge", "input to a running shell")
 
     def _write_bash(self, level, args):
         return self.decide_bash_input(level, *_bash_inputs(args))
@@ -3103,9 +2772,7 @@ class Policy:
             return None
         if lvl == "read":
             return self._hook_out(Decision("deny", f"{tool} is not offered at the read level"), tool, args, inp)
-        if lvl == "auto":
-            return {"permissionDecision": "ask", "permissionDecisionReason": f"{tool} needs a decision"}
-        return None
+        return {"permissionDecision": "ask", "permissionDecisionReason": f"{tool} needs a decision"}
 
     # -- the permission handler
 
@@ -3177,7 +2844,7 @@ class Policy:
             return d
         prev = self.verdicts.get((tcid, cls, target)) if tcid and cls in REUSE_CLASSES and target else None
         if prev is not None:
-            again = self._deny_checks(text, self.level != "all") if text is not None else None
+            again = self._deny_checks(text) if text is not None else None
             if again:
                 return again
             d = Decision(prev.verdict, prev.reason, prev.stage, prev.judge)
@@ -3219,23 +2886,21 @@ class Policy:
                 return self._path_read(lvl, args, tool, "path tool")
             if lvl == "read":
                 return Decision("deny", f"{tool} is not offered at the read level")
-            return Decision("judge" if lvl == "auto" else "approve", f"{tool}")
+            return Decision("judge", f"{tool}")
         if kind == "read":
             return self._path_read(lvl, {"path": _get(request, "path")}, "read", "read request")
         if kind == "url":
-            return Decision("approve", "web access (documented caveat at read)") if lvl != "auto" else \
+            return Decision("approve", "web access (documented caveat at read)") if lvl == "read" else \
                 Decision("judge", "url request")
         if kind in PERMISSION_KINDS:
             if lvl == "read":
                 return Decision("deny", f"{kind} requests are refused at the read level")
-            return Decision("judge" if lvl == "auto" else "approve", f"{kind} request")
+            return Decision("judge", f"{kind} request")
         return Decision("deny", f"unknown permission kind {kind!r}")
 
     def _path_read(self, lvl, args, tool, what):
         """At `auto` a read inside the run's roots (its cwd, an --isolate clone included) needs no judge: the judge
         does not know that a clone under the state directory is the workspace."""
-        if lvl == "all":
-            return Decision("approve", what)
         d = self.decide_path_read(args, tool)
         return d if lvl == "read" or d.verdict == "approve" else Decision("judge", what)
 
@@ -3297,8 +2962,6 @@ class Policy:
         return Decision(a.verdict, a.reason, stage, d.judge)
 
     def _record(self, d, *, tool, target, tool_call_id, agent_id):
-        if self.level == "all" and d.verdict != "deny":
-            return
         rec = {"tool_call_id": tool_call_id, "tool": tool, "target": target, "stage": d.stage,
                "verdict": "deny" if d.verdict == "deny" else "approve", "reason": d.reason, "judge": d.judge,
                "agent_id": agent_id}
@@ -3410,20 +3073,6 @@ def _kubectl_raw_or_printer(args):
         if out is None or not (out in KUBECTL_OUTPUTS or out.startswith(KUBECTL_INLINE_OUTPUTS)):
             return f"kubectl output format {out}"
     return None
-
-
-def _git_named_format(flag, value):
-    """A --pretty/--format/--group value that names a format other than a builtin."""
-    if flag not in ("--pretty", "--format", "--group") or value is None:
-        return False
-    if flag != "--group":
-        # empty and format:/tformat: values are user formats, never a name lookup
-        return bool(value) and not re.match(r"t?format:", value) and "%" not in value and \
-            value not in GIT_PRETTY_NAMES
-    if value in GIT_GROUP_NAMES or value.startswith("trailer:"):
-        return False
-    rest = value[len("format:"):] if value.startswith("format:") else value
-    return "%" not in rest and rest not in GIT_PRETTY_NAMES
 
 
 # The glob grammar (plan §4, amended). Model: the glob engine never yields `.` or `..` from a wildcard or class

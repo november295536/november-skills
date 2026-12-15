@@ -306,8 +306,7 @@ def policy_verdicts():
         open(p, "w").close()
         os.chmod(p, 0o755)
     try:
-        pol = policy.Policy("read", cwd=cwd, home=os.path.join(root, "home"), path=bindir,
-                            allow_shell=["tf-readonly"])
+        pol = policy.Policy("read", cwd=cwd, home=os.path.join(root, "home"), path=bindir)
         return {label: pol.decide_shell(cmd).verdict for label, cmd in EXPECT_OFF.items()}
     finally:
         shutil.rmtree(root, ignore_errors=True)

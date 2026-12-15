@@ -4,7 +4,7 @@ A Claude Code plugin marketplace: one plugin per tool, under `plugins/`.
 
 | Plugin | What it does |
 |---|---|
-| [`copilot`](plugins/copilot/) | A subagent that runs on a model of your choice through GitHub Copilot (GPT, Gemini, Grok, Claude), with the copilot-delegate and tf-readonly commands. |
+| [`copilot`](plugins/copilot/) | A subagent that runs on a model of your choice through GitHub Copilot (GPT, Gemini, Grok, Claude), with the copilot-delegate command. |
 
 ## Install
 
@@ -23,9 +23,15 @@ mkdir -p -m 700 ~/.config/copilot-delegate
     | sort -V | tail -1)" ~/.config/copilot-delegate/models.md
 ```
 
-Plugin updates replace the plugin directory but never touch `~/.config/copilot-delegate/models.md`.
+Set the GitHub account Copilot runs as in `~/.config/copilot-delegate/config.json`; runs refuse to start without it:
 
-While the plugin is enabled, `copilot-delegate` and `tf-readonly` are on the PATH of Claude's Bash tool, the
+```json
+{"account": {"host": "https://github.com", "login": "YOUR-LOGIN"}}
+```
+
+Plugin updates replace the plugin directory but never touch `~/.config/copilot-delegate/`.
+
+While the plugin is enabled, `copilot-delegate` is on the PATH of Claude's Bash tool, the
 `copilot:delegate` agent is available, and the skill loads as `/copilot:delegate` (also `/delegate` when no other
 skill holds the name). The CLI reference is the `copilot:delegate-cli` skill, which Claude loads itself.
 
@@ -36,12 +42,11 @@ runs, decides every tool call and question itself, verifies the result and retur
 outward (push, PR, publish, deploy, cloud); the agent itself performs exactly what the request grants. Follow-ups go
 to the same agent with `SendMessage`.
 
-The agent's launch denies are text matches, best effort: they catch the common outward commands but cannot see
-inside scripts. The tool level is the real boundary: `read-shell` enforces it, at `auto` Copilot's judge is the last
-check, and `all` has nothing beyond the denies, so the agent uses `all` only when the request asks for it.
+The tool level is the boundary: `read` runs in the macOS sandbox and denies known remote writes; at `auto` Copilot's
+judge is the last check.
 
 ```
-Agent({subagent_type: "copilot:delegate", description: "GPT review", prompt: "Goal: review `git diff main...` in /repo for correctness bugs. Level: read-shell. Authority: none."})
+Agent({subagent_type: "copilot:delegate", description: "GPT review", prompt: "Goal: review `git diff main...` in /repo for correctness bugs. Level: read. Authority: none."})
 ```
 
 In the default permission mode, add the allow rule `Bash(copilot-delegate:*)` (in `permissions.allow` of your

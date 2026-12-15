@@ -20,6 +20,7 @@ pid, session) and every request to scenario["record"], and answers from the scen
   clear_result, set_mode_result, get_mode
                             the answers of session.permissions.clearResumeEscalation / setMode / getMode (default:
                             success; setMode applies the requested mode; getMode reports the current one)
+  judge                     the assistedApprovalAssessment of tool calls that give none of their own
   turns                     one turn per session.send, in order (the last repeats); `turn` is the single default
   usage                     successive `session.usage.getMetrics` totals (the last repeats; default [0, 1]; an
                             "error" entry fails that call), or "error" for every call
@@ -321,8 +322,9 @@ class Fake:
         if decision == "deny":
             return tcid, None
         on = t.get("assessment_on", "both")
-        hook_a = t.get("assessment") if on in ("hook", "both") else None
-        typed_a = t.get("assessment") if on in ("typed", "both") else None
+        given = t.get("assessment", self.sc.get("judge"))
+        hook_a = given if on in ("hook", "both") else None
+        typed_a = given if on in ("typed", "both") else None
         steps = []
         if decision == "ask":
             steps.append(({"kind": "hook", "toolCallId": tcid, "toolName": name, "toolArgs": args,

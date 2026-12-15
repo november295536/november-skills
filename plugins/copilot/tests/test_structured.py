@@ -1,5 +1,5 @@
-"""Phase 10 offline (AC-A3, AC-B6, AC-B7): the --schema subset and the answer check (lib/structured.py), the
-validation of --schema, --system-file and --instructions-dir, and how a schema failure decides the state."""
+"""Offline (AC-B6): the --schema subset and the answer check (lib/structured.py), the validation of --schema, and how
+a schema failure decides the state."""
 import argparse
 import json
 import os
@@ -94,7 +94,7 @@ class Answers(unittest.TestCase):
 
 
 def args(**kw):
-    ns = argparse.Namespace(**{k: None for k in cd.DEFAULTS}, policy=None)
+    ns = argparse.Namespace(**{k: None for k in cd.DEFAULTS})
     for k, v in kw.items():
         setattr(ns, k, v)
     return ns
@@ -107,8 +107,8 @@ class Options(Env):
             f.write(text)
         return path
 
-    def resolve(self, engine="sdk", **kw):
-        return cd.resolve_options(args(model="m1", cwd=self.tmp, **kw), engine)
+    def resolve(self, **kw):
+        return cd.resolve_options(args(model="m1", cwd=self.tmp, **kw))
 
     def test_schema_is_loaded_and_kept(self):
         path = self.write("s.json", json.dumps(SCHEMA))
@@ -126,91 +126,19 @@ class Options(Env):
             with self.subTest(constant=constant), self.assertRaisesRegex(cd.UsageError, f"{constant} is not JSON"):
                 self.resolve(schema=self.write("c.json", '{"enum": [%s]}' % constant))
 
-    def test_empty_paths_are_usage_errors(self):
-        for kw, message in ((dict(schema=""), "--schema needs a file"),
-                            (dict(system_file=""), "--system-file needs a file"),
-                            (dict(instructions_dirs=[""]), "--instructions-dir needs a directory")):
-            with self.subTest(kw=kw), self.assertRaisesRegex(cd.UsageError, message):
-                self.resolve(**kw)
-
-    def test_instructions_dirs_with_no_instructions_are_refused(self):
-        d = os.path.join(self.tmp, "inst")
-        os.makedirs(d)
-        with self.assertRaisesRegex(cd.UsageError, "--instructions-dir has no effect with --no-instructions"):
-            self.resolve(instructions=False, instructions_dirs=[d])
-        pol = self.write("p.json", json.dumps({"instructions": False}))
-        with self.assertRaisesRegex(cd.UsageError, "has no effect with --no-instructions"):
-            self.resolve(policy=pol, instructions_dirs=[d])
-
-    def test_system_file_text_is_kept_with_its_path(self):
-        path = self.write("sys.md", "Always answer in French.\n")
-        o = self.resolve(system_file=path)
-        self.assertEqual((o["system_file"], o["system_append"]), (os.path.realpath(path), "Always answer in French.\n"))
-        self.assertIsNone(self.resolve()["system_append"])
-        with self.assertRaisesRegex(cd.UsageError, "is empty"):
-            self.resolve(system_file=self.write("empty.md", " \n"))
-        with self.assertRaisesRegex(cd.UsageError, "--system-file: cannot read"):
-            self.resolve(system_file=os.path.join(self.tmp, "missing.md"))
-        with open(os.path.join(self.tmp, "bin.md"), "wb") as f:
-            f.write(b"\xff\xfe\x00")
-        with self.assertRaisesRegex(cd.UsageError, "--system-file: cannot read"):
-            self.resolve(system_file=os.path.join(self.tmp, "bin.md"))
-
-    def test_instructions_dirs_are_real_distinct_directories(self):
-        d = os.path.join(self.tmp, "inst")
-        os.makedirs(d)
-        os.symlink(d, os.path.join(self.tmp, "link"))
-        o = self.resolve(instructions_dirs=[d, os.path.join(self.tmp, "link")])
-        self.assertEqual(o["instructions_dirs"], [os.path.realpath(d)])
-        with self.assertRaisesRegex(cd.UsageError, "--instructions-dir is not a directory"):
-            self.resolve(instructions_dirs=[self.write("f.txt", "x")])
-
-    def test_policy_fields_merge_with_flags(self):
-        a, b = os.path.join(self.tmp, "a"), os.path.join(self.tmp, "b")
-        os.makedirs(a)
-        os.makedirs(b)
-        schema = self.write("s.json", json.dumps({"type": "object"}))
-        pol = self.write("p.json", json.dumps({"schema": schema, "system_file": self.write("x.md", "X"),
-                                               "instructions_dirs": [a]}))
-        o = self.resolve(policy=pol, instructions_dirs=[b], system_file=self.write("y.md", "Y"))
-        self.assertEqual((o["schema"], o["system_append"], o["instructions_dirs"]), ({"type": "object"}, "Y", [a, b]))
-        for field, value in (("schema", {"type": "object"}), ("system_file", 1), ("instructions_dirs", "a")):
-            with self.subTest(field=field), self.assertRaisesRegex(cd.UsageError, f"--policy field {field}"):
-                self.resolve(policy=self.write("bad.json", json.dumps({field: value})))
-
-    def test_the_cli_engine_refuses_them(self):
-        d = os.path.join(self.tmp, "inst")
-        os.makedirs(d)
-        for kw, flag in ((dict(schema=self.write("s.json", "{}")), "--schema"),
-                         (dict(system_file=self.write("x.md", "X")), "--system-file"),
-                         (dict(instructions_dirs=[d]), "--instructions-dir")):
-            with self.subTest(flag=flag), self.assertRaisesRegex(cd.UsageError,
-                                                                 f"^{flag} needs the SDK engine"):
-                self.resolve("cli", **kw)
-        # Given but empty or falsy is still given: refused, never silently dropped (also for a resumed record).
-        for kw, flag in ((dict(schema=""), "--schema"), (dict(system_file=""), "--system-file"),
-                         (dict(instructions_dirs=[""]), "--instructions-dir")):
-            with self.subTest(flag=flag), self.assertRaisesRegex(cd.UsageError, f"^{flag} needs the SDK engine"):
-                self.resolve("cli", **kw)
-        with self.assertRaisesRegex(cd.UsageError, "--schema needs the SDK engine"):
-            cd.check_resumed_options("r1", dict(cd.DEFAULTS, tools="all", schema={}), "cli")
-        self.assertIsNone(self.resolve("cli")["system_append"])  # the same option keys on every engine
+    def test_an_empty_path_is_a_usage_error(self):
+        with self.assertRaisesRegex(cd.UsageError, "--schema needs a file"):
+            self.resolve(schema="")
 
     def test_run_exits_3_before_anything_starts(self):
-        os.environ["COPILOT_DELEGATE_ENGINE"] = "sdk"
         for extra in (["--schema", self.write("bad.json", '{"pattern": "x"}')],
-                      ["--system-file", os.path.join(self.tmp, "missing.md")],
-                      ["--instructions-dir", os.path.join(self.tmp, "missing")]):
+                      ["--schema", os.path.join(self.tmp, "missing.json")]):
             with self.subTest(extra=extra):
                 code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
                                      *extra)
                 self.assertEqual((code, out["kind"]), (3, "usage"), out)
         self.assertFalse(os.path.exists(cd.runs_dir()) and os.listdir(cd.runs_dir()))
 
-    def test_older_records_read_the_new_options_as_unset(self):
-        opts, _ = cd.resumed_level("r1", {"tools": "all", "model": "m1"}, None)
-        self.assertEqual({k: opts[k] for k in ("schema", "system_file", "system_append", "instructions_dirs")},
-                         {"schema": None, "system_file": None, "system_append": None, "instructions_dirs": []})
 
 
 def event(type_, data=None, **extra):
@@ -226,7 +154,7 @@ class States(unittest.TestCase):
                         event("tool.execution_complete", {"toolCallId": f"t{i}", "success": True})]
             evs.append(event("assistant.message", {"content": text}))
         evs.append(event("session.idle"))
-        return se.analyse_sdk(evs, "all")
+        return se.analyse_sdk(evs)
 
     def test_the_final_message_is_the_last_answer_message(self):
         a = self.analysed("thinking", '{"a": 1}')

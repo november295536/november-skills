@@ -79,29 +79,24 @@ class ReadPaths(Base):
 
 class Builder(Base):
     def test_read_config_every_flag_explicit(self):
-        cfg = sc.read_config(cwd="/c", add_dirs=["/a", "/c"], readonly=["/r"], readwrite=["/t"], denied=["/d"])
+        cfg = sc.read_config(cwd="/c", add_dirs=["/a", "/c"], readonly=["/r"], readwrite=["/t"])
         self.assertEqual({k: cfg[k] for k in ("enabled", "allowBypass", "allowDevToolAccess",
                                               "addCurrentWorkingDirectory", "allowTempStorage")},
                          {"enabled": True, "allowBypass": False, "allowDevToolAccess": False,
                           "addCurrentWorkingDirectory": False, "allowTempStorage": False})
         fs = cfg["userPolicy"]["filesystem"]
         self.assertEqual((fs["readonlyPaths"], fs["readwritePaths"], fs["deniedPaths"]),
-                         (["/c", "/a", "/r"], ["/t"], ["/d"]))
+                         (["/c", "/a", "/r"], ["/t"], []))
         self.assertEqual(cfg["userPolicy"]["network"], {"allowOutbound": True})
         self.assertNotIn("allowedHosts", cfg["userPolicy"]["network"])
 
     def test_seatbelt_only_on_darwin(self):
         for platform, present in (("darwin", True), ("linux", False)):
             with mock.patch.object(sc.sys, "platform", platform):
-                cfg = sc.read_config(cwd="/c", add_dirs=[], readonly=[], readwrite=[], denied=[])
+                cfg = sc.read_config(cwd="/c", add_dirs=[], readonly=[], readwrite=[])
             self.assertEqual("seatbelt" in cfg["userPolicy"], present, platform)
         self.assertTrue(sc.platform_supported("darwin"))
         self.assertFalse(sc.platform_supported("linux"))
-
-    def test_opt_in_config(self):
-        self.assertEqual(sc.opt_in_config(["/d"]), {"enabled": True, "allowBypass": False,
-                                                    "allowDevToolAccess": False,
-                                                    "userPolicy": {"filesystem": {"deniedPaths": ["/d"]}}})
 
 
 class HostSupport(unittest.TestCase):
@@ -114,28 +109,26 @@ class HostSupport(unittest.TestCase):
                                                     if flags.get(c["name"], True) is not None]}
 
     def test_the_recorded_macos_answer_passes(self):
-        sc.check_host_support(self.MAC, False)
-        sc.check_host_support(self.MAC, True)
+        sc.check_host_support(self.MAC)
 
     def test_refusals(self):
-        for answer, deny in (({"supported": False, "capabilities": []}, False), (None, False), ({}, False),
-                             (self.caps(shell=False), False), (self.caps(network=False), False),
-                             (self.caps(denied_paths=False), True), (self.caps(shell="yes"), False)):
-            with self.assertRaises(sc.Unsupported, msg=(answer, deny)):
-                sc.check_host_support(answer, deny)
-        sc.check_host_support(self.caps(denied_paths=False, network_filtering=False), False)
+        for answer in ({"supported": False, "capabilities": []}, None, {}, self.caps(shell=False),
+                       self.caps(network=False), self.caps(shell="yes")):
+            with self.assertRaises(sc.Unsupported, msg=answer):
+                sc.check_host_support(answer)
+        sc.check_host_support(self.caps(denied_paths=False, network_filtering=False))
 
     def test_absent_required_capability(self):
         with self.assertRaises(sc.Unsupported):
-            sc.check_host_support(self.caps(shell=None), False)
+            sc.check_host_support(self.caps(shell=None))
         with mock.patch.object(sc, "ABSENT_CAPABILITY_REFUSES", False):
-            sc.check_host_support(self.caps(shell=None), False)
-        sc.check_host_support(self.caps(denied_paths=None), False)  # not required without --deny-path
+            sc.check_host_support(self.caps(shell=None))
+        sc.check_host_support(self.caps(denied_paths=None))
 
     def test_unknown_names_are_ignored(self):
         answer = self.caps()
         answer["capabilities"].append({"name": "future", "supported": False})
-        sc.check_host_support(answer, True)
+        sc.check_host_support(answer)
 
 
 class GitGrants(Base):

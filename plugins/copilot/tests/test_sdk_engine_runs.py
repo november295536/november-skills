@@ -131,26 +131,24 @@ class SessionOptions(SdkEnv):
         tmpdir = tempfile.mkdtemp(dir=self.tmp)
         home = os.path.join(self.tmp, f"home-{level}")
         os.makedirs(home, exist_ok=True)
-        return {"runtime": self.runtime, "env": cd.build_runtime_env([], home, tmpdir), "home": home,
+        return {"runtime": self.runtime, "env": cd.build_runtime_env(home, tmpdir), "home": home,
                 "cwd": tmpdir, "pid_file": os.path.join(tmpdir, "runtime.pid"),
                 "stderr_log": os.path.join(tmpdir, "stderr.log"), "session_id": str(uuid.uuid4()), "level": level,
-                "model": "m1", "effort": None, "long_context": False, "subagents": True, "allow_shell": [],
-                "add_dirs": [], "instructions": True, "disabled_servers": [], "sandbox": None}
+                "model": "m1", "effort": None, "subagents": True, "add_dirs": [], "disabled_servers": [],
+                "sandbox": None}
 
     def test_mode_and_result_at_each_level(self):
-        for level, mode in (("read", "manual"), ("auto", "assisted"), ("all", "manual")):
+        for level, mode in (("read", "manual"), ("auto", "assisted")):
             out = probe("options", {"req": self.request(level)})
             self.assertEqual(out, {"mode": mode, "success": True}, level)
         modes = [e["params"]["permissions"]["mode"] for e in self.runtime_calls()
                  if e.get("method") == "session.create"]
-        self.assertEqual(modes, ["manual", "assisted", "manual"])
+        self.assertEqual(modes, ["manual", "assisted"])
 
     def test_a_mode_the_runtime_did_not_apply_fails_the_run(self):
         self.install_engine()
         self.save_scenario(mode_result={"success": False, "mode": "manual", "reason": "managed_policy"})
-        code, s = self.cli("run", "--engine", "sdk", "--model", "m1", "--tools", "all", "--prompt-file",
-                           self.brief(), "--cwd", self.tmp, "--wait", "180")
-        self.quiet(s)
+        code, s = self.run_and_wait("--tools", "read")
         self.assertEqual((code, s["failure_reason"], s["premium_requests"]), (cd.EXIT_RUN_FAILED, "engine_mismatch",
                                                                             0), s)
         self.assertNotIn("session.send", self.methods())

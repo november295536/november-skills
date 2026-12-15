@@ -1,11 +1,8 @@
 """The control channel's protocol (lib/control.py) and the `send` / `interrupt` commands' checks, without a live run:
 receipts, request ids, the close sequence and the receipt re-check after `closed` (R5-13)."""
 from helpers import Env, cd  # noqa: F401 (first: offline guard)
+from sdk_helpers import SdkEnv
 
-import contextlib
-import io
-import json
-import lzma
 import os
 import shutil
 import tempfile
@@ -115,14 +112,15 @@ class Protocol(unittest.TestCase):
         self.assertEqual(written, [])
 
 
-class Commands(Env):
+class Commands(SdkEnv):
+    def setUp(self):
+        super().setUp()
+        self.install_engine()
+
     def ended_run(self):
-        """An ended run, marked as an SDK-engine run (the commands only read run.json and the control dir)."""
+        """An ended run against the fake runtime."""
         code, out = self.run_and_wait()
         self.assertEqual(code, 0, out)
-        meta = self.meta(out)
-        meta["engine"] = "sdk"
-        cd.write_json_atomic(os.path.join(out["run_dir"], "run.json"), meta)
         return out["run_id"], out["run_dir"]
 
     def send(self, run_id, *extra, text="Steer."):
@@ -195,29 +193,24 @@ class Commands(Env):
                      ["send", "nonsense", "--prompt-file", self.brief()]):
             code, res = self.cli(*argv)
             self.assertEqual((code, res["kind"]), (3, "usage"), (argv, res))
-        # An explicit empty --prompt-file is refused for itself, on a run whose engine has a control channel.
-        sdk_rid, _ = self.ended_run()
-        for argv in (["send", sdk_rid, "--prompt-file", ""], ["interrupt", sdk_rid, "--prompt-file", ""]):
+        # An explicit empty --prompt-file is refused for itself.
+        for argv in (["send", rid, "--prompt-file", ""], ["interrupt", rid, "--prompt-file", ""]):
             code, res = self.cli(*argv)
             self.assertEqual((code, res["kind"]), (3, "usage"), (argv, res))
             self.assertIn("prompt-file", res["error"], (argv, res))
-        # A CLI-engine run has no control channel.
-        code, res = self.send(rid)
-        self.assertEqual((code, res["kind"]), (3, "usage"), res)
-        self.assertIn("CLI engine", res["error"])
         code, res = self.cli("interrupt", rid)
         self.assertEqual((code, res["kind"]), (3, "usage"), res)
-        self.assertFalse(os.path.exists(os.path.join(out["run_dir"], "control")))
         code, res = self.send(rid, "--request-id", "A-z_0.9" + "x" * 57)
         self.assertEqual(code, 3)
-        self.assertIn("CLI engine", res["error"])  # a 64-character id is valid
+        self.assertIn("not active", res["error"])  # a 64-character id is valid
 
     def test_an_ended_run_refuses_new_requests_and_returns_stored_replies(self):
         rid, rdir = self.ended_run()
+        before = sorted(os.walk(os.path.join(rdir, "control")))
         code, res = self.send(rid, "--request-id", "s1")
         self.assertEqual((code, res["kind"]), (3, "usage"), res)
         self.assertIn("not active", res["error"])
-        self.assertFalse(os.path.exists(os.path.join(rdir, "control")))  # nothing written for an ended run
+        self.assertEqual(sorted(os.walk(os.path.join(rdir, "control"))), before)  # nothing written for an ended run
         req = {"type": "send", "mode": "immediate", "prompt": "Steer."}
         control.prepare(rdir)
         control.write_atomic(control.receipt_path(rdir, "s1"), {"request_hash": control.request_hash(req), "reply": {
@@ -253,79 +246,6 @@ class Commands(Env):
         code, res = self.send(rid, "--request-id", "s1")
         self.assertEqual((code, res["kind"], res["reason"]), (1, "internal", "error"), res)
         self.assertIn("TimeoutError: no answer", res["error"])
-
-
-class Show(Env):
-    """`show` and `models --picks` print files a caller could otherwise only read outside its working directory."""
-
-    def raw(self, *argv):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            code = cd.main(list(argv))
-        return code, out.getvalue()
-
-    def test_answer_and_diff(self):
-        r = self.repo()
-        os.environ.update(FAKE_MODE="edit,replay", FAKE_EDIT="a.txt")
-        _, s = self.run_and_wait(cwd=r)
-        with open(s["answer_file"]) as f:
-            answer = f.read()
-        self.assertTrue(answer)
-        self.assertEqual(self.raw("show", s["run_id"], "answer"), (cd.EXIT_OK, answer))
-        code, diff = self.raw("show", s["run_id"], "diff")
-        self.assertEqual(code, cd.EXIT_OK)
-        self.assertIn("a.txt", diff)
-
-    def test_a_missing_patch_or_run_is_a_usage_error(self):
-        os.environ.update(FAKE_MODE="replay")
-        _, s = self.run_and_wait(cwd=self.repo())
-        code, out = self.raw("show", s["run_id"], "diff")
-        self.assertEqual((code, json.loads(out)["kind"]), (cd.EXIT_USAGE, "usage"))
-        self.assertIn("no patch", json.loads(out)["error"])
-        code, out = self.raw("show", "20990101-000000-abcdef", "answer")
-        self.assertEqual(code, cd.EXIT_USAGE)
-        self.assertIn("unknown run", json.loads(out)["error"])
-
-    def test_a_compressed_answer(self):
-        _, s = self.run_and_wait()
-        with open(s["answer_file"], "rb") as f:
-            answer = f.read()
-        with lzma.open(s["answer_file"] + ".xz", "wb") as f:
-            f.write(answer)
-        os.unlink(s["answer_file"])
-        self.assertEqual(self.raw("show", s["run_id"], "answer"), (cd.EXIT_OK, answer.decode()))
-
-    def test_a_session_turn(self):
-        code, out = self.cli("run", "--model", "m1", "--session", "s1", "--cwd", self.tmp, "--prompt-file",
-                             self.brief(), "--wait", "30")
-        out = self.quiet(out)
-        self.assertEqual(out["state"], "done")
-        with open(out["answer_file"]) as f:
-            self.assertEqual(self.raw("show", out["run_id"], "answer"), (cd.EXIT_OK, f.read()))
-
-    def test_max_bytes(self):
-        _, s = self.run_and_wait()
-        with open(s["answer_file"]) as f:
-            answer = f.read()
-        self.assertGreater(len(answer.encode()), 5)
-        code, out = self.raw("show", s["run_id"], "answer", "--max-bytes", "3")
-        head, size = answer.encode()[:3].decode(), len(answer.encode())
-        self.assertNotIn("\n", head)
-        self.assertEqual((code, out), (cd.EXIT_OK, f"{head}\n[truncated: showing 3 of {size} bytes]\n"))
-        self.assertEqual(self.raw("show", s["run_id"], "answer", "--max-bytes", "-1")[0], cd.EXIT_USAGE)
-
-    def test_model_picks(self):
-        home = os.path.join(self.tmp, "home")
-        os.environ["HOME"] = home
-        bundled = os.path.join(cd.engine_setup.PLUGIN, "skills", "delegate", "models.example.md")
-        code, out = self.raw("models", "--picks")
-        with open(bundled) as f:
-            self.assertEqual((code, out), (cd.EXIT_OK, f"<!-- source: {bundled} -->\n{f.read()}"))
-        own = os.path.join(home, ".config", "copilot-delegate", "models.md")
-        os.makedirs(os.path.dirname(own))
-        with open(own, "w") as f:
-            f.write("# mine\n")
-        self.assertEqual(self.raw("models", "--picks"), (cd.EXIT_OK, f"<!-- source: {own} -->\n# mine\n"))
 
 
 if __name__ == "__main__":

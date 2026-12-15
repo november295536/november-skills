@@ -103,8 +103,8 @@ def check_account(auth, expected):
                    f"{expected['login']} on {expected['host']}")
     else:
         return got
-    raise GateFailed("account_mismatch", f"{problem}; run `copilot login` as the expected account or change it with "
-                                         "`copilot-delegate doctor --set-account LOGIN`")
+    raise GateFailed("account_mismatch", f"{problem}; run `copilot login` as the expected account or change "
+                                         "`account` in the copilot-delegate config")
 
 
 def model_entry(m):
@@ -231,7 +231,7 @@ async def operate(command, req):
 
 # --- runs (plan §3 Run lifecycle) -------------------------------------------------------------------------------
 
-MODES = {"read": "manual", "auto": "assisted", "all": "manual"}
+MODES = {"read": "manual", "auto": "assisted"}
 GATE_TIMEOUT = 60
 SAMPLE_TIMEOUT = 10
 ABORT_TIMEOUT = 5
@@ -258,27 +258,16 @@ def session_options(req, on_request, on_pre_tool_use, resume=False, on_user_inpu
     inference = {}
     if req.get("effort"):
         inference["reasoning_effort"] = req["effort"]
-    if req.get("long_context"):
-        inference["context_tier"] = "long_context"
     opts = {"model": req["model"], "working_directory": req["cwd"], "permissions": permissions,
             "hooks": {"handlers": {"on_pre_tool_use": on_pre_tool_use}, "enable_repository_hooks": False,
                       "enable_host_hooks": False},
-            "tools": policy_mod.tools_option(level, req["subagents"], req["allow_shell"], req.get("ask", False)),
+            "tools": policy_mod.tools_option(level, req["subagents"], req.get("ask", False)),
             "filesystem": {"additional_directories": list(req["add_dirs"])},
             "git": {"coauthor_enabled": False}, "mcp": {"disabled_servers": list(req["disabled_servers"])},
             "skills": {"enabled": False}, "extensions": {"enabled": False}, "enable_config_discovery": False,
             "events": {"streaming": True}}
     if inference:
         opts["inference"] = inference
-    instructions = {}
-    if not req.get("instructions", True):
-        instructions["skip_custom_instructions"] = True
-    if req.get("instructions_dirs"):
-        instructions["directories"] = list(req["instructions_dirs"])
-    if instructions:
-        opts["instructions"] = instructions
-    if req.get("system_append"):
-        opts["system_message"] = {"mode": "append", "content": req["system_append"]}
     if req.get("ask"):
         opts["interaction"] = {"on_user_input_request": on_user_input}
     return opts
@@ -626,13 +615,12 @@ async def run_session(client, req, started, rec, state, host):
         answer = await asyncio.wait_for(client.rpc.sandbox.get_host_support(), gt)
         state["host_support"] = answer.to_dict()
         try:
-            sandbox_config.check_host_support(state["host_support"], req.get("deny_paths"))
+            sandbox_config.check_host_support(state["host_support"])
         except sandbox_config.Unsupported as e:
             raise GateFailed("sandbox_unsupported", str(e)) from None
     waiting = state["waiting"] = Waiting(req.get("run_dir"), rec)
     pol = policy_mod.Policy(req["level"], cwd=req["cwd"], home=req["env"]["HOME"], path=req["env"]["PATH"],
-                            roots=req["roots"], allow_shell=req["allow_shell"], deny_shell=req["deny_shell"],
-                            subagents=req["subagents"], ask=bool(req.get("ask")), sandbox=bool(req.get("sandbox")),
+                            roots=req["roots"], subagents=req["subagents"], ask=bool(req.get("ask")),
                             approval_timeout=req.get("approval_timeout", 600), ask_timeout=req.get("ask_timeout", 300),
                             run_deadline=req["deadline"], on_decision=record_decision(rec),
                             on_waiting=waiting.publish, on_approval=waiting.on_approval,
@@ -691,7 +679,7 @@ async def converse(ctl, session, rec, stage, req, host):
     """The run's turns after the first send, until the run-end rule holds: the session is idle, every message sent
     is confirmed and the FIFO is empty; then the next enqueued message, else the follow-up when one is wanted, else
     the end. An interrupt without a message ends it at once."""
-    followed = not req.get("followup")
+    followed = False
     while True:
         stage[0] = "turn"
         await ctl.settled()
@@ -980,7 +968,7 @@ def mode_value(mode):
 
 
 def check_mode(level, got, success, warnings):
-    """The mode the runtime applied (plan §1 Migration): `read` and `all` need manual; at `auto`, allow-all fails
+    """The mode the runtime applied: `read` needs manual; at `auto`, allow-all fails
     the run and any other mode than assisted only warns (every call then goes to the caller)."""
     want = MODES[level]
     if level == "auto":

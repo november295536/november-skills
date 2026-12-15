@@ -15,7 +15,7 @@ Agent({
   subagent_type: "copilot:delegate",
   description: "3-vendor review of the branch",
   prompt: "Goal: review `git diff main...` in /repo for correctness bugs. Deliverable: one merged list, most severe
-           first, file:line + fix. Models: one per family. Level: read-shell. Authority: none beyond reading."
+           first, file:line + fix. Models: one per family. Level: read. Authority: none beyond reading."
 })
 ```
 
@@ -26,8 +26,7 @@ The agent sees only your prompt. State:
 - **Goal** and **inputs**: paths, diff range, files to read.
 - **Deliverable**: the shape of the result (a findings list, an answer, a patch).
 - **cwd**: the directory to work in (default: the current one).
-- **Level**: `read-shell` (review, research, diagnosis; writes nothing) or `auto` (implementation). `all` only if
-  you mean it.
+- **Level**: `read` (review, research, diagnosis; writes nothing) or `auto` (implementation).
 - **Authority**: the outward actions the agent may take, explicitly: push, PR or comment, publish, deploy, cloud
   changes, applying a patch. The agent performs a granted one itself after verifying; Copilot never does. Anything
   not granted is denied, and the report lists every denial.

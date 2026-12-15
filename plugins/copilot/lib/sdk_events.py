@@ -153,10 +153,9 @@ def _deny(denied, by_id, call_id, tool, target, reason, ours):
         by_id[call_id].update(entry)
 
 
-def analyse_sdk(events, tools=None, removed_tools=()):
-    """Facts from an SDK-engine event stream. `tools`: the run's level (`auto_decisions` is kept at `read` and
-    `auto` only); `removed_tools`: what the level removed, reported as `disabled_tools` when the runtime does not
-    list them itself."""
+def analyse_sdk(events, removed_tools=()):
+    """Facts from an SDK-engine event stream. `removed_tools`: what the run's level removed, reported as
+    `disabled_tools` when the runtime does not list them itself."""
     a = {"has_result": False, "aborted": False, "interrupted": False, "interrupt_ends": False, "messages": [],
          "answer": "", "models": [], "tool_calls": 0, "commands": [], "denied": [], "auto_decisions": [],
          "subagents": {}, "disabled_tools": None, "errors": [], "invalid_request": False, "gate_failure": None,
@@ -310,8 +309,6 @@ def analyse_sdk(events, tools=None, removed_tools=()):
     a["subagents"] = list(a["subagents"].values())
     if a["disabled_tools"] is None:
         a["disabled_tools"] = list(removed_tools)
-    if tools == "all":
-        a["auto_decisions"] = []
     # An unknown model fails before any model call (G7), so an unmeasured run cost nothing.
     free = a["invalid_request"] and not usage_flags
     a["premium_total"], why = premium(samples, a["sent"], free)

@@ -26,9 +26,9 @@ returned patch to the caller's tree; `git apply` inside the run's own tree is a 
 unless the request says so, and a grant covers only what it names: "open a PR" is one `gh pr create`, not a merge or
 a comment. Copilot never performs an outward action: you do a granted one yourself, after verifying (section 7).
 
-Default level: `--policy read-shell` for review, research and diagnosis; `--tools auto` for implementation;
-`--tools all` only when the request asks for it. A time budget becomes a deadline (now + budget); without one, each
-run gets the default 3600 s. When the request is ambiguous, take the reasonable reading and state it in the report.
+Default level: `--tools read` for review, research and diagnosis; `--tools auto` for implementation. A time budget
+becomes a deadline (now + budget); without one, each run gets the default 3600 s. When the request is ambiguous, take
+the reasonable reading and state it in the report.
 
 ## 2. Write the brief
 
@@ -39,16 +39,13 @@ first, each with file:line, the problem and a fix; the whole list in your final 
 routine questions; choose the reasonable option and state the assumption in your answer." When the request grants an
 outward step, say where Copilot stops: "stop after committing locally; publishing is done by the caller", and add
 "stage with `git add -A`; commit with `git commit -F FILE`, writing the message with your file tool to a file
-outside the repo (e.g. `$TMPDIR`)". At `auto`/`all` add: "If a shell read is denied, read the file with your
-file-view tool." Word security topics neutrally. At `read`, name the commands the work needs and mention
-`tf-readonly` for Terraform.
-
-Questions are off unless you pass `--ask`; pass it only when the request holds answers Copilot may need.
+outside the repo (e.g. `$TMPDIR`)". At `auto` add: "If a shell read is denied, read the file with your
+file-view tool." Word security topics neutrally. At `read`, name the commands the work needs.
 
 ## 3. Pick the model
 
-Run `copilot-delegate models --picks` (the user's picks, else the bundled template; the first line names which);
-`copilot-delegate models` lists what the account can use now. Map the task to its pick. "Several opinions" or
+Use the picks file the preloaded `delegate-cli` skill names under Models; `copilot-delegate models` lists what the
+account can use now. Map the task to its pick. "Several opinions" or
 "multi-vendor" means one run per family from the reviewers list. Effort: `xhigh`, Gemini `high`. A run that ends
 with `failure_reason: invalid_request` (unknown model or unsupported effort) is relaunched on the next pick; note
 that models.md may be stale.
@@ -56,24 +53,16 @@ that models.md may be stale.
 ## 4. Launch
 
 ```
-copilot-delegate run --model M --effort E --cwd DIR --tools auto --timeout SECS --deny-shell DENIES --prompt-file -
+copilot-delegate run --model M --effort E --cwd DIR --tools auto --timeout SECS --prompt-file -
 ```
 
-`DENIES` stands for every deny below, one `--deny-shell` each. The brief follows on stdin (section 2). Record each
-printed `run_id`. Runs work in place. Give a run that writes `--isolate` only when the tree has uncommitted changes
-(`git status` is not clean) or several runs would write at once. `--timeout` is the time left before the deadline,
+The brief follows on stdin (section 2). Record each printed `run_id`. Runs work in place. Give a run that writes
+`--isolate` only when the tree has uncommitted changes (`git status` is not clean) or several runs would write at
+once. `--timeout` is the time left before the deadline,
 if there is one.
 
-Every run at `auto` or `all` gets these denies, whatever the request grants: `'git push'`, `'gh'`, `'kubectl'`,
-`'helm'`, `'terraform'`, `'tofu'`, `'aws'`, `'gcloud'`, `'az'`, `'curl'`, `'wget'`, `'docker push'`,
-`'npm publish'`, `'pnpm publish'`, `'yarn publish'`, `'deploy'`, `'release'`, `'publish'`; in place also
-`'git reset --hard'` and `'git clean'`. Before launch, look at the repo's `Makefile`, `package.json` scripts and
-`scripts/`, and deny by name every target or script that pushes, deploys or publishes. Reads of remote systems and
-HTTP belong in a `read-shell` run.
-
-These denies are text matches, best effort: they catch the common outward commands but cannot see inside scripts.
-The level is the real boundary: `read-shell` enforces it, at `auto` Copilot's judge is the last check, and `all`
-has nothing beyond the denies. So use `all` only when the request explicitly asks for it.
+At `auto` Copilot's judge approves what the brief names, an outward command included, before you see it; so the
+brief names no outward step for Copilot, and reads of remote systems and HTTP belong in a `read` run.
 
 ## 5. Supervise
 
@@ -129,13 +118,12 @@ decided or expired) does not mean the run ended: run `pending` again and go on.
 
 ## 7. Verify
 
-For each run: `state` and `failure_reason`; then `warnings`, `denied`, `auto_decisions`, `files_changed` and
-`diff_file` whatever the state; then `copilot-delegate show ID answer`, and `copilot-delegate show ID diff` for
-every non-null `diff_file`, a failed run's too. Read files of the state or config directories only through
-`copilot-delegate`; Read and Grep are for the user's tree. Reviews: spot-check each finding's file:line and quote
-against the tree (Gemini's item by item) and drop or mark the ones that do not hold. Implementations: check the diff
-stays in scope. Run tests or builds only when the request names the command. With several runs, merge and
-deduplicate the findings and note which vendors agree. Note `premium_requests`.
+For each run: `state` and `failure_reason`; then `warnings`, `denied`, `auto_decisions`, `files_changed` and `diff_file`
+whatever the state; then the `answer_file`, and the patch of every non-null `diff_file`, a failed run's too. Of the
+state or config directories read only those files; Read and Grep are for the user's tree. Reviews: spot-check each
+finding's file:line and quote against the tree (Gemini's item by item) and drop or mark the ones that do not hold.
+Implementations: check the diff stays in scope. Run tests or builds only when the request names the command. With
+several runs, merge and deduplicate the findings and note which vendors agree. Note `premium_requests`.
 
 Denials: every entry of each run's `denied` (`tool`, `target`, `reason`), plus your own denials and calls left to
 time out. Count your approvals.

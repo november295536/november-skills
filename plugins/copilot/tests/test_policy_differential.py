@@ -328,7 +328,7 @@ def run_one(command, exit_code, template, stubs, log_parent):
     os.makedirs(logdir)
     try:
         text = command.replace("@STUB@", stubs).replace("@TREE@", tree)
-        pol = P.Policy("read", cwd=work, home=home, path=stubs, allow_shell=["x"])
+        pol = P.Policy("read", cwd=work, home=home, path=stubs)
         p = pol.parse(text)
         if not p.decidable:
             return "undecidable", p.undecidable
@@ -559,7 +559,7 @@ def fixture_commands():
         "diff --to-file=/x a.txt", "git blame --contents /x a.txt", "git -C/etc log", "terraform -chdir=/outside show",
         "gh api /repos/o/r", "aws logs filter-log-events --log-group-name /aws/lambda/x", "rg '/api/v1'",
         "aws logs start-query", "kubectl rollout status d", "kubectl rollout restart d", "cat a\n", "cat a;",
-        "tf-readonly fmt sub < ~/.aws/credentials", "mytool run < i1", "aws s3 cp s3://b/k -", "aws s3 cp f s3://b/k",
+        "mytool fmt sub < ~/.aws/credentials", "mytool run < i1", "aws s3 cp s3://b/k -", "aws s3 cp f s3://b/k",
         'rg "aws s3 cp"', 'echo "2">/dev/null', "echo 2&>o1", "git log HEAD~1", "git diff HEAD^",
         "git log main~2..HEAD", 'rg "foo\\("', "cd sub && cat x", "cd sub; cat ../x", "cd /outside && cat x",
         "cd sub && git -C .. log", "cd a && cd b && cat x", "cd link && cd .. && cat ../x", "cd link/.. && cat x",
@@ -567,7 +567,7 @@ def fixture_commands():
         "grep -r SECRET sub", "grep -R SECRET sub", "rg -L SECRET sub", "diff -r a b", "diff d1 d2",
         "diff a.txt b.txt", "cd link/../.. && ls", "cd link && cd ../.. && rg x", "ls; cd sub && cat x",
         "cd sub && ./cat x", "sub/cat x", "cd sub && true; echo ok > report", "pwd; cat README",
-        "jq -L x .", "jq --rawfile v ~/.aws/x .", "terraform show ../outside.tfstate", "tf-readonly fmt /outside",
+        "jq -L x .", "jq --rawfile v ~/.aws/x .", "terraform show ../outside.tfstate", "mytool fmt /outside",
         "git -C sub log < ../i1", "git -C @TREE@/work log < in_root_rel", "git -C @TREE@/other log < in_root_rel", "cat 0<<<word", "gh pr new",
         "gh secret remove x", "gh pr ls", "python3 -m copilot_delegate approve a1", "[ -f x ]", "test -d sub",
         "sort -rn a.txt | uniq -c | head -5", "cd sub && cat x | wc -l && cat ../x", "cd sub && true; ls",

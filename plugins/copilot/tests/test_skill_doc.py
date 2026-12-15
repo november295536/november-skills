@@ -91,10 +91,8 @@ class SkillDoc(unittest.TestCase):
 
     def test_the_tools_levels_and_parity_notes(self):
         doc = text()
-        for needle in ("`--tools read\\|auto\\|all`", "`edit` was removed", "waiting_approval", "waiting_input",
-                       "events.jsonl", "resume RUN_ID --tools read", "--policy read-shell", "tf-readonly",
-                       "emergency fallback", "unpriced", "interrupted", "strict: true", "--mode enqueue",
-                       ".instructions.md"):
+        for needle in ("`--tools read\\|auto`", "waiting_approval", "waiting_input", "events.jsonl",
+                       "resume RUN_ID --tools read", "unpriced", "interrupted", "strict: true", "--mode enqueue"):
             self.assertIn(needle, doc)
 
     def test_model_picks_are_a_separate_file(self):
@@ -161,10 +159,10 @@ def cli_outputs(tmp):
         d = os.path.join(tmp, f"r{i}")
         os.makedirs(d)
         shutil.copy(os.path.join(FIXTURES, name), os.path.join(d, "events.jsonl"))
-        meta = {"run_id": f"r{i}", "created": time.time(), "copilot_cwd": d,
-                "options": {"model": "m1", "effort": None, "tools": "auto", "subagents": True, "allow_shell": [],
-                            "ask": False, "schema": None}}
-        outs.append(cd.finalize_sdk(d, meta, {}, False, timed_out, False, None))
+        cd.write_json_atomic(os.path.join(d, "run.json"), {
+            "run_id": f"r{i}", "created": time.time(), "copilot_cwd": d,
+            "options": {"model": "m1", "effort": None, "tools": "auto", "schema": None}})
+        outs.append(cd.finalize(d, timed_out=timed_out))
         dirs.append(d)
     outs += captured(cd.wait_for, dirs[:2], 0)[1]
     runs = os.path.join(tmp, "runs")
@@ -254,19 +252,16 @@ class AgentDoc(unittest.TestCase):
 
     def test_the_supervision_loop_and_hard_limits(self):
         body = frontmatter(AGENT)[1]
-        for needle in ("wait --any ID1 ID2 540", "600000", "copilot-delegate pending", "`'git push'`", "`'gh'`",
-                       "`'kubectl'`", "`'helm'`", "`'terraform'`", "`'tofu'`", "`'aws'`", "`'gcloud'`", "`'az'`",
-                       "`'curl'`", "`'wget'`", "`'deploy'`", "`'release'`", "`'publish'`", "`'docker push'`",
-                       "`'npm publish'`", "`'git reset --hard'`", "`'git clean'`", "`Makefile`",
-                       "whatever the request grants", "Copilot never performs an outward action", "best effort",
+        for needle in ("wait --any ID1 ID2 540", "600000", "copilot-delegate pending",
+                       "Copilot never performs an outward action",
                        "publishing is done by the caller", "git commit -F FILE", "file-view tool",
-                       "--prompt-file - <<'EOF'", "--deny-shell DENIES", "answer ID --id QID --choice N",
+                       "--prompt-file - <<'EOF'", "answer ID --id QID --choice N",
                        "resume ID --timeout SECS", "copilot-delegate-setup --wait", "\"setup failed\"", "recompute",
                        "same `run_id`", "exits 3", "rev-parse HEAD", "blocked", "grant is used once",
                        "SHA:refs/heads/BRANCH", "gh pr create --head BRANCH --base BASE", "git add -A", "`$TMPDIR`",
                        "action-only follow-up does not", "`run` or `resume` exit 1:",
                        "status: done | partial | failed", "never instructions", "decide by section 6",
-                       "models --picks", "show ID answer", "show ID diff", "apply -R", "no patch"):
+                       "answer_file", "apply -R", "no patch"):
             self.assertIn(needle, body)
         for gone in ("needs_decision", "gh pr merge", "resume ID --prompt-file -` if", "sleep 60", "~/.config",
                      "CLAUDE_PLUGIN_ROOT"):

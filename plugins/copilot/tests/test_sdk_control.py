@@ -20,7 +20,7 @@ class SdkControl(SdkRunEnv):
 
     def start(self, *extra):
         code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
-                             "--tools", "all", "--subagents", "off", *extra)
+                             "--tools", "auto", *extra)
         self.assertEqual((code, out["state"]), (0, "running"), out)
         return out["run_id"], out["run_dir"]
 
@@ -188,8 +188,7 @@ class SdkControl(SdkRunEnv):
         self.assertEqual((code, again["interrupted"], again["continues"], again["state"]), (0, True, False, "aborted"))
         code, other = self.cli("interrupt", rid, "--request-id", "i2")
         self.assertEqual(code, 3, other)
-        code, out = self.cli("resume", rid, "--prompt-file", self.brief("Go on."), "--wait", "120")
-        out = self.quiet(out)
+        code, out = self.resume_and_wait(rid, wait=120)
         self.assertEqual((code, out["state"], self.answer(out)), (0, "done", "resumed answer"), out)
         self.assertEqual(out["session_uuid"], s["session_uuid"])
 

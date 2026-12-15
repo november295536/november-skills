@@ -2,7 +2,6 @@
 salted hashes of known personal strings, so the test does not publish the list it enforces. Scans the repository
 (tracked and untracked, unignored files) when the plugin sits in one, else the plugin directory."""
 import hashlib
-import json
 import lzma
 import os
 import re
@@ -96,16 +95,12 @@ class NoPersonalData(unittest.TestCase):
                or ("/docs/" in "/" + n and n.endswith(".json"))]
         self.assertEqual(bad, [])
 
-    def test_policies_and_skill_cite_no_local_paths(self):
-        with open(os.path.join(PLUGIN, "policies", "read-shell.json")) as f:
-            self.assertNotIn("add_dirs", json.load(f))
+    def test_docs_cite_no_local_paths(self):
         docs = [("skills", "delegate-cli", "SKILL.md"), ("skills", "delegate", "SKILL.md"), ("agents", "delegate.md")]
         for doc in docs:
             with open(os.path.join(PLUGIN, *doc)) as f:
                 text = f.read()
-            self.assertNotRegex(text, r"~/\.claude/skills|~/\.local/bin|/policies/[a-z-]+\.json")
-            if doc == docs[0]:
-                self.assertIn("--policy read-shell", text)
+            self.assertNotRegex(text, r"~/\.claude/skills|~/\.local/bin")
 
     def test_the_patterns_work(self):
         # Built from pieces, so this file does not trip its own scan.

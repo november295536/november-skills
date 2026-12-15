@@ -54,9 +54,8 @@ out["raw_tap"] = {"handle_notification": callable(getattr(CopilotClient, "_handl
 # session_options against both signatures (plan §3).
 sys.path.insert(0, sys.argv[2])
 import sdk_engine
-req = {"level": "read", "model": "m", "cwd": "/", "effort": "high", "long_context": True, "subagents": True,
-       "allow_shell": [], "add_dirs": [], "disabled_servers": [], "instructions": False,
-       "instructions_dirs": ["/i"], "system_append": "x", "sandbox": {"enabled": True}}
+req = {"level": "read", "model": "m", "cwd": "/", "effort": "high", "subagents": True, "add_dirs": [],
+       "disabled_servers": [], "sandbox": {"enabled": True}}
 nothing = lambda *_: None
 create = sdk_engine.session_options(req, nothing, nothing)
 resume = sdk_engine.session_options(req, nothing, nothing, resume=True)
@@ -85,15 +84,7 @@ out["options"] = {"create": sorted(create), "resume": sorted(resume),
                   "create_params": sorted(inspect.signature(CopilotClient.create_session).parameters),
                   "resume_params": sorted(inspect.signature(CopilotClient.resume_session).parameters),
                   "resume_permissions": sorted(resume["permissions"])}
-# Phase 10: the context options as the SDK types name them.
-from copilot.client import CreateSessionInstructionOptions, SessionInstructionOptions
-from copilot.session import SystemMessageAppendConfig
-out["context"] = {"create": create["instructions"], "resume": resume["instructions"],
-                  "system": [create["system_message"], resume["system_message"]],
-                  "instruction_keys": sorted(set(CreateSessionInstructionOptions.__annotations__)
-                                             & set(SessionInstructionOptions.__annotations__)),
-                  "append_keys": sorted(SystemMessageAppendConfig.__annotations__)}
-# Phase 9: --ask registers the user-input handler under the interaction options (V12).
+# Phase 9: questions register the user-input handler under the interaction options (V12).
 from copilot.client import SessionInteractionOptions
 asked = sdk_engine.session_options(dict(req, ask=True), nothing, nothing, on_user_input=nothing)
 out["interaction"] = {"keys": sorted(asked["interaction"]),
@@ -182,17 +173,8 @@ class Contract(unittest.TestCase):
         self.assertLessEqual(set(o["create"]), set(o["create_params"]))
         self.assertLessEqual(set(o["resume"]), set(o["resume_params"]))
         self.assertNotIn("mode", o["resume_permissions"])
-        self.assertIn("instructions", o["create"])
         self.assertIn("inference", o["create"])
-        self.assertIn("system_message", o["resume"])
-
-    def test_context_options_use_the_sdk_names(self):
-        c = self.got["context"]
-        want = {"skip_custom_instructions": True, "directories": ["/i"]}
-        self.assertEqual((c["create"], c["resume"]), (want, want))
-        self.assertLessEqual(set(want), set(c["instruction_keys"]))
-        self.assertEqual(c["system"], [{"mode": "append", "content": "x"}] * 2)
-        self.assertEqual(c["append_keys"], ["content", "mode"])
+        self.assertIn("tools", o["resume"])
 
     def test_ask_sets_the_user_input_handler(self):
         i = self.got["interaction"]
