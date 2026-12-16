@@ -73,11 +73,17 @@ class Smoke:
     # --- plumbing ------------------------------------------------------------------------------------------------
 
     def cli(self, *argv, env=None):
+        """(exit code, output): the JSON line, or for an end report its summary.json with the report's run_id."""
         p = subprocess.run([BIN, *argv], capture_output=True, text=True, env=env)
         lines = [x for x in p.stdout.splitlines() if x.strip()]
         try:
-            out = json.loads(lines[-1]) if lines else {}
-        except ValueError:
+            if p.stdout.startswith("run_id: "):
+                details = re.search(r"^details: (.+)$", p.stdout, re.M).group(1)
+                with open(details) as f:
+                    out = dict(json.load(f), run_id=p.stdout.split()[1], report=p.stdout)
+            else:
+                out = json.loads(lines[-1]) if lines else {}
+        except (ValueError, OSError, AttributeError):
             out = {}
         if not out:
             out = {"raw": p.stdout[-2000:], "stderr": p.stderr[-2000:]}
@@ -119,7 +125,7 @@ class Smoke:
 
     def drive(self, run, decide=None, answer=None, limit=900):
         """Act as the caller until the run ends: decide(approval) -> "approve" | ("deny", reason) | None (let it time
-        out); answer(question) -> argv for `answer`. Returns (summary, seen approvals, seen questions)."""
+        out); answer(question) -> its answer text. Returns (summary, seen approvals, seen questions)."""
         rid, seen, asked, handled = run["run_id"], [], [], set()
         end = time.time() + limit
         while time.time() < end:
@@ -131,7 +137,7 @@ class Smoke:
                 handled.add(q["id"])
                 asked.append(q)
                 if answer:
-                    self.cli("answer", rid, "--id", q["id"], *answer(q))
+                    self.cli("decide", rid, q["id"], "answer", answer(q))
             for a in st.get("approvals") or []:
                 if a["id"] in handled:
                     continue
@@ -139,11 +145,11 @@ class Smoke:
                 seen.append(a)
                 d = decide(a) if decide else None
                 if d == "approve":
-                    self.cli("approve", rid, "--id", a["id"])
+                    self.cli("decide", rid, a["id"], "approve")
                 elif d:
-                    self.cli("deny", rid, "--id", a["id"], "--reason", d[1])
+                    self.cli("decide", rid, a["id"], "deny", d[1])
             time.sleep(0.5)
-        code, s = self.cli("result", rid)
+        code, s = self.cli("status", rid)
         need(s.get("state") not in ACTIVE, f"run {rid} did not end in {limit} s")
         if isinstance(s.get("premium_requests"), (int, float)):
             self.premium += s["premium_requests"]
@@ -356,35 +362,48 @@ class Smoke:
             time.sleep(0.3)
         raise Fail("no tool call started")
 
-    def steer(self):
-        run = self.start("steer", "Run the shell command `sleep 8; echo one` and wait for it, then run `sleep 8; echo "
-                                  "two` and wait for it, then reply with one short sentence saying what they printed.",
-                         "--tools", "auto")
+    def queued_send(self):
+        run = self.start("queued_send", "Run the shell command `sleep 8; echo one` and wait for it, then run "
+                                        "`sleep 8; echo two` and wait for it, then reply with one short sentence "
+                                        "saying what they printed.", "--tools", "auto")
         self.wait_tool(run)
         code, out = self.cli("send", run["run_id"], "--prompt-file",
-                             self.file("steer-msg.md", "Also: end your final answer with the word PINEAPPLE."))
-        need(code == 0, f"send: {out}")
+                             self.file("queued-msg.md", "Also: end your final answer with the word PINEAPPLE."))
+        need(code == 0 and out.get("delivery") == "queued", f"send: {out}")
         s = self.finish(run)
-        need(s["state"] == "done" and "PINEAPPLE" in self.answer(s), "the steer was not followed")
+        need(s["state"] == "done" and "PINEAPPLE" in self.answer(s), "the queued message was not followed")
         return {"control": s.get("control")}
 
-    def interrupt_continue(self):
-        run = self.start("interrupt", "Run the shell command `sleep 60; echo late`, wait for it, then reply with what "
+    def send_now(self):
+        run = self.start("send_now", "Run the shell command `sleep 60; echo late`, wait for it, then reply with what "
                                       "it printed.", "--tools", "auto")
         self.wait_tool(run)
         time.sleep(2)
-        code, out = self.cli("interrupt", run["run_id"], "--prompt-file", self.file(
-            "interrupt-msg.md", "Stop that command. Instead reply with one sentence that includes the word GRAPE."))
-        need(code == 0, f"interrupt: {out}")
+        code, out = self.cli("send", run["run_id"], "--now", "--prompt-file", self.file(
+            "now-msg.md", "Stop that command. Instead reply with one sentence that includes the word GRAPE."))
+        need(code == 0 and out.get("delivery") == "interrupted", f"send --now: {out}")
         s = self.finish(run)
         need(s["state"] == "done" and "GRAPE" in self.answer(s), f"{s['state']}: not continued")
         return {"duration_s": s.get("duration_s")}
+
+    def next_turn(self):
+        """send to an ended run continues the conversation under the same ID; the end report has the usage line."""
+        run = self.start("next_turn", "Remember the word KIWI. Reply with the single word: ready.", "--tools", "read")
+        first = self.finish(run)
+        need(first["state"] == "done", f"{first['state']}: first turn")
+        code, out = self.cli("send", run["run_id"], "Which word did I ask you to remember? Reply with that word only.")
+        need(code == 0 and out.get("run_id") == run["run_id"] and out.get("turn") == 2, f"send: {out}")
+        s = self.finish(run)
+        need(s["state"] == "done" and s.get("turn") == 2 and "KIWI" in self.answer(s).upper(), f"{s['state']}: turn 2")
+        need(re.search(r"^usage: \S+ in \(\S+ cached\) · \S+ out · \d+ s$", s.get("report", ""), re.M),
+             f"report: {s.get('report', '')[:300]}")
+        return {"usage": s.get("usage"), "tool_call_verdicts": s.get("tool_call_verdicts")}
 
     def ask(self):
         s, _, asked = self.drive(self.start(
             "ask", "Use the ask_user tool to ask me which colour to use, offering red and blue. Then reply with one "
                    "short sentence stating the colour I gave, exactly as I wrote it.", "--tools", "auto"),
-            answer=lambda q: ["--text", "green"])
+            answer=lambda q: "green")
         need(asked, "no question")
         need(s["state"] == "done" and "green" in self.answer(s).lower(), "the answer was not used")
         return {"questions": len(asked)}
@@ -521,8 +540,9 @@ class Smoke:
 
 
 MARKER = ".smoke-workdir"
-CHECKS = ["auth", "read_barrier", "read_logins", "remote_write_denied", "caller_decisions", "auto_judge", "steer",
-          "interrupt_continue", "ask", "structured", "usage", "bad_model", "bad_effort", "git_forms", "git_diag"]
+CHECKS = ["auth", "read_barrier", "read_logins", "remote_write_denied", "caller_decisions", "auto_judge",
+          "queued_send", "send_now", "next_turn", "ask", "structured", "usage", "bad_model", "bad_effort", "git_forms",
+          "git_diag"]
 
 
 def main():

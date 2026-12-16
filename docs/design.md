@@ -36,6 +36,11 @@ main session ── Agent(copilot:delegate) ──▶ agent ── Bash ──�
 | `doctor` | check the setup; shows the Copilot account in use |
 
 An ID names a conversation, like a Claude Code agent id: `send` to an ended run continues it under the same ID.
+Each turn is a run directory of its own (the first turn's is the ID's); any turn's id resolves to the conversation,
+and `status`, `wait`, `send` and `stop` act on its latest turn. The run's options carry over to every turn.
+
+Output: the end report is text, everything else one JSON object. `status` exits like `wait`: 0 done, 2 failed,
+3 invalid or unknown, 124 still active; JSON while active, with the question and approvals to decide.
 
 ## Run options
 
@@ -128,12 +133,15 @@ details: …/summary.json
 <the answer>
 ```
 
+`usage` sums `assistant.usage` over every agent, subagents included; `in` counts cached tokens too.
 `tool calls` counts every tool call Copilot made, by its final verdict from any stage (list, judge or caller).
-`summary.json` keeps the full record: every decision, warnings, files changed, premium requests and token counts.
+`summary.json` keeps the full record: every decision, warnings, files changed, premium requests and token counts
+(`usage`, `tool_call_verdicts`). There is one per turn, covering that turn only, with its `turn` number and
+`conversation_id`; the report shows the latest turn.
 
 ## Files
 
-- State: `~/.cache/copilot-delegate/runs/ID/` (summary.json, answer.md, events, diff.patch).
+- State: `~/.cache/copilot-delegate/runs/TURN_ID/` (summary.json, answer.md, events, diff.patch), one per turn.
 - Settings and model picks: `~/.config/copilot-delegate/` (`config.json`, `models.md`).
 - Repo: the plugin is `plugins/copilot/` (installed by users). Design and plans live in `docs/` at the repo root,
   which is not installed.
