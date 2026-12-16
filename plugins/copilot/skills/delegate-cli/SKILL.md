@@ -72,32 +72,27 @@ Copilot cannot drive its own run (`copilot-delegate approve` etc. are refused at
 
 ## Choosing limits per call
 
-Every call goes through one chain at both levels: rules approve the simple, certain cases; Copilot's judge decides
-the rest; what the judge does not approve comes to you. A command line that names a tool or action that can act
-outside the machine (`git` remote verbs, `gh`, `aws`, `gcloud`, `terraform`, `kubectl`, `helm`, `docker`, package
-managers, deploy CLIs, HTTP clients, `ssh`, `scp`, `publish`, `deploy`, `push`, `release`, `token`, …) anywhere in
-it, as a word or as a part of a path or name (`scripts/deploy.sh`, `deploy:prod`), skips the judge and comes to you,
-unless it is one plain command that is a known read such as `gh pr view 1` or `curl -s https://x`. So
-`grep kubectl Makefile` comes to you too; a data or document file such as `docker-compose.yml` matches only whole.
-The judge is told to send outward actions it recognises inside scripts to you too; that part is best effort. If the
-runtime refuses the judge, a warning says so and what the rules leave comes to you.
+Every call goes through one chain at both levels:
+1. **Your permission lists**, `permissions` in `~/.config/copilot-delegate/config.json`, all empty by default:
+   `{"permissions": {"deny": [], "ask": ["git push", "gh pr merge"], "allow": ["npm run test:*"]}}`. `deny` refuses,
+   `ask` comes to you without the judge, `allow` runs at once. They match shell commands: a line is split on `&&`,
+   `||`, `;`, `|`, `&` and newlines, and an entry matches the leading words of a command (a trailing `*` matches the
+   rest of that word). Deny wins over ask, ask over allow; `allow` runs a line only when every command in it matches
+   and it has no `$(…)`. Variables, `sh -c`, `eval` and scripts are not looked into, so the lists catch common forms,
+   not every variant. `doctor` shows them; an invalid list fails `run` with exit 3.
+2. **Copilot's judge** decides everything the lists do not match. It is told to send anything that acts outside the
+   machine, and anything it is unsure of, to you.
+3. **You** decide what the judge passes on (`waiting_approval`).
+
+If the runtime refuses the judge, a warning says so and what the lists leave comes to you.
 
 - **`read` — answer only, review, research.** `--tools read` offers the shell. The run is in the macOS sandbox:
-  no local write succeeds anywhere but its tmp, so it changes no files; the answer is the handoff. Known local
-  commands (coreutils and text tools, `jq`, `rg`, git's local subcommands, `sed`, `awk` without commands, pipes or
-  redirects, shell builtins) in any shell grammar (pipes, loops, `$(…)`) and `gh`, `aws`, `terraform`, `kubectl` and
-  `helm` reads of a known shape (with the machine's logins; run `aws sso login` first) run at once; every other
-  command goes to the judge, and comes to you (`waiting_approval`) unless it approves: inline code (`python3 -c`,
-  `node -e`, a heredoc to an interpreter), `curl`, `ssh`,
-  `git fetch`, `git commit`, deploy CLIs, `aws-vault exec`, secret reads, package installs, `make`, `npm run`,
-  scripts, words built at run time in remote tools (`gh pr view "$n"`; `git show "$sha"` runs).
-  Web fetches are not reviewed. The brief starts with a line telling Copilot not to change anything remote. Extra
-  read-only paths for the sandbox (default `~/.config/gh`, `~/.aws`) are `sandbox_read_paths` in
-  `~/.config/copilot-delegate/config.json`.
-- **`auto` (default) — change code with review.** A single plain read such as `ls`, `cat a.txt` or `grep x f`
-  (no pipes, redirections or expansions) runs at once; the judge reviews every other call, and whatever it does
-  not approve comes to you; a line naming an outward action always comes to you unless it is one plain known
-  read. Prefer
+  no local write succeeds anywhere but its tmp, so it changes no files; the answer is the handoff. Remote tools run
+  with the machine's logins (run `aws sso login` first). The brief starts with a line telling Copilot not to change
+  anything remote. Extra read-only paths for the sandbox (default `~/.config/gh`, `~/.aws`) are
+  `sandbox_read_paths` in `~/.config/copilot-delegate/config.json`.
+- **`auto` (default) — change code with review.** Copilot can also edit, build, test and install inside its
+  working tree; the project's own tools (`.venv/bin`, `node_modules/.bin`) stay on PATH. Prefer
   `--isolate` when the tree holds work you care about or several runs write at once.
 - `resume RUN_ID --tools read` continues an `auto` run read-only; `resume --tools` may only narrow a level.
 - Don't edit the tree yourself while an in-place `auto` run is active on it. In a repository with submodules,
@@ -117,7 +112,8 @@ runtime refuses the judge, a warning says so and what the rules leave comes to y
   `{run_id, model, kind: "approval", id, tool, command, target, rule_reason, deadline}`:
   - `waiting_input`: `question {id, text, choices, deadline}` → `answer RUN_ID --text T` or `--choice N` (from 1).
     Unanswered within 600 s, Copilot is told to decide itself.
-  - `waiting_approval`: `approvals [{id, tool, target, command, stage, rule_reason, judge, agent_id, deadline}]` →
+  - `waiting_approval`:
+    `approvals [{id, tool, target, command, stage, list, rule_reason, judge, agent_id, deadline}]` →
     `approve RUN_ID --id AID` or `deny RUN_ID --id AID --reason T` (the reason is Copilot's feedback). Ask the user
     when unsure, before the deadline; unanswered calls are denied.
 
@@ -128,8 +124,8 @@ runtime refuses the judge, a warning says so and what the rules leave comes to y
   message").
 - Put large inputs in files and name them; files outside `--cwd` need `--add-dir`.
 - Word security topics neutrally; Copilot's content filter can drop answers about attacks or exfiltration.
-- Work that needs your identities (publishing, pushing, commenting): the known outward actions come to you to approve
-  or deny at both levels; one hidden in a script is left to the judge.
+- Work that needs your identities (publishing, pushing, commenting): the judge is told to send such actions to you;
+  `ask` entries such as `git push` make their common forms always come to you.
 
 ## Reading the result
 
@@ -140,8 +136,8 @@ The summary (`wait`/`result`) is JSON. Check, in this order:
    `answer.md` kept), `account_mismatch` (Copilot is logged in as another account: `copilot login`, or set `account`
    in the config), `engine_mismatch`, `sandbox_unsupported`, `interrupted`, `supervisor_lost`, `launch_failed`. A run
    that would end `no_answer` first asks once more in the same conversation; `followup` records it.
-2. `warnings`, `denied` (refused calls with the reason), `auto_decisions` (every rule, judge and caller decision at
-   `read`/`auto`), `questions`, `control` (sends and interrupts), `model_fallback`, `subagents`.
+2. `warnings`, `denied` (refused calls with the reason), `auto_decisions` (every list, judge and caller decision at
+   `read`/`auto`; `list` names the list that matched), `questions`, `control` (sends and interrupts), `model_fallback`, `subagents`.
 3. `files_changed` and `diff_file`, **whatever the state**: a failed in-place run may still have changed files.
    `null` means changes could not be tracked (see `warnings`).
 4. `answer_file`, `messages_file`, `structured` (the parsed `--schema` answer; also `structured_file`), `commands`.

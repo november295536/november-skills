@@ -65,6 +65,10 @@ patch", "also check X"); it keeps its runs and decisions. Use the agent id the s
 In the default permission mode, allow `Bash(copilot-delegate:*)` so the agent's calls do not prompt you; auto mode
 needs no rule.
 
+Copilot's own tool calls go through your `permissions` lists in `~/.config/copilot-delegate/config.json` (`deny`,
+`ask`, `allow`, all empty by default), then Copilot's judge, then the agent, which asks you when unsure. See the
+`copilot:delegate-cli` skill for the matching.
+
 ## Direct use
 
 To run `copilot-delegate` yourself (scripts, debugging, a decision you want to hold), load the

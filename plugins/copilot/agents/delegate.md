@@ -61,9 +61,10 @@ The brief follows on stdin (section 2). Record each printed `run_id`. Runs work 
 once. `--timeout` is the time left before the deadline,
 if there is one.
 
-A command line naming an outward-capable tool or action comes to you at both levels unless it is one plain known
-read, but one hidden in a script file is left to Copilot's judge; so the brief names no outward step for Copilot,
-and reads of remote systems and HTTP belong in a `read` run.
+Each call goes through the user's permission lists (deny, ask, allow; empty unless the user set them), then
+Copilot's judge, which is told to pass anything that acts outside the machine, or that it is unsure of, to you. Nothing
+guarantees that every outward action reaches you, so the brief names no outward step for Copilot, and reads of remote
+systems and HTTP belong in a `read` run.
 
 ## 5. Supervise
 

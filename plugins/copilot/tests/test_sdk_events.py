@@ -212,7 +212,8 @@ class SummaryRows(unittest.TestCase):
             {"tool": "bash", "target": "rm -rf build", "reason": mk.lorem(4, 3)},
             {"tool": "bash", "target": "cat .env", "reason": "no approval from the caller within 600 s"},
             {"tool": "bash", "target": "ls -R", "reason": "matches the deny entry 'ls -R'"},
-            {"tool": "bash", "target": "ls -R", "reason": "matches the deny entry 'ls -R'"},  # its completion: id-less stays
+            # its completion: id-less stays
+            {"tool": "bash", "target": "ls -R", "reason": "matches the deny entry 'ls -R'"},
         ])
         self.assertEqual([(d["stage"], d["verdict"], d["target"]) for d in a["auto_decisions"]], [
             ("list", "deny", "git push"), ("caller", "approve", "/etc/hosts"), ("timeout", "deny", "cat .env"),

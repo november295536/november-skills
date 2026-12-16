@@ -1,5 +1,6 @@
-"""The approval chain (the permission lists, then the judge, then the caller) at both levels, the environment the runtime and its
-shells get with and without `account`, and the `subagents` setting, end to end through tests/fake_runtime.py."""
+"""The approval chain (the permission lists, then the judge, then the caller) at both levels, the environment the
+runtime and its shells get with and without `account`, and the `subagents` setting, end to end through
+tests/fake_runtime.py."""
 from sdk_helpers import AUTH, cd  # noqa: F401 (first: offline guard)
 
 import os
