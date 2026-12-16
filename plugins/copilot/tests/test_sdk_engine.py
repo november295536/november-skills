@@ -382,7 +382,7 @@ class Models(SdkEnv):
         self.assertEqual(self.models()[1]["cached"], False)
 
     def test_malformed_cache_is_a_miss(self):
-        """N-3: a cache file that is not JSON or not a list of models is refetched; --refresh never reads it."""
+        """A cache file that is not JSON or not a list of models is refetched; --refresh never reads it."""
         cache = os.path.join(self.state, "models-sdk.json")
         os.makedirs(self.state, exist_ok=True)
         with open(cache, "w") as f:
@@ -485,7 +485,7 @@ class Models(SdkEnv):
         self.assertCleanedUp(self.stuck_pids_written())
 
     def test_an_interrupt_kills_the_engine_and_the_runtime_before_releasing(self):
-        """N-4: a KeyboardInterrupt mid-call: both groups go, then the lock and the call dir."""
+        """A KeyboardInterrupt mid-call: both groups go, then the lock and the call dir."""
         def interrupted(proc, text, timeout):
             proc.stdin.write(text)
             proc.stdin.close()
@@ -713,7 +713,7 @@ class Doctor(SdkEnv):
                                           "in_use": {"login": "anyone", "host": "https://github.com"}})
 
     def test_host_case_and_trailing_slash_do_not_matter(self):
-        """N-1: doctor compares hosts as the gate and the cache key do."""
+        """`doctor` compares hosts as the gate and the cache key do."""
         cd.write_json_atomic(cd.config_path(), {"account": {"host": "https://GitHub.com/", "login": "Someone"}})
         code, out = self.doctor()
         self.assertEqual((code, out["ok"], out["problems"]), (cd.EXIT_OK, True, []), out)
@@ -727,7 +727,7 @@ class Doctor(SdkEnv):
 
 class TokenVars(unittest.TestCase):
     def test_one_list_everywhere(self):
-        """F-6: the wrapper, the engine (which cannot import the wrapper) and these tests name the same variables."""
+        """The wrapper, the engine (which cannot import the wrapper) and these tests name the same variables."""
         with open(SDK_ENGINE) as f:
             tree = ast.parse(f.read())
         engine = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
