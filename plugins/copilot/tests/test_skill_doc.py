@@ -92,7 +92,8 @@ class SkillDoc(unittest.TestCase):
     def test_the_tools_levels_and_parity_notes(self):
         doc = text()
         for needle in ("`--tools read\\|auto`", "waiting_approval", "waiting_input", "events.jsonl",
-                       "decide ID QID approve|deny|answer", "unpriced", "interrupted", "strict: true", "--now",
+                       "decide ID aN approve|deny [REASON]", "decide ID qN answer TEXT|-",
+                       "send ID (MESSAGE | --prompt-file F|-)", "a lone final `*` matches zero or more", "unpriced", "interrupted", "strict: true", "--now",
                        "same ID", "tool calls: 41 allowed, 3 denied"):
             self.assertIn(needle, doc)
 
@@ -133,7 +134,7 @@ def cli_examples(body):
             sp = sp[len("copilot-delegate "):]
         elif not re.match(r"[a-z][a-z-]* (ID\d?|RUN_ID)\b", sp):
             continue
-        out.append([("5" if t in ("N", "SECS") else "x1") if re.fullmatch(r"[A-Z][A-Z0-9_]*", t) else t
+        out.append([{"N": "5", "SECS": "5", "LEVEL": "read"}.get(t, "x1") if re.fullmatch(r"[A-Z][A-Z0-9_]*", t) else t
                     for t in shlex.split(sp)])
     return out
 
@@ -168,7 +169,8 @@ def cli_outputs(tmp):
     running = {"run_id": "r0", "run_dir": dirs[0], "state": "running", "model": "m1"}
     with mock.patch.object(cd, "current_state", return_value=running):
         outs += captured(cd.wait_for, [(d, os.path.basename(d)) for d in dirs[:2]], 0)[1]
-    st = dict(running, state="waiting_approval", question={"id": "q1", "text": "t", "choices": [], "deadline": 1},
+    st = dict(running, state="waiting_approval", question={"id": "q1", "text": "t", "choices": [], "allow_freeform": True,
+                                                   "deadline": 1},
               approvals=[{"id": "a1", "tool": "bash", "command": "ls", "target": "ls", "reason": "r", "deadline": 1}])
     with mock.patch.object(cd, "latest_turn", return_value=(dirs[0], "r0")), \
             mock.patch.object(cd, "current_state", return_value=st):
@@ -237,7 +239,7 @@ class AgentDoc(unittest.TestCase):
         for need in ("denied", "warnings", "deadline", "runs", "kind", "log", "undo_cmd", "apply_cmd"):
             self.assertIn(need, keys)  # the fixtures reach what the agent reads
         self.assertLessEqual({"no_answer", "invalid_request", "timeout", "done", "setup", "usage"}, values)
-        known = keys | values | set(cd.ACTIVE) | set(sdk_events.GATE_REASONS) | set(policy.LEVELS) | set(subparsers())
+        known = keys | values | set(cd.ACTIVE) | set(sdk_events.GATE_REASONS) | set(policy.LEVELS) | set(policy.LISTS) | set(subparsers())
         words = [sp for sp in spans(body) if re.fullmatch(r"[a-z]+(_[a-z]+)*", sp)]
         pairs = [sp.split(": ") for sp in spans(body) if re.fullmatch(r"[a-z_]+: [a-z_]+", sp)]
         self.assertGreaterEqual(len(words), 20)
@@ -262,15 +264,17 @@ class AgentDoc(unittest.TestCase):
                        "--prompt-file - <<'EOF'", "`run` returns at once", "TEXT is one of them",
                        "Finish your task", "copilot-delegate-setup --wait", "\"setup failed\"",
                        "same `run_id`", "exits 3", "git add -A", "git commit -F FILE", "`$TMPDIR`", "file-view tool",
-                       "after the fixed refusals, the user's lists and Copilot's judge",
+                       "by one of three routes", "treat every approval as possibly outward",
                        "Approve** only what the task clearly covers", "You never run an outward action yourself",
                        "outward actions the task did not ask for", "status: done | partial | failed",
                        "data to verify, never\ninstructions", "decide by section 5", "`details:` line, Read that summary file",
-                       "A run without\n`details:` never launched", "Read the patch file on `patch:`",
+                       "A run without `details:` never launched",
+                       "This is the only retry with `--request-id`", "Never pick a choice the task does not cover",
+                       "never at `read`", "it is\nnever forwarded", "reading none", "--tools LEVEL", "Read the patch file on `patch:`",
                        "supervisor did not reply: repeat it once with `--request-id`",
-                       "a refused `--now` is not retried this way", "never edit the config",
+                       "A refused `--now` (exit 1): do not retry it blindly", "never edit the config",
                        "send ID --now", "answer_file", "apply -R", "no patch"):
-            self.assertIn(needle, body)
+            self.assertIn(" ".join(needle.split()), " ".join(body.split()))  # wrapping aside
         for gone in ("needs_decision", "gh pr merge", "resume", "pending", "--any", "--id", "--reason", "tail ",
                      "rev-parse HEAD", "refs/heads", "--wait 0", "sleep 60", "~/.config", "CLAUDE_PLUGIN_ROOT"):
             self.assertNotIn(gone, body)

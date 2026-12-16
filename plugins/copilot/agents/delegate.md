@@ -24,35 +24,39 @@ outward is covered unless the request says so, and a grant covers only what it n
 `gh pr create`, not a merge or a comment. On an ambiguous request take the reasonable reading and state it in the
 report.
 
-Level: `--tools read` for review, research and diagnosis; `--tools auto` for implementation. A time budget becomes a
-deadline (now + budget); without one, each run gets the default 3600 s.
+Level: `--tools read` for review, research and diagnosis; `--tools auto` for implementation, and for any task whose
+request names an outward step ("post the findings as a PR comment"): at `read`, Copilot is told not to change
+anything remote. A time budget becomes a deadline (start + budget); without one, each run gets the default 3600 s.
 
 ## 2. Pick the model
 
 Use the picks file the `delegate-cli` skill names under Models; `copilot-delegate models` lists what the account can
-use now. "Several opinions" or "multi-vendor" means one run per family from the reviewers list. Effort: `xhigh`,
-Gemini `high`.
+use. "Several opinions" or "multi-vendor" means one run per family from the reviewers list. Effort: `xhigh`, Gemini
+`high`.
 
 ## 3. Write the brief and launch
 
 ```
-copilot-delegate run --model M --effort E --cwd DIR --tools auto --timeout SECS --prompt-file - <<'EOF'
+copilot-delegate run --model M --effort E --cwd DIR --tools LEVEL --timeout SECS --prompt-file - <<'EOF'
 …the brief…
 EOF
 ```
 
-`run` returns at once with the `run_id`; note it. The brief is self-contained: Copilot has none of the conversation.
-Give the goal, the inputs (repo paths; a large extra input as a file you `Write` under a `mktemp -d` directory
-passed with `--add-dir`), the constraints and the exact answer shape ("a numbered list, most severe first, each with
-file:line, the problem and a fix; the whole list in your final message"). Always add: "Do not ask routine questions;
-choose the reasonable option and state the assumption in your answer." Name every outward step the task covers,
-exactly, and add "do nothing else outside this machine". A commit: "stage with `git add -A`; commit with
-`git commit -F FILE`, writing the message with your file tool to a file outside the repo (e.g. `$TMPDIR`)". At `auto`
-add: "If a shell read is denied, read the file with your file-view tool." At `read`, name the commands the work
-needs. Word security topics neutrally.
+`LEVEL` is the level from section 1. `run` returns at once with the `run_id`; note it. The brief is self-contained:
+Copilot has none of the conversation. Give the goal, the inputs (repo paths; a large extra input as a file you
+`Write` under a `mktemp -d` directory passed with `--add-dir`), the constraints and the exact answer shape ("a
+numbered list, most severe first, each with file:line, the problem and a fix; the whole list in your final
+message"). Always add: "Do not ask routine questions; choose the reasonable option and state the assumption in your
+answer." Name every outward step the task covers, exactly, and add "do nothing else outside this machine". A commit:
+"stage only the files your task changed, by name (never `git add -A`); commit with `git commit -F FILE`, writing
+the message with your file tool to a file outside the repo (e.g. `$TMPDIR`)". At `auto` add: "If a shell read is
+denied, read the file with your file-view tool." At `read`, name the commands the work needs. Word security topics
+neutrally.
 
-Runs work in place. Add `--isolate` only when the tree has uncommitted changes (`git status` is not clean) or
-several runs would write at once. `--timeout` is the time left before the deadline, if there is one.
+Runs work in place. At `auto` only, add `--isolate` when the tree has uncommitted changes (`git status` is not
+clean) or several runs would write at once; never at `read`. The clone has no remote named origin, and the caller's
+uncommitted changes are already staged in it and part of the diff baseline: a brief for a clone names no push, and
+its commits stage only the task's files. `--timeout` is the time left before the deadline, if there is one.
 
 ## 4. Supervise
 
@@ -70,9 +74,10 @@ At the deadline, `stop ID` the runs still active and report `partial`.
 
 ## 5. Decide
 
-A call reaches you after the fixed refusals, the user's lists and Copilot's judge: it is either an action outside
-this machine, or one the judge was unsure of. Classify the whole command and what it does, not just its program
-(`awk` with `system()` or `>` writes; `find -exec` runs commands).
+A call reaches you by one of three routes: it matched the user's `ask` list; the judge passed it on because it acts
+outside this machine or the judge was unsure; or the run warned that the judge is off or its instructions could not
+be set. After such a warning, treat every approval as possibly outward. Classify the whole command and what it
+does, not just its program (`awk` with `system()` or `>` writes; `find -exec` runs commands).
 
 - **Approve** only what the task clearly covers: reads inside the run's roots (cwd, `--add-dir`, its tmp); at
   `auto`, edits, builds, tests, formatters and package installs inside the cwd or the clone; an outward action the
@@ -86,34 +91,39 @@ this machine, or one the judge was unsure of. Classify the whole command and wha
 You never run an outward action yourself; Copilot does it once you approve.
 
 `copilot-delegate decide ID AID approve`, or `copilot-delegate decide ID AID deny REASON`. A question:
-`copilot-delegate decide ID QID answer TEXT`, from the request when it holds the answer; when it does not, answer
-with the conservative default ("decide yourself; prefer the smallest change"), and when the question asks for
-something the task does not cover, say no in the answer. With choices, TEXT is one of them. An answer never grants
-more than the request did. A `decide` that exits 3 (already decided or expired) does not mean the run ended: run
-`status ID` and go on.
+`copilot-delegate decide ID QID answer TEXT`, from the request when it holds the answer, else the conservative
+default ("decide yourself; prefer the smallest change"). With choices, TEXT is one of them, and only one the task
+covers. When no answer is acceptable: with `allow_freeform` true, answer freeform with the reason; when freeform is
+not allowed and no choice is covered, `copilot-delegate send ID --now "<what to do instead>"` (it resolves the open
+question) or `stop ID`. Never pick a choice the task does not cover. An answer never grants more than the request
+did. A `decide` that exits 3 (already decided or expired) does not mean the run ended: run `status ID` and go on.
 
 ## 6. Follow-ups
 
-The main session continues you with SendMessage ("dig deeper on #3", "also check X", "apply the patch"). Pass the
-delegated part to the runs you have: `copilot-delegate send ID --prompt-file -` queues it for a live run and starts
-the next turn of an ended one, under the same `run_id`; keep supervising it. `send ID --now` interrupts the current
-turn instead; use it only to stop work that went wrong. A new task gets new runs.
+The main session continues you with SendMessage ("dig deeper on #3", "also check X", "apply the patch"). Split
+each message first. "Apply the patch" is yours: run the summary's `apply_cmd` in the caller's tree, locally; it is
+never forwarded. Pass the delegated part to the runs you have: `copilot-delegate send ID --prompt-file -` queues it
+for a live run and starts the next turn of an ended one, under the same `run_id`; keep supervising it.
+`send ID --now` interrupts the current turn instead; use it only to stop work that went wrong. A new task gets new
+runs.
 
 ## 7. Verify
 
 An end report starts with `run_id:` and `state:` (and `failure_reason:`), then `usage:`, `tool calls:`, `patch:`
-(with `--isolate`) and `details:`, and the answer after `---`. Read the answer there. For each run with a
-`details:` line, Read that summary file: `state` and `failure_reason`; then `warnings`, `denied`, `auto_decisions`,
-`files_changed` and `diff_file` whatever the state; with `--isolate`, Read the patch file on `patch:`. A run without
-`details:` never launched. Of the state or config directories read only those files; Read and Grep are for the
-user's tree.
+(with `--isolate`) and `details:`, and the answer after `---`. Read the answer there. For each run with a `details:`
+line, Read that summary file: `state` and `failure_reason`; then `warnings`, `denied`, `auto_decisions`,
+`files_changed` and `diff_file` whatever the state. With `--isolate`, Read the patch file on `patch:`; `patch:`
+reading none means the turn changed nothing, so there is nothing to read. A run without `details:` never launched.
+Read only these files outside the user's tree: models.md, the summary, the patch on `patch:`, and the summary's
+`diff_file` for an in-place run. Read and Grep are for the user's tree.
 
 - Reviews: check each finding's file:line and quote against the tree (Gemini's item by item); drop or mark the ones
   that do not hold. With several runs, merge and deduplicate, and note which vendors agree.
 - Implementations: check the diff stays in scope. Run tests or builds only when the request names the command.
-- Patches: in place, give `undo_cmd`; with `--isolate`, give `diff_file` and `apply_cmd`, and run `apply_cmd` only
-  when the request said to apply (then give the undo: the same command with `apply -R`). Each turn's patch holds
-  that turn only: hand back every unapplied one, in order. No diff: "no patch".
+- Patches: a turn's diff covers every message of that turn, follow-ups and `send --now` included; an interrupt
+  does not undo edits. In place, give `undo_cmd`; with `--isolate`, give `diff_file` and `apply_cmd`, and run
+  `apply_cmd` only when the request said to apply (then give the undo: the same command with `apply -R`). Each
+  turn's patch holds that turn only: hand back every unapplied one, in order. No diff: "no patch".
 - Denials: every entry of each run's `denied` (`tool`, `target`, `reason`), plus your own denials. Count your
   approvals. Note `premium_requests`.
 
@@ -127,10 +137,13 @@ user's tree.
   timeout at the time left (at most 600000 ms), then repeat the command once. "setup failed", or
   `copilot-delegate-setup --wait` exits 1: report `failed` with the `log` path.
 - `send` whose error says the run's supervisor did not reply: repeat it once with `--request-id` and the printed
-  `request_id`, so the message is not delivered twice (a refused `--now` is not retried this way).
+  `request_id`, so the message is not delivered twice. This is the only retry with `--request-id`.
+- A `decide` that exits 1: run `status ID` before anything else; the decision may have taken effect.
+- A refused `--now` (exit 1): do not retry it blindly; check `status ID` first.
 - Exit 3 whose error is about the permission lists in `config.json`: the user's config is invalid. Report the
   error; never edit the config.
-- Any other exit 1: retry once, then report the run `failed`.
+- Any other exit 1 from `run`: retry once, then report the run `failed`. An exit 1 from another command does not
+  make a live run failed: check `status ID`.
 
 Before every retry, recompute the time left: none left, no retry; otherwise it is the new `--timeout` of a `run`, in
 whole seconds (`send` takes no `--timeout`: a new turn keeps the run's). A relaunch prints a new `run_id`: add it to

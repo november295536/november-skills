@@ -11,9 +11,8 @@ session that keeps running in the background. You choose the model, the tool lev
 the calls and questions it passes to you, and check the result. For several opinions, start several runs.
 
 **Requirements:** macOS; Python 3.11–3.15. The engine (Copilot SDK and its pinned runtime) installs itself in the
-background on first use; `copilot-delegate doctor` checks it and shows the Copilot account in use. Design:
-`${CLAUDE_PLUGIN_ROOT}/docs/2026-12-10-sdk-engine-design.md`; model research:
-`${CLAUDE_PLUGIN_ROOT}/docs/2026-12-01-model-research.md`.
+background on first use; `copilot-delegate doctor` checks it and shows the Copilot account in use. Design: `docs/design.md` in the
+november-skills repository; model research: `${CLAUDE_PLUGIN_ROOT}/docs/2026-12-01-model-research.md`.
 
 ## Commands
 
@@ -22,9 +21,10 @@ An ID names a conversation. `send` to an ended run continues it under the same I
 ```bash
 copilot-delegate run --model MODEL [options] --prompt-file BRIEF.md|-   # starts a run, returns at once
 copilot-delegate wait ID… [SECS]              # until one of the runs ends or waits for you; default 540 s
-copilot-delegate status ID                    # the run's state now
-copilot-delegate decide ID QID approve|deny|answer [TEXT]
-copilot-delegate send ID [MESSAGE] [--prompt-file F|-] [--now] [--request-id R]
+copilot-delegate status ID                    # the run's current state, or its end report
+copilot-delegate decide ID aN approve|deny [REASON]
+copilot-delegate decide ID qN answer TEXT|-
+copilot-delegate send ID (MESSAGE | --prompt-file F|-) [--now] [--request-id R]
 copilot-delegate stop ID                      # stops Copilot and everything it started
 copilot-delegate models [--refresh]           # the models the account can use
 copilot-delegate gc [--older-than DAYS] [--purge-after DAYS|never]
@@ -36,19 +36,27 @@ prints one JSON object. Errors are JSON with `error` and `kind` (`usage`, `inter
 
 | Command | Prints | Exit |
 |---|---|---|
-| `run` | `{run_id, run_dir, session_uuid, turn, state, warnings}` | 0; 3 bad option, model or effort; 1 setup in progress or failed |
+| `run` | `{run_id, run_dir, session_uuid, turn, state, warnings}` | 0; 3 bad option; 1 setup in progress or failed |
 | `wait`, `status` | the end report; or the state as JSON while active | 0 done; 2 failed, aborted or timed out; 3 invalid or unknown; 124 still active |
 | `decide` | `{run_id, approval_id, verdict, state}` or `{run_id, question_id, answered, state}` | 0; 3 refused (already decided, expired, unknown id, wrong kind); 1 no reply |
-| `send` | `{run_id, request_id, accepted, delivery, state}` | 0; 3 usage; 1 no reply (retry with `--request-id`) |
-| `stop` | `{run_id, state}` | 0 stopped; 124 still stopping |
+| `send` | to a live run `{run_id, request_id, accepted, delivery, queued, state}`; a new turn `{run_id, run_dir, session_uuid, turn, state, warnings, request_id, delivery}` | 0; 3 usage or invalid config; 1 see below |
+| `stop` | `{run_id, state}` | 0 stopped; 124 still stopping; 3 usage or invalid config |
 | `models` | `{models, cached_at, source, cached}` | 0; 1 setup; 2 engine error |
-| `gc` | `{removed, pruned, warnings, freed_bytes}` | 0 |
-| `doctor` | the setup, the account and the lists | 0 ok; 1 a problem |
+| `gc` | `{removed, pruned, warnings, freed_bytes}` | 0; 3 usage or invalid config |
+| `doctor` | the setup, the account and the lists | 0 ok; 1 a problem; 3 invalid config |
+
+An unknown model or an unsupported effort does not fail `run`: the run ends `failed` / `invalid_request`, which
+`wait` and `status` show with exit 3.
+
+`send` exits 1 when the run did not reply in time (the output has a `request_id`), when the engine setup is in
+progress or failed (`kind: setup`), when a `--now` interrupt was refused (the abort failed), or when the
+conversation's last turn is still closing after 30 s. Retry with `--request-id` only after no reply: the message is
+then delivered at most once.
 
 While a run is active, `wait` and `status` print its state: `starting`, `running`, `waiting_input` or
 `waiting_approval`, with `question` and `approvals` to decide. `status` adds `progress` and the last `events`.
-`wait` over several runs returns the first that waits for you, else the first that ended; on a timeout it prints
-the first run's state and `runs` (each `run_id` and `state`).
+`wait` over several runs returns the first that waits for you, else the first that ended. Its JSON (a run waiting
+for you, or the first run's state on a timeout) then adds `runs`, each `run_id` and `state`.
 
 A run keeps going after the Bash call that started it: `run` → other work → `wait`. When it ends, the processes
 Copilot started are stopped with it.
@@ -67,8 +75,9 @@ Copilot started are stopped with it.
 | `--schema F` | — | JSON Schema for the final answer (`type properties required items enum additionalProperties`) |
 | `--timeout SECS` | 3600 | wall clock; time waiting for you counts |
 
-Always on: questions to you (`waiting_input`) and one follow-up in the same conversation when a turn ends without
-an answer. Subagents are on unless `"subagents": false` is set in `~/.config/copilot-delegate/config.json`. A
+Always on: questions to you (`waiting_input`) and one follow-up in the same conversation when the first turn ends
+without an answer. The follow-up is skipped when too little of the timeout is left, or when the run has no
+`--schema` and changed files. Subagents are on unless `"subagents": false` is set in `~/.config/copilot-delegate/config.json`. A
 question or an approval waits up to 600 s for you.
 
 Environment: Copilot and its shells inherit yours, with pagers set to `cat`; Copilot's own `COPILOT_*` settings are
@@ -109,9 +118,11 @@ Every tool call goes through one chain, at both levels:
 ```
 
 Matching:
-- A line is split into commands on `&&`, `||`, `;`, `|`, `&` and newlines; each entry is itself one command.
-- An entry matches when its words are the leading words of a command; a trailing `*` matches the rest of that word
-  (`test:*` matches `test:unit`).
+- A line is split into commands on `&&`, `||`, `;`, `|`, `&` and newlines outside quotes and escapes, and each
+  command into words with shell quoting; each entry is itself one command.
+- An entry matches when its words are the leading words of a command. A `*` at the end of the last word matches the
+  rest of that word (`test:*` matches `test:unit`); a lone final `*` matches zero or more further words
+  (`git push *`). A `*` anywhere else is literal.
 - A line is denied if any command matches `deny`; else it comes to you if any matches `ask`; else it runs only if
   every command matches `allow` and it has no `$(…)`, backticks, `<(…)` or `>(…)`. Anything else goes to the judge,
   as does a line that cannot be split.
@@ -133,8 +144,9 @@ Deciding (questions are `qN`, approvals `aN`; the numbers go on across the conve
 
 - `status ID` shows progress and recent events.
 - `send ID "message"` (or `--prompt-file F|-`) queues the message after the current turn (`delivery: "queued"`).
-  With `--now` it stops the current turn and continues with the message (`delivery: "interrupted"`); a queued
-  message is kept if the interrupt fails. With `--schema`, every message carries the schema.
+  With `--now` it stops the current turn and continues with the message (`delivery: "interrupted"`). If the abort
+  fails, the interrupt is refused and the queued messages stay; once the abort succeeds, the queued messages are
+  dropped and the continuation is sent. With `--schema`, every message carries the schema.
 - A `send` that exits 1 because the run did not reply in time prints a `request_id`: repeat the same `send` with
   `--request-id` and that id; the message is then delivered at most once.
 
