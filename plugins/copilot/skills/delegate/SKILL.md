@@ -14,9 +14,9 @@ in the prompt.
 ```
 Agent({
   subagent_type: "copilot:delegate",
-  description: "3-vendor review of the branch",
+  description: "Two-model review of the branch",
   prompt: "Goal: review `git diff main...` in /repo for correctness bugs. Deliverable: one merged list, most severe
-           first, file:line + fix. Models: one per family. Level: read. Outward actions: none."
+           first, file:line + fix. Models: gpt-6.2-astra and gemini-4-neon. Level: read. Outward actions: none."
 })
 ```
 
@@ -24,14 +24,12 @@ Agent({
 
 The agent sees only your prompt. State:
 
-- **Goal** and **inputs**: paths, diff range, files to read.
-- **Deliverable**: the shape of the result (a findings list, an answer, a patch).
+- **Goal** and **inputs**: paths, diff range, files to read, and the shape of the result you want.
 - **cwd**: the directory to work in (default: the current one).
-- **Level**: `read` for review, research and diagnosis (changes no files); `auto` for implementation.
+- **Level**, if you care: `read` (sandboxed, changes no files) or `auto` (can edit, build and test).
+- **Models**, if you care; otherwise the agent picks from the user's models.md.
 - **Outward actions**: each action outside this machine the task covers (push, PR or comment, publish, deploy,
   cloud changes, messages to others), with its target. Everything else is denied; the report lists each denial.
-- **Models**: a model or family, "one per family", or nothing (it picks from models.md).
-- Optional: a time budget, a test command to run as verification, "apply the patch".
 
 On an ambiguous request the agent takes the reasonable reading and states it; it never asks back. One agent per
 request; a multi-vendor review is one request, unrelated tasks get one agent each.
@@ -43,12 +41,11 @@ same request.
 
 ```
 status: done | partial | failed
-runs: <run_id> <model> <state> <premium_requests>
-result: <findings, answer summary, or patch: diff_file + apply_cmd / undo_cmd, or "no patch">
-verified: <what was checked; items dropped and why>
-decisions: <n approved>; denied: <each, with reason; always complete>; answers: <each>
-assumptions: <if any>
-files: answer_file, diff_file
+runs: <run_id> <model> <state> <premium_requests>        (every run; a follow-up can reopen it)
+result: <the answer or its summary; patch: diff_file + apply_cmd, or undo_cmd; or "no patch">
+details: <each run's summary.json path>
+denied: <run_id: tool: target: reason> (each); answers: <question → answer> (each)
+notes: <assumptions, what is missing for partial or failed>
 ```
 
 - `failed` because of the setup (the account, the Copilot runtime, `config.json`, the sandbox): tell the user and
