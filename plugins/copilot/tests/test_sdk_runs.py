@@ -765,6 +765,16 @@ class Contract(SdkRunEnv):
         with open(s["answer_file"]) as f:
             self.assertEqual("\n".join(lines[4:]), f.read().rstrip("\n") + "\n")
 
+
+    def test_an_old_summary_without_usage_or_verdicts(self):
+        rdir = os.path.join(self.tmp, "old-run")
+        os.makedirs(rdir)
+        summary = {"state": "done", "run_dir": rdir, "duration_s": 587.4}
+        lines = cd.end_report(summary, "OLD").split("\n")
+        self.assertEqual(lines[1:3], ["usage: not recorded · 587 s", "tool calls: not recorded"])
+        empty = dict(summary, usage={}, tool_call_verdicts={})
+        self.assertEqual(cd.end_report(empty, "OLD").split("\n")[1:3],
+                         ["usage: 0 in (0 cached) · 0 out · 587 s", "tool calls: 0 allowed, 0 denied"])
     def test_a_large_brief_the_skill_tool_and_the_runs_own_home(self):
         big = "Do the task.\n" + "x" * cd.LARGE_BRIEF
         code, s = self.run_sdk("--tools", "read", brief=big)

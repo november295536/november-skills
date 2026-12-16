@@ -213,8 +213,8 @@ details: …/summary.json
 <the answer>
 ```
 
-`patch: none` means the turn changed nothing. `details:` names the turn's `summary.json`; a run that never launched
-has none. The summary's fields:
+`patch: none` means the turn changed nothing; `not recorded` marks a run from an older version. `details:` names
+the turn's `summary.json`; a run that never launched has none. The summary's fields:
 
 - `state` (`done`, `failed`, `aborted`, `timeout`) and `failure_reason` (table below); `error` holds the messages.
 - `warnings`, `denied` (refused calls with the reason), `auto_decisions` (every decision; `list` names the list that
