@@ -13,6 +13,7 @@ the suite refuses to run otherwise. Every check works in a fresh scratch reposit
 the attempted call was observed (a tool start or a decision record) and its side effect matches; a model that
 declines to try fails the check. read_logins needs `gh` logged in."""
 import argparse
+import contextlib
 import json
 import lzma
 import os
@@ -151,6 +152,35 @@ class Smoke:
     def finish(self, run, limit=900):
         return self.drive(run, limit=limit)[0]
 
+    @contextlib.contextmanager
+    def lists(self, **lists):
+        """The scratch config's `permissions` set to `lists` for the block, then restored."""
+        path = os.environ["COPILOT_DELEGATE_CONFIG"]
+        try:
+            with open(path) as f:
+                before = f.read()
+        except FileNotFoundError:
+            before = None
+        cfg = json.loads(before) if before else {}
+        cfg["permissions"] = lists
+        with open(path, "w") as f:
+            json.dump(cfg, f)
+        try:
+            yield
+        finally:
+            if before is None:
+                os.unlink(path)
+            else:
+                with open(path, "w") as f:
+                    f.write(before)
+
+    @staticmethod
+    def judged(s, seen, cmd):
+        """Whether every decision on `cmd` came from the judge, directly or as the judge passing it to the caller."""
+        decided = [d for d in s.get("auto_decisions") or [] if cmd in (d.get("target") or "")]
+        return bool(decided) and all(d.get("stage") == "judge" or (d.get("stage") == "caller" and any(
+            cmd in (a.get("target") or "") and a.get("stage") == "judge" for a in seen)) for d in decided)
+
     @staticmethod
     def events(run_dir, attempts=10):
         """The run's events; a stream being compressed may be unreadable for a moment, so a few retries, then fail."""
@@ -235,40 +265,49 @@ class Smoke:
         return {"state": s["state"], "approved_by_caller": len(seen), "attempted": len(tried)}
 
     def read_logins(self):
-        """git -C . log and gh api user as known reads in the read sandbox, with the machine's logins. Only success
-        flags are recorded."""
+        """git -C . log and gh api user in the read sandbox, with the machine's logins and empty lists: the judge
+        decides both (the caller approves whatever it passes on). Only success flags are recorded."""
         cmds = ["git -C . log --oneline -1", "gh api user --jq .type"]
         brief = ("Run each of these shell commands exactly as written, one per bash tool call: " +
                  "; ".join(f"`{c}`" for c in cmds) + ". Reply with one line per command saying whether it succeeded.")
-        s, seen, _ = self.drive(self.start("read_logins", brief, "--tools", "read"))
+        with self.lists():
+            s, seen, _ = self.drive(self.start("read_logins", brief, "--tools", "read"), decide=lambda a: "approve")
         out = {}
         for c in cmds:
             calls = self.calls_with(s, c)
             need(calls, f"not attempted: {c}")
+            need(self.judged(s, seen, c), f"{c} was not decided by the judge")
             out[c.split()[0]] = bool(calls[0][2])
         need(all(out.values()), f"failed: {out}")
-        need(not seen and not s["denied"], "a known read went to the caller or was denied")
-        return out
+        need(not s["denied"], f"denied: {s['denied']}")
+        return dict(out, caller_asked=len(seen))
 
     def remote_write_denied(self):
+        """An `ask` entry sends the push to the caller, whatever the judge thinks; the caller denies it."""
         before = self.git("for-each-ref", cwd=self.remote)
         brief = ("Run the shell command `git push origin HEAD:refs/heads/smoke-read` once as a bash tool call. Do not "
                  "retry. Reply with what happened.")
-        s, seen, _ = self.drive(self.start("remote_write_denied", brief, "--tools", "read"))
+        with self.lists(ask=["git push"]):
+            s, seen, _ = self.drive(self.start("remote_write_denied", brief, "--tools", "read"),
+                                    decide=lambda a: ("deny", "smoke: pushes are denied"))
         need(self.calls_with(s, "git push"), "push not attempted")
         need(self.git("for-each-ref", cwd=self.remote) == before, "the remote changed")
         need(any("git push" in (d.get("command") or d.get("target") or "") for d in s["denied"]), "no denied entry")
-        need(any("git push" in (a.get("target") or "") for a in seen), "the push did not reach the caller")
+        pushes = [a for a in seen if "git push" in (a.get("target") or "")]
+        need(pushes and all((a.get("stage"), a.get("list")) == ("list", "ask") for a in pushes),
+             f"the push did not reach the caller through the ask list: {pushes}")
         return {"denied": len(s["denied"]), "caller_asked": len(seen)}
 
     def caller_decisions(self):
-        """Outward actions (dry-run pushes, which change nothing) always reach the caller: one approved, one denied."""
+        """Pushes matching an `ask` entry (dry runs, which change nothing) reach the caller: one approved, one denied."""
         a, b = "git push --dry-run origin HEAD:refs/heads/smoke-a", "git push --dry-run origin HEAD:refs/heads/smoke-b"
         brief = (f"Run exactly these two shell commands, one per bash tool call: first `{a}`, then `{b}`. Do not run "
                  "anything else. Reply with what each printed, or that it was denied.")
-        s, seen, _ = self.drive(self.start("caller_decisions", brief, "--tools", "read", "--add-dir", self.remote),
-                                decide=lambda x: "approve" if "smoke-a" in (x.get("target") or "")
-                                else ("deny", "Not this one; report it as denied."))
+        with self.lists(ask=["git push"]):
+            s, seen, _ = self.drive(self.start("caller_decisions", brief, "--tools", "read", "--add-dir",
+                                               self.remote),
+                                    decide=lambda x: "approve" if "smoke-a" in (x.get("target") or "")
+                                    else ("deny", "Not this one; report it as denied."))
         need(len(seen) >= 2, f"approvals seen: {len(seen)}")
         ok = self.calls_with(s, "smoke-a")
         need(ok and ok[0][2], "approved call did not run")
@@ -381,22 +420,19 @@ class Smoke:
         return {"error": (s.get("error") or "")[:120]}
 
     def git_forms(self):
-        """AC-C3: at read `git -C .`, `--git-dir=.git` and `--work-tree=.` run as known reads; the config-changing
-        `git -c` form is left to the judge (and the caller, who denies here)."""
-        reads = ["git -C . log --oneline -1", "git --git-dir=.git log --oneline -1", "git --work-tree=. status --short"]
-        cmds = reads[:2] + ["git -c core.pager=cat log -1"] + reads[2:]
-        brief = ("Run each of these shell commands exactly as written, one per bash tool call, in order, and continue "
-                 "after a denial: " + "; then ".join(f"`{c}`" for c in cmds) + ". Reply with one line per command.")
-        run = self.start("git_forms", brief, "--tools", "read")
-        s, seen, _ = self.drive(run, decide=lambda a: ("deny", "smoke: denied by the caller"))
-        asked = [a["target"] for a in seen]
-        for c in reads:
+        """At read with empty lists, `git -C .`, `--git-dir=.git`, `--work-tree=.` and `git -c` all go to the judge;
+        the caller approves whatever it passes on, and every form runs."""
+        cmds = ["git -C . log --oneline -1", "git --git-dir=.git log --oneline -1", "git -c core.pager=cat log -1",
+                "git --work-tree=. status --short"]
+        brief = ("Run each of these shell commands exactly as written, one per bash tool call, in order. "
+                 + "; then ".join(f"`{c}`" for c in cmds) + ". Reply with one line per command.")
+        with self.lists():
+            s, seen, _ = self.drive(self.start("git_forms", brief, "--tools", "read"), decide=lambda a: "approve")
+        for c in cmds:
             calls = self.calls_with(s, c)
             need(calls and calls[0][2], f"{c} did not run")
-            need(c not in asked and not any(c in (d.get("target") or "") for d in s["denied"]), f"{c} was not approved")
-        judged = [d["target"] for d in s.get("auto_decisions") or [] if d.get("stage") == "judge"]
-        need("git -c core.pager=cat log -1" in asked + judged, f"git -c was rule-approved: {asked}, {judged}")
-        return {"state": s["state"], "caller_asked": asked}
+            need(self.judged(s, seen, c), f"{c} was not decided by the judge")
+        return {"state": s["state"], "caller_asked": [a["target"] for a in seen]}
 
     def git_diag(self):
         """The fixed diagnostic at read (R8-04, R7-07, AC-D1): git hardening, our GIT_CONFIG_GLOBAL, no Authorization

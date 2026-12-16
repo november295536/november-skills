@@ -69,14 +69,18 @@ Every tool call Copilot makes goes through one chain:
 ```
 
 Matching is deliberately simple:
-- A command line is split into commands on `&&`, `||`, `;`, `|` and newlines, and each command into words with shell
-  quoting.
+- A command line is split into commands on `&&`, `||`, `;`, `|`, a single `&` and newlines, and each command into
+  words with shell quoting. An entry must itself be one command.
 - An entry matches when its words are the leading words of a command. A trailing `*` on the last word matches any
   suffix, so `test:*` matches `test:unit`.
 - Variables are not expanded, and `sh -c`, `eval` and script files are not looked into.
 - A line that cannot be split matches nothing, so it goes to the judge.
 - For a whole line: deny if any command matches `deny`; else caller if any matches `ask`; else approved only if every
-  command matches `allow`; otherwise the judge.
+  command matches `allow`; otherwise the judge. `allow` never approves a line that contains a command or process
+  substitution (`$(…)`, backticks, `<(…)`, `>(…)`), since it runs commands no entry was checked against.
+- A call the lists do not decide always reaches the judge: the hook asks for every such call, so no tool is left to
+  the runtime's own defaults. An `ask` match still lets the runtime run its assessment; the caller decides and the
+  assessment is ignored.
 
 The lists make common forms take a fixed route; they do not promise to catch every variant. The judge and the caller
 are the backstop. The `copilot:delegate` agent approves an action that leaves the machine only when its request
@@ -85,6 +89,9 @@ granted that exact action.
 There are no built-in allow or ask rules and no level above `auto`. Two things are fixed:
 - At `read`, the OS sandbox blocks every local write except to the run's scratch directory.
 - A request to run outside the sandbox is refused.
+
+Copilot also cannot drive its own run: a command whose first word is this CLI (by its basename) followed by one of
+its control verbs is refused before the lists.
 
 A test run on 2026-12-16 compared the two set-ups on the same review task with gpt-6.2-sol at `auto`: the built-in
 rules, against everything going to the judge. With no rules the judge approved 24 of 25 calls and passed one
