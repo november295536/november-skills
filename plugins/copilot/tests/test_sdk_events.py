@@ -87,6 +87,27 @@ class Fixtures(unittest.TestCase):
                 self.assertTrue(se.recorded(e["type"]))
 
 
+class ToolCallCounts(unittest.TestCase):
+    """Each call once, by its final verdict."""
+
+    def test_the_denied_fixture(self):
+        # ls -R: an id-less list denial, then the denied completion of the same call
+        self.assertEqual(analysed("denied")["calls"], {"allowed": 2, "denied": 4})
+
+    def test_a_denied_completion_without_a_start_is_a_call(self):
+        ev = [{"type": "tool.execution_start", "data": {"toolCallId": "c1", "toolName": "bash",
+                                                         "arguments": {"command": "ls"}}},
+              {"type": "tool.execution_complete", "data": {"toolCallId": "c1", "success": True}},
+              {"type": "tool.execution_complete", "data": {"toolCallId": "c2", "success": False,
+                                                            "error": {"code": "denied", "message": "nope"}}}]
+        self.assertEqual(se.analyse_sdk(ev)["calls"], {"allowed": 1, "denied": 1})
+
+    def test_an_id_less_record_nothing_covers_counts_once(self):
+        ev = [{"type": se.DECISION, "data": {"tool": "bash", "target": "rm x", "verdict": "deny",
+                                             "tool_call_id": None}}]
+        self.assertEqual(se.analyse_sdk(ev)["calls"], {"allowed": 0, "denied": 1})
+
+
 class Module(unittest.TestCase):
     def test_stdlib_only_and_no_sdk_import(self):
         with open(LIB) as f:

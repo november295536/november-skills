@@ -146,9 +146,28 @@ USAGE_KEYS = {"inputTokens": "input_tokens", "cacheReadTokens": "cached_tokens",
               "cacheWriteTokens": "cache_write_tokens", "outputTokens": "output_tokens"}
 
 
-def _call(calls, call_id, i):
-    """One entry per tool call; an id-less call counts on its own."""
-    calls.setdefault(call_id or f"@{i}", True)
+def _call(calls, loose, call_id, tool, target, denied):
+    """One entry per tool call id, denied once any record of it is a denial; id-less records go to `loose`."""
+    if not call_id:
+        loose.append({"tool": tool, "target": target, "denied": denied})
+        return
+    c = calls.setdefault(call_id, {"tool": tool, "target": target, "denied": False})
+    c["tool"], c["target"] = c["tool"] or tool, c["target"] or target
+    c["denied"] = c["denied"] or denied
+
+
+def _count_calls(calls, loose):
+    """{allowed, denied}: each call once, by its final verdict. An id-less record is a call of its own only when no
+    call with an id has its tool and target."""
+    own = []
+    for rec in loose:
+        same = [c for c in calls.values() if (c["tool"], c["target"]) == (rec["tool"], rec["target"])]
+        if not same:
+            own.append(rec["denied"])
+        elif rec["denied"] and not any(c["denied"] for c in same):
+            same[0]["denied"] = True
+    verdicts = [c["denied"] for c in calls.values()] + own
+    return {"allowed": verdicts.count(False), "denied": verdicts.count(True)}
 
 
 def _deny(denied, by_id, call_id, tool, target, reason, ours):
@@ -174,6 +193,7 @@ def analyse_sdk(events, removed_tools=()):
          "questions": [], "control": [], "usage": dict.fromkeys(USAGE_KEYS.values(), 0), "calls": {},
          "turns": 0, "sent": False, "warnings": []}
     starts, denied_ids = {}, {}  # denied_ids: tool_call_id -> entry
+    loose_calls = []
     queued, settled = {}, set()  # queued: request_id -> mode, owed a result; settled: ids sent or dropped
     steered, confirmed = {}, set()  # request_id -> message id of an immediate send; ids seen as user.message
     samples, interrupts = [], []
@@ -236,7 +256,8 @@ def analyse_sdk(events, removed_tools=()):
         elif t == "tool.execution_start":
             starts[d.get("toolCallId")] = d
             a["tool_calls"] += 1
-            _call(a["calls"], d.get("toolCallId"), i)
+            _call(a["calls"], loose_calls, d.get("toolCallId"), d.get("toolName"), tool_target(d.get("arguments")),
+                  False)
             if main:
                 last_tool = i
         elif t == "tool.execution_complete":
@@ -246,12 +267,14 @@ def analyse_sdk(events, removed_tools=()):
             name, target = s.get("toolName"), tool_target(s.get("arguments"))
             err = d.get("error") if isinstance(d.get("error"), dict) else {}
             if not d.get("success") and err.get("code") == "denied":
+                _call(a["calls"], loose_calls, d.get("toolCallId"), name, target, True)
                 _deny(a["denied"], denied_ids, d.get("toolCallId"), name, target, err.get("message"), False)
             if name == "bash":
                 code = (d.get("shellExecution") or {}).get("exitCode")
                 a["commands"].append({"command": target, "exit": code, "ran": bool(d.get("success"))})
         elif t == DECISION:
-            _call(a["calls"], d.get("tool_call_id"), i)
+            _call(a["calls"], loose_calls, d.get("tool_call_id"), d.get("tool"), d.get("target"),
+                  d.get("verdict") == "deny")
             entry = {k: d.get(k) for k in ("tool_call_id", "tool", "target", "stage", "list", "verdict", "reason",
                                            "judge")}
             # one entry per call: a later record of the same call is its final verdict, but a refusal is final
@@ -333,8 +356,7 @@ def analyse_sdk(events, removed_tools=()):
     a["final_message"] = answer[-1] if answer else ""  # what --schema checks: the turn's last answer message
     a["messages"] = [c for _, c in a["messages"]]
     a["subagents"] = list(a["subagents"].values())
-    # every denied entry is one of the calls counted (its decision or its start)
-    a["calls"] = {"allowed": max(0, len(a["calls"]) - len(a["denied"])), "denied": len(a["denied"])}
+    a["calls"] = _count_calls(a["calls"], loose_calls)
     if a["disabled_tools"] is None:
         a["disabled_tools"] = list(removed_tools)
     # An unknown model fails before any model call (G7), so an unmeasured run cost nothing.
