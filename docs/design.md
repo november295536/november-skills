@@ -56,7 +56,7 @@ Every tool call Copilot makes goes through one chain:
 
 1. **The user's lists** in `config.json` `permissions`, all empty by default:
    - `deny`: refused, no one is asked;
-   - `ask`: skips the judge and goes to the caller;
+   - `ask`: goes to the caller; the runtime may still assess it, and that assessment is ignored;
    - `allow`: approved.
 
    Precedence is deny > ask > allow, as in Claude Code.
