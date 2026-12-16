@@ -125,6 +125,17 @@ PATH.
   600 s.
 - **Disk space**: runs are kept in `~/.cache/copilot-delegate`; `copilot-delegate gc` prunes old ones.
 
+## Other agents
+
+Untested outside Claude Code. The `copilot-delegate` command runs on its own, so any agent that can run shell
+commands (Codex or Antigravity, for example) can use it: clone this repository and symlink
+`plugins/copilot/bin/copilot-delegate` and `plugins/copilot/bin/copilot-delegate-setup` into a directory on PATH.
+Point the agent at `plugins/copilot/skills/delegate-cli/SKILL.md` as its reference, with the model picks in
+`plugins/copilot/skills/delegate/models.example.md`; the loop of `run`, `wait`, `decide` and `send` is then that
+agent's job. Not available there: the `copilot:delegate` agent, the skills' loading, and the runtime download at
+session start. The runtime instead downloads on first use (commands report "setup in progress" until it is done),
+or run `copilot-delegate-setup --wait`.
+
 ## Development
 
 Run the offline suite with `(cd plugins/copilot && python3 -m unittest discover -s tests)`, on Python 3.11 and 3.15.
