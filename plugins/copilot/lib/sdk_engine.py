@@ -689,16 +689,12 @@ async def run_session(client, req, started, rec, state, host):
 async def converse(ctl, session, rec, stage, req, host):
     """The run's turns after the first send, until the run-end rule holds: the session is idle, every message sent
     is confirmed and the FIFO is empty; then the next enqueued message, else the follow-up when one is wanted, else
-    the end. An interrupt without a message ends it at once."""
+    the end."""
     followed = False
     while True:
         stage[0] = "turn"
         await ctl.settled()
-        if ctl.ending:
-            return
         await sample(session, rec, "idle")
-        if ctl.ending:
-            return
         if not ctl.quiet():
             continue
         if ctl.fifo:
@@ -724,7 +720,7 @@ async def followup(ctl, session, rec, stage, req, host):
     whose check found no need (an answer, or changed files) ends as its turn left it."""
     stage[0] = "followup check"
     verdict = await asyncio.to_thread(host.followup_check)
-    if ctl.ending or ctl.fifo or not ctl.quiet():
+    if ctl.fifo or not ctl.quiet():
         return None
     if verdict is None:
         return False
@@ -733,7 +729,7 @@ async def followup(ctl, session, rec, stage, req, host):
         await sample(session, rec, "followup")
         # The check and the sample take time: decide again right before the (billable) send.
         halt_check(req, host)
-        if ctl.ending or ctl.fifo or not ctl.quiet():
+        if ctl.fifo or not ctl.quiet():
             return None  # an interrupt or a message came during the sample: it goes first
         if req["deadline"] - time.time() < req["followup_min"]:
             verdict = "insufficient time"
@@ -756,19 +752,17 @@ def halt_check(req, host):
 
 class Control:
     """The supervisor's side of the control channel (plan §1): the inbox poll, the FIFO of enqueued messages,
-    interrupts, and the run-end rule. V5 (phase 8, live): every message sent, steering included, is confirmed by a
-    main-agent user.message carrying the messageId session.send returned; an immediate message sent while the
-    session is idle runs as a turn of its own (delivery "idle"), and pending_messages.modified names no message."""
+    interrupts that continue with a message, and the run-end rule. V5 (phase 8, live): every message sent is confirmed
+    by a main-agent user.message carrying the messageId session.send returned."""
 
     def __init__(self, run_dir, rec, session, state, gt, schema=None):
         self.run_dir, self.rec, self.session, self.state, self.gt = run_dir, rec, session, state, gt
-        self.schema = schema  # --schema: sent with every message but an immediate one (the SDK forbids it there)
+        self.schema = schema  # --schema: sent with every message
         self.fifo = collections.deque()  # (request_id, prompt) of accepted enqueue messages
         self.unconfirmed = {}  # message id -> request id: sent, not yet seen as a user.message
         self.sending = 0  # session.send calls in flight
         self.acting = False  # a request is being handled
         self.admitting = True
-        self.ending = False  # an interrupt without a message ends the run
         if run_dir:
             control.prepare(run_dir)
 
@@ -779,29 +773,27 @@ class Control:
         return not (self.rec.busy or self.sending or self.acting or self.unconfirmed)
 
     async def settled(self):
-        """Until the run-end rule holds, or an interrupt ends the run (its turn may never go idle)."""
+        """Until the run-end rule holds."""
         while True:
             self.rec.changed.clear()
-            if self.ending or self.quiet():
+            if self.quiet():
                 return
             await self.rec.changed.wait()
 
     def finish(self):
         """Stop admitting requests if the run may end now. Synchronous, so no request is acted on between the check
         and the close."""
-        if self.fifo or self.ending or not self.quiet():
+        if self.fifo or not self.quiet():
             return False
         self.admitting = False
         return True
 
-    async def send(self, prompt, kind, rid=None, mode=None):
+    async def send(self, prompt, kind, rid=None):
         """Our record first (a lost supervisor's run then owes this message a result), then session.send."""
         self.rec.own(sdk_events.SEND, {"kind": kind, "request_id": rid})
         self.state["sent"] = True
         self.sending += 1
-        kw = {"mode": mode} if mode else {}
-        if self.schema is not None and mode != "immediate":
-            kw["response_schema"] = self.schema
+        kw = {} if self.schema is None else {"response_schema": self.schema}
         try:
             mid = await asyncio.wait_for(self.session.send(prompt, **kw), self.gt)
         finally:
@@ -846,16 +838,16 @@ class Control:
             return False
         t, qid = request.get("type"), request.get("id")
         if t in ("answer", "approve", "deny"):
-            if not (qid is None or isinstance(qid, str)) or (t == "approve" and qid is None):
+            if not isinstance(qid, str):
                 return False
             if t == "answer":
                 text, choice = request.get("text"), request.get("choice")
                 return (text is None) != (choice is None) and (
                     isinstance(text, str) or isinstance(choice, int) and not isinstance(choice, bool))
             return request.get("reason") is None or isinstance(request.get("reason"), str)
-        if t == "send":
-            return request.get("mode") in ("immediate", "enqueue") and isinstance(prompt, str) and prompt.strip()
-        return t == "interrupt" and (prompt is None or isinstance(prompt, str) and prompt.strip())
+        if t == "send" and request.get("mode") != "enqueue":
+            return False
+        return t in ("send", "interrupt") and isinstance(prompt, str) and bool(prompt.strip())
 
     async def handle(self, path, request):
         if not self.valid(request):
@@ -893,12 +885,7 @@ class Control:
             if t == "answer":
                 q = pol.questions.answer(request.get("id"), request.get("text"), request.get("choice"))
                 return {"accepted": True, "question_id": q.id}
-            if t == "approve":
-                a = pol.approvals.resolve(request["id"], "approve", request.get("reason"))
-            elif request.get("id") is None:
-                a = pol.approvals.deny_only(request.get("reason"))
-            else:
-                a = pol.approvals.resolve(request["id"], "deny", request.get("reason"))
+            a = pol.approvals.resolve(request["id"], t, request.get("reason"))
             return {"accepted": True, "approval_id": a.id, "verdict": a.verdict}
         except (policy_mod.ApprovalError, policy_mod.QuestionError) as e:
             return dict(e.payload, accepted=False, reason="refused")
@@ -917,25 +904,14 @@ class Control:
             await inflight.drain()
 
     async def on_send(self, request):
-        if request["mode"] == "enqueue":
-            self.fifo.append((request["request_id"], request["prompt"]))
-            self.record(request, accepted=True)
-            self.publish_queue()
-            return {"accepted": True, "mode": "enqueue", "message_id": None, "queued": len(self.fifo)}
-        try:
-            mid = await self.send(request["prompt"], "immediate", request["request_id"], mode="immediate")
-        except Exception:
-            self.record(request, accepted=False)  # its SEND record then owes nothing (analyse_sdk)
-            raise
-        self.record(request, accepted=True, message_id=mid)
-        return {"accepted": True, "mode": "immediate", "message_id": mid, "queued": len(self.fifo)}
+        self.fifo.append((request["request_id"], request["prompt"]))
+        self.record(request, accepted=True)
+        self.publish_queue()
+        return {"accepted": True, "mode": "enqueue", "message_id": None, "queued": len(self.fifo)}
 
     async def on_interrupt(self, request):
-        """session.abort(); with a message the run continues with it, else it ends aborted / interrupted (X4). The
-        interrupt is recorded once the aborted turn has ended, so its record follows every message of that turn."""
-        prompt = request.get("prompt")
-        if not prompt:
-            self.admitting = False
+        """session.abort(), then the run continues with the message. The interrupt is recorded once the aborted turn
+        has ended, so its record follows every message of that turn."""
         self.drop_queue()
         await self.resolve_pending("interrupt")
         busy, idles = self.rec.busy or self.sending or bool(self.unconfirmed), self.rec.idles
@@ -944,9 +920,6 @@ class Control:
             await asyncio.wait_for(self.session.abort(), ABORT_TIMEOUT)
         except asyncio.TimeoutError:
             self.state["warnings"].append(f"session.abort did not answer within {ABORT_TIMEOUT:g} s")
-        except Exception:
-            self.admitting = True  # the run goes on: later requests are still acted on
-            raise
         if busy:
             # The aborted turn's idle, before the continuation's message: so the run-end rule never takes that
             # idle for the end of the continuation.
@@ -955,15 +928,11 @@ class Control:
                 await asyncio.sleep(0.05)
         for mid, rid in list(self.unconfirmed.items()):
             if mid not in self.rec.confirmed and rid is not None:
-                self.rec.own(sdk_events.CONTROL, {"request_id": rid, "type": "send", "mode": "immediate",
-                                                  "dropped": True})
+                self.rec.own(sdk_events.CONTROL, {"request_id": rid, "type": "send", "dropped": True})
         self.unconfirmed.clear()
-        self.record(request, accepted=True, continues=bool(prompt))
-        if prompt:
-            await self.send(prompt, "interrupt", request["request_id"])
-        else:
-            self.ending = True
-        return {"interrupted": True, "continues": bool(prompt)}
+        self.record(request, accepted=True, continues=True)
+        await self.send(request["prompt"], "interrupt", request["request_id"])
+        return {"interrupted": True, "continues": True}
 
     def close(self):
         """Run end (plan §1, R5-13): (1) stop admitting, (2) answer every request left and write all receipts, (3)

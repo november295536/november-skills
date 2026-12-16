@@ -524,17 +524,6 @@ class PendingApprovals(unittest.TestCase):
         self.assertEqual(a2.verdict, "deny")
         self.assertEqual(ap.pending(), [])
 
-    def test_deny_without_id(self):
-        ap = P.Approvals(clock=Clock())
-        with self.assertRaises(P.ApprovalError):
-            ap.deny_only()
-        ap.add({})
-        ap.add({})
-        with self.assertRaises(P.ApprovalError):
-            ap.deny_only()
-        ap.resolve("a1", "approve")
-        self.assertEqual(ap.deny_only("no").id, "a2")
-
     def test_deadline_clamp_and_immediate_deny(self):  # R3-16
         c = Clock(1000.0)
         ap = P.Approvals(timeout=600, run_deadline=1300.0, clock=c)

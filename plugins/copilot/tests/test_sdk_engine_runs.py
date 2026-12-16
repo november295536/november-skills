@@ -76,7 +76,7 @@ class FollowupHalt(unittest.TestCase):
         self.assertIsNone(e["halt"])
         self.assertIn(["sample", "followup"], e["calls"])
         self.assertEqual([c for c in e["calls"] if c[0] in ("send", "own")], [["send", "enqueue"]])
-        # An interrupt during the follow-up's sample ends the run: nothing is sent or recorded.
+        # An interrupt during the follow-up's sample: the follow-up is neither sent nor recorded.
         i = out["interrupt_during_followup"]
         self.assertEqual((i["halt"], i["calls"]), (None, [["sample", "idle"], ["sample", "followup"]]))
 

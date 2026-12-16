@@ -12,7 +12,7 @@ from unittest import mock
 control = cd.control
 
 
-def request(rid="r1", prompt="Steer.", type_="send", mode="immediate"):
+def request(rid="r1", prompt="Steer.", type_="send", mode="enqueue"):
     return {"request_id": rid, "type": type_, "mode": mode, "prompt": prompt, "at": control.stamp(0)}
 
 
@@ -29,7 +29,7 @@ class Protocol(unittest.TestCase):
     def test_the_hash_covers_the_payload_not_the_time(self):
         a, b = request(), dict(request(), at="later")
         self.assertEqual(control.request_hash(a), control.request_hash(b))
-        for change in ({"prompt": "Other."}, {"mode": "enqueue"}, {"type": "interrupt"}):
+        for change in ({"prompt": "Other."}, {"mode": None}, {"type": "interrupt"}):
             self.assertNotEqual(control.request_hash(a), control.request_hash(dict(a, **change)), change)
 
     def test_a_stored_reply_is_returned_and_another_payload_refused(self):
@@ -48,14 +48,14 @@ class Protocol(unittest.TestCase):
 
         def closing(run_dir):
             # The supervisor acts on the request and closes between the command's two looks (R5-13).
-            self.receipt(req, {"accepted": True, "mode": "immediate"})
+            self.receipt(req, {"accepted": True, "mode": "enqueue"})
             control.write_atomic(os.path.join(control.inbox(run_dir), control.CLOSED), {})
             return real(run_dir)
 
         self.assertFalse(os.path.exists(control.receipt_path(self.run_dir, "r1")))
         with mock.patch.object(control, "closed", closing):
             self.assertEqual(control.outcome(self.run_dir, "r1", digest),
-                             ("reply", {"accepted": True, "mode": "immediate"}))
+                             ("reply", {"accepted": True, "mode": "enqueue"}))
         self.assertEqual(control.outcome(self.run_dir, "r2", control.request_hash(request("r2"))), ("closed", None))
 
     def test_submit_writes_once_and_refuses_another_payload_under_a_pending_id(self):
@@ -83,9 +83,9 @@ class Protocol(unittest.TestCase):
     def test_close_answers_what_is_left_then_writes_closed(self):
         acted = request("a1")
         control.submit(self.run_dir, request("p1"))
-        control.submit(self.run_dir, request("p2", type_="interrupt", mode=None, prompt=None))
+        control.submit(self.run_dir, request("p2", type_="interrupt", mode=None, prompt="Instead."))
         control.submit(self.run_dir, acted)  # a second copy of a request already answered
-        self.receipt(acted, {"accepted": True, "mode": "immediate"})
+        self.receipt(acted, {"accepted": True, "mode": "enqueue"})
         with open(os.path.join(control.inbox(self.run_dir), f"{1:020d}-bad.json"), "w") as f:
             f.write("{torn")
         written = []
@@ -104,7 +104,7 @@ class Protocol(unittest.TestCase):
         self.assertEqual(control.read(control.receipt_path(self.run_dir, "p2"))["reply"],
                          {"accepted": False, "reason": "run ended", "interrupted": False, "continues": False})
         self.assertEqual(control.read(control.receipt_path(self.run_dir, "a1"))["reply"],
-                         {"accepted": True, "mode": "immediate"})
+                         {"accepted": True, "mode": "enqueue"})
         self.assertTrue(control.closed(self.run_dir))
         written.clear()
         with mock.patch.object(control, "write_atomic", log):

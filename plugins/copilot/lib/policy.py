@@ -295,15 +295,6 @@ class Approvals:
         self._publish([("resolve", a)])
         return a
 
-    def deny_only(self, reason=None):
-        """`deny` without --id: the only pending approval."""
-        with self.lock:
-            open_ = [a for a in self.items.values() if a.resolution is None]
-        if len(open_) != 1:
-            raise ApprovalError("no pending approval" if not open_ else "several approvals are pending; pass --id",
-                                pending=[a.id for a in open_])
-        return self.resolve(open_[0].id, "deny", reason)
-
     def expire(self):
         """Resolves every approval whose deadline has passed as a timeout; returns them."""
         out = []

@@ -160,11 +160,11 @@ def followup_halt(arg):
             cur["req"]["deadline"] = time.time() - 1
 
     class Ctl:
-        ending, fifo = False, ()
+        fifo = ()
         quiet = staticmethod(lambda: True)
 
         @staticmethod
-        async def send(prompt, kind, rid=None, mode=None):
+        async def send(prompt, kind, rid=None):
             calls.append(["turn", kind])
 
     sdk_engine.sample = sample
@@ -206,22 +206,22 @@ def converse_races(arg):
 
         class Ctl:
             fifo = collections.deque([("q1", "queued")] if case == "stop_before_queued" else [])
-            ending = False
+            acting = False
 
             async def settled(self):
                 return
 
             def quiet(self):
-                return True
+                return not self.acting
 
             def pop(self):
                 return self.fifo.popleft()
 
-            async def send(self, prompt, kind, rid=None, mode=None):
+            async def send(self, prompt, kind, rid=None):
                 calls.append(["send", kind])
 
             def finish(self):  # as Control.finish
-                return not (self.fifo or self.ending)
+                return not self.fifo
 
         ctl = Ctl()
 
@@ -232,7 +232,7 @@ def converse_races(arg):
             elif case == "enqueue_during_followup" and stage == "followup":
                 ctl.fifo.append(("q1", "queued"))
             elif case == "interrupt_during_followup" and stage == "followup":
-                ctl.ending = True
+                ctl.acting = True  # an interrupt being handled: its message goes first
 
         class Rec:
             @staticmethod
