@@ -632,7 +632,7 @@ async def run_session(client, req, started, rec, state, host):
                             approval_timeout=req.get("approval_timeout", 600), ask_timeout=req.get("ask_timeout", 600),
                             run_deadline=req["deadline"], on_decision=record_decision(rec),
                             on_waiting=waiting.publish, on_approval=waiting.on_approval,
-                            on_question=waiting.on_question)
+                            on_question=waiting.on_question, first_ids=req.get("first_ids"))
     waiting.pol = pol
     state["policy"] = pol
     inflight = state["inflight"] = Inflight()

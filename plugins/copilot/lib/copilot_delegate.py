@@ -868,7 +868,20 @@ def continue_source(rdir):
         if current_state(r)["state"] in ACTIVE:
             raise TurnActive(r)
     latest = max((m.get("conversation_seq", 0) for _, m in runs), default=0)
-    return dict(meta, conversation_id=conv, conversation_seq=latest + 1)
+    return dict(meta, conversation_id=conv, conversation_seq=latest + 1,
+                first_ids=next_decision_ids(r for r, _ in runs))
+
+
+def next_decision_ids(run_dirs):
+    """{"a": n, "q": m}: the first approval and question numbers after every id the earlier turns used."""
+    used = {"a": 0, "q": 0}
+    for rdir in run_dirs:
+        for e in sdk_events.read_events(os.path.join(rdir, "events.jsonl")):
+            d = e.get("data") if e.get("type") in (sdk_events.APPROVAL, sdk_events.QUESTION) else None
+            m = re.fullmatch(r"([aq])([0-9]+)", str((d or {}).get("id")))
+            if m:
+                used[m[1]] = max(used[m[1]], int(m[2]))
+    return {k: n + 1 for k, n in used.items()}
 
 
 # --- commands ------------------------------------------------------------------------------------------------------
@@ -1108,7 +1121,8 @@ def prepare_run(opts, brief, run_id, run_dir, created, sdk, resume=None):
             "concurrent_writers": writers, "warnings": warnings, "session_uuid": sid, "resumed": resumed,
             "resumed_from": resume["run_id"] if resume else None,
             "conversation_id": resume["conversation_id"] if resume else run_id,
-            "conversation_seq": resume["conversation_seq"] if resume else 0}
+            "conversation_seq": resume["conversation_seq"] if resume else 0,
+            "first_ids": resume["first_ids"] if resume else None}
     write_json_atomic(os.path.join(run_dir, "run.json"), meta)
     return meta
 
@@ -2278,7 +2292,8 @@ def sdk_request(run_dir, meta):
             "sandbox": meta["sandbox"], "deadline": meta["created"] + o["timeout"],
             "prompt": meta["prompt"], "gate_timeout": sdk_call_timeout(), "resume": bool(meta.get("resumed")),
             "followup_prompt": FOLLOWUP_PROMPT, "followup_min": followup_min_seconds(), "ask": ASK,
-            "ask_timeout": decision_timeout(), "approval_timeout": decision_timeout(), "schema": o.get("schema")}
+            "ask_timeout": decision_timeout(), "approval_timeout": decision_timeout(), "schema": o.get("schema"),
+            "first_ids": meta.get("first_ids")}
 
 
 # The runtime's built-in MCP servers (phase 4b live: configSource builtin), disabled on every run (AC-A5).

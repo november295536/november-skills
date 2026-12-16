@@ -656,6 +656,24 @@ class NextTurn(DecisionEnv):
             code, out = self.cli("send", r1["run_id"], "Go on.", *extra)
             self.assertEqual((code, out["kind"]), (3, "usage"), out)
 
+    def test_decision_ids_go_on_across_turns(self):
+        # A late decide for turn 1's q1 must not answer the next turn's first question.
+        out = self.start("--tools", "auto", turn=[ask("First?"), {"message": "got {answer}"}])
+        rid = out["run_id"]
+        self.assertEqual(out["question"]["id"], "q1")
+        self.assertEqual(self.cli("decide", rid, "q1", "answer", "red")[0], 0)
+        self.assertEqual(self.finish(rid)[0], 0)
+        self.save_scenario(turn=[ask("Second?"), {"message": "got {answer}"}])
+        code, out = self.cli("send", rid, "Go on.")
+        self.assertEqual(code, 0, out)
+        st = self.until(rid, lambda st: (st.get("question") or {}).get("text") == "Second?")
+        self.assertEqual(st["question"]["id"], "q2")
+        code, out = self.cli("decide", rid, "q1", "answer", "red")
+        self.assertEqual((code, out["kind"]), (3, "usage"), out)
+        self.assertEqual(self.cli("decide", rid, "q2", "answer", "blue")[0], 0)
+        code, s = self.finish(rid)
+        self.assertEqual((code, s["state"], s["questions"][0]["id"]), (0, "done", "q2"), s)
+
     def test_an_unapplied_assisted_mode_on_resume_warns_once(self):
         self.save_scenario(turn=[{"message": "done"}])
         code, r1 = self.run_sdk("--tools", "auto")

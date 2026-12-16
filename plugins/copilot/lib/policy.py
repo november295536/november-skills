@@ -230,12 +230,13 @@ class Approvals:
     gets the pending list after every add or resolution; `on_event(kind, approval)` ("add" or "resolve") is called
     after it, outside the lock, so the resolution is recorded before the caller's answer returns."""
 
-    def __init__(self, timeout=600, run_deadline=None, clock=time.time, on_change=None, on_event=None):
+    def __init__(self, timeout=600, run_deadline=None, clock=time.time, on_change=None, on_event=None, first=1):
         self.timeout, self.run_deadline, self.clock, self.on_change = timeout, run_deadline, clock, on_change
         self.on_event = on_event
         self.lock = threading.Lock()
         self.items = {}
         self.seq = 0
+        self.first = first  # ids go on across a conversation's turns, so a late decide cannot hit a new turn's call
 
     def _publish(self, events=()):
         if self.on_change:
@@ -257,7 +258,7 @@ class Approvals:
             deadline = now + self.timeout
             if self.run_deadline is not None:
                 deadline = min(deadline, self.run_deadline - APPROVAL_MARGIN)
-            a = Approval(f"a{self.seq}", dict(record), deadline)
+            a = Approval(f"a{self.first + self.seq - 1}", dict(record), deadline)
             self.items[a.id] = a
             events = [("add", a)]
             if deadline <= now:
@@ -372,12 +373,13 @@ class Questions:
     FALLBACK_ANSWER and a warning; after one timeout or MAX_QUESTIONS questions later ones get it at once. Callbacks
     as in Approvals."""
 
-    def __init__(self, timeout=300, run_deadline=None, clock=time.time, on_change=None, on_event=None):
+    def __init__(self, timeout=300, run_deadline=None, clock=time.time, on_change=None, on_event=None, first=1):
         self.timeout, self.run_deadline, self.clock = timeout, run_deadline, clock
         self.on_change, self.on_event = on_change, on_event
         self.lock = threading.Lock()
         self.items = {}
         self.seq = 0
+        self.first = first  # as in Approvals
         self.timed_out = False
         self.warnings = []
         self.generation = 0  # bumped by end(): a handler that arrived before a stop or interrupt is answered at once
@@ -402,7 +404,7 @@ class Questions:
             deadline = now + self.timeout
             if self.run_deadline is not None:
                 deadline = min(deadline, self.run_deadline - APPROVAL_MARGIN)
-            q = Question(f"q{self.seq}", text if isinstance(text, str) else str(text),
+            q = Question(f"q{self.first + self.seq - 1}", text if isinstance(text, str) else str(text),
                          [str(c) for c in choices or []], allow_freeform is not False, deadline)
             self.items[q.id] = q
             events = [("add", q)]
@@ -532,7 +534,7 @@ class Policy:
 
     def __init__(self, level, *, cwd, home, permissions=None, subagents=True, ask=True, approval_timeout=600,
                  ask_timeout=600, run_deadline=None, clock=time.time, on_decision=None, on_waiting=None,
-                 on_approval=None, on_question=None):
+                 on_approval=None, on_question=None, first_ids=None):
         if level not in LEVELS:
             raise ValueError(f"unknown tool level {level!r}")
         self.level, self.home = level, home
@@ -544,8 +546,11 @@ class Policy:
         # Off when the runtime refused permission mode assisted: what the lists leave then goes to the caller.
         self.judge = True
         self.on_decision = on_decision
-        self.approvals = Approvals(approval_timeout, run_deadline, clock, on_waiting, on_approval)
-        self.questions = Questions(ask_timeout, run_deadline, clock, on_event=on_question)
+        first_ids = first_ids or {}
+        self.approvals = Approvals(approval_timeout, run_deadline, clock, on_waiting, on_approval,
+                                   first=first_ids.get("a", 1))
+        self.questions = Questions(ask_timeout, run_deadline, clock, on_event=on_question,
+                                   first=first_ids.get("q", 1))
         self.clock = clock
         self.lock = threading.Lock()
         self.decisions, self.denied, self.warnings = [], [], []
