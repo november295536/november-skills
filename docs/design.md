@@ -51,6 +51,7 @@ Output: the end report is text, everything else one JSON object. `status` exits 
   own scratch directory.
 - `auto` (default): Copilot can also edit files, build, test and install inside its working tree.
 - `--isolate`: work in a clone and return a patch; the caller's checkout is untouched.
+- `--schema`: always sent with `strict: true`, so each provider's strict-mode rules apply on top of the schema.
 
 Settings (`~/.config/copilot-delegate/config.json`), not flags: `subagents` (default on), `account` (see Environment),
 `permissions` (see Approvals).
@@ -144,6 +145,10 @@ summary.json's decisions.
 ## Files
 
 - State: `~/.cache/copilot-delegate/runs/TURN_ID/` (summary.json, answer.md, events, diff.patch), one per turn.
+  A turn's summary also records `resumed_from` and the conversation's `session_uuid`. The event stream is
+  `events.jsonl` while the turn runs and `events.jsonl.xz` after it ends.
+- `gc` prunes a conversation's turns together. A pruned run keeps its summary, answer, messages, diff, brief, the
+  model's files under `home/session-state/<uuid>/` and the compressed events; only one `gc` runs at a time.
 - Settings and model picks: `~/.config/copilot-delegate/` (`config.json`, `models.md`).
 - Repo: the plugin is `plugins/copilot/` (installed by users). Design and plans live in `docs/` at the repo root,
   which is not installed.

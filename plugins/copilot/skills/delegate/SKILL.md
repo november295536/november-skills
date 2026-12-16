@@ -5,10 +5,9 @@ description: Hand a task to a GitHub Copilot model (GPT, Gemini, Grok, Claude) f
 
 # delegate — run a task on a Copilot model
 
-`copilot-delegate` (on PATH while this plugin is enabled) runs one task on one Copilot model in a headless session.
-Use the **`copilot:delegate` agent**: it writes the brief, picks the model, launches and supervises the runs,
-decides every tool call and question that reaches it, verifies the result and returns a short report, so none of
-the run reaches your context.
+Hand the task to the **`copilot:delegate` agent**. It writes the brief, picks the model, runs and supervises Copilot,
+decides the tool calls and questions, checks the result and returns a short report; none of the run reaches your
+context.
 
 ```
 Agent({
@@ -26,19 +25,14 @@ The agent sees only your prompt. State:
 - **Goal** and **inputs**: paths, diff range, files to read.
 - **Deliverable**: the shape of the result (a findings list, an answer, a patch).
 - **cwd**: the directory to work in (default: the current one).
-- **Level**: `read` (review, research, diagnosis; writes nothing) or `auto` (implementation).
-- **Outward actions**: the exact actions outside this machine the task covers, if any (push, PR or comment,
-  publish, deploy, cloud changes, messages to others), each with its target. The agent approves only those when
-  Copilot asks for them, and denies the rest; the report lists every denial.
+- **Level**: `read` for review, research and diagnosis (changes no files); `auto` for implementation.
+- **Outward actions**: each action outside this machine the task covers (push, PR or comment, publish, deploy,
+  cloud changes, messages to others), with its target. Everything else is denied; the report lists each denial.
 - **Models**: a model or family, "one per family", or nothing (it picks from models.md).
-- Optional: a time budget, a test command to run as verification, whether to apply a returned patch.
+- Optional: a time budget, a test command to run as verification, "apply the patch".
 
-The agent never asks back: on an ambiguous request it takes the reasonable reading and states the assumption. At
-`auto`, a run that would write while the tree has uncommitted changes, or several runs that write at once, work in
-a clone (never at `read`); the report then hands back the patch (`diff_file` with `apply_cmd`), applied only when
-the request said so. An in-place run gives `undo_cmd`.
-
-One agent per request; a multi-vendor review is one request. Unrelated tasks get one agent each.
+On an ambiguous request the agent takes the reasonable reading and states it; it never asks back. One agent per
+request; a multi-vendor review is one request, unrelated tasks get one agent each.
 
 ## The report
 
@@ -52,25 +46,22 @@ assumptions: <if any>
 files: answer_file, diff_file
 ```
 
-Copilot's output is checked by the agent, but it is still a second opinion: weigh it before acting on it.
+An implementation works in your tree and gives `undo_cmd`; when your tree has uncommitted changes it works in a
+clone and hands back a patch (`diff_file`, `apply_cmd`), applied only when you ask. Weigh the result as a second
+opinion before acting on it.
 
 ## Follow-ups
 
-Continue the same agent with `SendMessage({to: <agent id>, message: "..."})` ("dig deeper on #3", "apply the
-patch", "also check X"); it keeps its runs and continues their conversations. Use the agent id the spawn returned;
-don't spawn it with
+Continue the same agent with `SendMessage({to: <agent id>, message: "..."})`: "dig deeper on #3", "also check X",
+"apply the patch". Use the agent id the spawn returned; don't spawn it with
 `name:` (a named spawn can skip the agent's preloaded CLI reference).
 
 ## Permissions
 
-In the default permission mode, allow `Bash(copilot-delegate:*)` so the agent's calls do not prompt you; auto mode
-needs no rule.
-
-Each of Copilot's tool calls goes through fixed refusals, then your `permissions` lists in
-`~/.config/copilot-delegate/config.json` (`deny`, `ask`, `allow`, all empty by default), then Copilot's judge, then
-the agent. See the `copilot:delegate-cli` skill for the matching.
+In the default permission mode, allow `Bash(copilot-delegate:*)` so the agent's calls do not prompt you. Commands
+that must always reach the agent go in the `ask` list of `~/.config/copilot-delegate/config.json` (README).
 
 ## Direct use
 
-To run `copilot-delegate` yourself (scripts, debugging, a decision you want to hold), load the
-`copilot:delegate-cli` skill: every command, option, output and exit code, and the models reference.
+To run `copilot-delegate` yourself, load the `copilot:delegate-cli` skill: every command, option, output and exit
+code, and the models reference.

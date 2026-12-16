@@ -91,9 +91,9 @@ class SkillDoc(unittest.TestCase):
 
     def test_the_tools_levels_and_parity_notes(self):
         doc = text()
-        for needle in ("`--tools read\\|auto`", "waiting_approval", "waiting_input", "events.jsonl",
+        for needle in ("`--tools read\\|auto`", "waiting_approval", "waiting_input", "events_file",
                        "decide ID aN approve|deny [REASON]", "decide ID qN answer TEXT|-",
-                       "send ID (MESSAGE | --prompt-file F|-)", "a lone final `*` matches zero or more", "unpriced", "interrupted", "strict: true", "--now",
+                       "send ID (MESSAGE | --prompt-file F|-)", "a lone final `*` matches zero or more", "unpriced", "interrupted", "xz -dc", "--now",
                        "same ID", "tool calls: 41 allowed, 3 denied"):
             self.assertIn(needle, doc)
 

@@ -54,9 +54,9 @@ denied, read the file with your file-view tool." At `read`, name the commands th
 neutrally.
 
 Runs work in place. At `auto` only, add `--isolate` when the tree has uncommitted changes (`git status` is not
-clean) or several runs would write at once; never at `read`. The clone has no remote named origin, and the caller's
-uncommitted changes are already staged in it and part of the diff baseline: a brief for a clone names no push, and
-its commits stage only the task's files. `--timeout` is the time left before the deadline, if there is one.
+clean) or several runs would write at once; never at `read`. In a clone, brief no push; the caller's uncommitted
+changes are already in it, so its commits take only the task's files. `--timeout` is the time left before the
+deadline, if there is one.
 
 ## 4. Supervise
 
@@ -75,8 +75,8 @@ At the deadline, `stop ID` the runs still active and report `partial`.
 ## 5. Decide
 
 A call reaches you by one of three routes: it matched the user's `ask` list; the judge passed it on because it acts
-outside this machine or the judge was unsure; or the run warned that the judge is off or its instructions could not
-be set. After such a warning, treat every approval as possibly outward. Classify the whole command and what it
+outside this machine or the judge was unsure; or the run warned about the judge. If a run warns about the judge,
+treat every approval as possibly outward. Classify the whole command and what it
 does, not just its program (`awk` with `system()` or `>` writes; `find -exec` runs commands).
 
 - **Approve** only what the task clearly covers: reads inside the run's roots (cwd, `--add-dir`, its tmp); at
