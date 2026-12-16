@@ -270,6 +270,15 @@ class HookTable(unittest.TestCase):
         b = Boom("read", cwd=T.cwd, home=T.home)
         self.assertEqual(verdict_of(b.pre_tool_use({"toolName": "bash", "toolArgs": {"command": "ls"}})), "deny")
         self.assertEqual(asyncio.run(b.on_permission({"kind": "shell", "full_command_text": "ls"}))["kind"], "reject")
+        self.assertEqual(asyncio.run(b.on_permission({"kind": "shell", "full_command_text": "ls",
+                                                      "toolCallId": "t9"}))["kind"], "reject")
+        self.assertEqual([d["tool_call_id"] for d in b.decisions], [None, "t9"])  # counted against its call
+
+        class Broken:  # a request whose fields raise: still refused, with no id
+            def __getattr__(self, name):
+                raise RuntimeError(name)
+        self.assertEqual(asyncio.run(b.on_permission(Broken()))["kind"], "reject")
+        self.assertEqual(b.decisions[-1]["tool_call_id"], None)
         with open(P.__file__) as f:
             self.assertIsNone(re.search(r'permissionDecision"?\s*[:=]\s*"allow"', f.read()))
 

@@ -782,7 +782,12 @@ class Policy:
                 self._record(d, tool=tool, target=target, tool_call_id=tcid, agent_id=agent)
         except Exception as e:  # noqa: BLE001 - a handler failure must refuse
             d = Decision("deny", f"policy error: {e.__class__.__name__}")
-            self._record(d, tool=str(_value(_get(request, "kind"))), target="", tool_call_id=None, agent_id=None)
+            try:  # the id makes the denial count against that call; the request may be what broke the handler
+                kind, tcid = _value(_get(request, "kind")), _get(request, "tool_call_id", "toolCallId")
+            except Exception:  # noqa: BLE001
+                kind, tcid = None, None
+            self._record(d, tool=str(kind), target="", tool_call_id=tcid if isinstance(tcid, str) else None,
+                         agent_id=None)
         if d.verdict == "approve":
             return {"kind": "approve-once"}
         return {"kind": "reject", "feedback": d.reason}

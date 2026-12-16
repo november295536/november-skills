@@ -89,8 +89,8 @@ the first line, then `usage:`, `tool calls:`, `details:` with the path of its su
 - `kind: setup`, "in progress": run `copilot-delegate-setup --wait` with the Bash timeout at the time left (at
   most 600000 ms), recompute the time left, and repeat the command once if a whole second remains;
 - `kind: setup`, "setup failed", or `copilot-delegate-setup --wait` exits 1: report `failed` with the `log` path;
-- `send` that printed a `request_id` (the run did not reply in time): repeat it once with `--request-id` and that id,
-  so the message is not delivered twice;
+- `send` whose error says the run's supervisor did not reply: repeat it once with `--request-id` and the printed
+  `request_id`, so the message is not delivered twice (a refused `--now` is not retried this way);
 - any other exit 1: retry once, then report `failed`.
 
 Before every retry, recompute the time left: none left, no retry; otherwise it is the new `--timeout` of a `run` in
