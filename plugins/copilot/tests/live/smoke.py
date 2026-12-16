@@ -184,8 +184,9 @@ class Smoke:
 
     @staticmethod
     def approve_only(cmds):
-        """A caller that approves the listed commands and denies anything else."""
-        return lambda a: "approve" if any(c in (a.get("target") or "") for c in cmds) else \
+        """A caller that approves exactly the listed commands and denies anything else."""
+        wanted = {c.strip() for c in cmds}
+        return lambda a: "approve" if (a.get("target") or "").strip() in wanted else \
             ("deny", "smoke: not part of this check")
 
     @staticmethod
