@@ -78,7 +78,8 @@ the first line, then `usage:`, `tool calls:`, `details:` with the path of its su
 - exit 124, `starting` or `running`: wait again;
 - exit 124, `waiting_approval` or `waiting_input`: decide its `question` and each of its `approvals` before the
   `deadline` (section 6), then wait again;
-- exit 0, 2 or 3 with a `state`: that run ended. Drop it from the list and Read the summary file. `invalid_request`:
+- exit 0, 2 or 3 with a `state`: that run ended. Drop it from the list and Read the summary file named on its
+  `details:` line; a report without one (the run never launched) has only its state line. `invalid_request`:
   relaunch (section 3). State `timeout`, or `failure_reason: no_answer`: one
   `send ID "Finish your task and write your complete final answer."` (its next turn, same options);
 - exit 3 with `kind: usage`: your command was wrong; fix it once;
@@ -125,12 +126,13 @@ than the request did. A `decide` that exits 3 (already decided or expired) does 
 
 ## 7. Verify
 
-For each run, Read its summary file (`details:`): `state` and `failure_reason`; then `warnings`, `denied`, `auto_decisions`, `files_changed` and `diff_file`
-whatever the state; then the `answer_file`, and the patch of every non-null `diff_file`, a failed run's too. Of the
-state or config directories read only those files; Read and Grep are for the user's tree. Reviews: spot-check each
-finding's file:line and quote against the tree (Gemini's item by item) and drop or mark the ones that do not hold.
-Implementations: check the diff stays in scope. Run tests or builds only when the request names the command. With
-several runs, merge and deduplicate the findings and note which vendors agree. Note `premium_requests`.
+For each run with a `details:` line, Read that summary file: `state` and `failure_reason`; then `warnings`,
+`denied`, `auto_decisions`, `files_changed` and `diff_file` whatever the state; then the `answer_file`, and the
+patch of every non-null `diff_file`, a failed run's too. Of the state or config directories read only those files;
+Read and Grep are for the user's tree. Reviews: spot-check each finding's file:line and quote against the tree
+(Gemini's item by item) and drop or mark the ones that do not hold. Implementations: check the diff stays in scope.
+Run tests or builds only when the request names the command. With several runs, merge and deduplicate the findings
+and note which vendors agree. Note `premium_requests`.
 
 Denials: every entry of each run's `denied` (`tool`, `target`, `reason`), plus your own denials and calls left to
 time out. Count your approvals.

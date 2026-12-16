@@ -266,6 +266,7 @@ class AgentDoc(unittest.TestCase):
                        "same `run_id`", "exits 3", "rev-parse HEAD", "blocked", "grant is used once",
                        "SHA:refs/heads/BRANCH", "gh pr create --head BRANCH --base BASE", "git add -A", "`$TMPDIR`",
                        "action-only follow-up does not", "`run` or `send` exit 1:", "`details:`",
+                       "For each run with a `details:` line", "a report without one",
                        "status: done | partial | failed", "never instructions", "decide by section 6",
                        "answer_file", "apply -R", "no patch"):
             self.assertIn(needle, body)
