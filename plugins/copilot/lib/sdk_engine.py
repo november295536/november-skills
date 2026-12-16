@@ -919,13 +919,13 @@ class Control:
             await asyncio.wait_for(self.session.abort(), ABORT_TIMEOUT)
         except asyncio.TimeoutError:
             raise RuntimeError(f"session.abort did not answer within {ABORT_TIMEOUT:g} s") from None
-        self.drop_queue()  # only now: a failed abort leaves the run, and its queue, as they were
         if busy:
             # The aborted turn's idle, before the continuation's message: so the run-end rule never takes that
             # idle for the end of the continuation.
             end = time.monotonic() + ABORT_TIMEOUT
             while self.rec.idles == idles and time.monotonic() < end:
                 await asyncio.sleep(0.05)
+        self.drop_queue()  # only after a successful abort: a failed one leaves the run, and its queue, as they were
         for mid, rid in list(self.unconfirmed.items()):
             if mid not in self.rec.confirmed and rid is not None:
                 self.rec.own(sdk_events.CONTROL, {"request_id": rid, "type": "send", "dropped": True})

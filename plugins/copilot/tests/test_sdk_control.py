@@ -116,14 +116,16 @@ class SdkControl(SdkRunEnv):
         self.assertEqual((code, s["state"], self.answer(s), s["interrupted"]), (0, "done", "continued", True), s)
         self.assertIn("session.abort", self.methods())
         self.assertEqual([p["prompt"] for p in self.sends()][1:], ["Do this instead."])
-        # V5 order: the aborted turn ends (abort, aborted idle) before the continuation's message.
+        # V5 order: the aborted turn ends (abort, aborted idle) before the queue is dropped and the continuation's
+        # message is sent.
         order = [(e["type"], (e.get("data") or {}).get("aborted"), (e.get("data") or {}).get("kind"))
                  for e in self.main(rdir) if e["type"] in ("abort", "session.idle", "user.message",
                                                            cd.sdk_events.SEND, cd.sdk_events.CONTROL)]
         self.assertEqual(order, [(cd.sdk_events.SEND, None, "initial"), ("user.message", None, None),
-                                 (cd.sdk_events.CONTROL, None, None), (cd.sdk_events.CONTROL, None, None),
+                                 (cd.sdk_events.CONTROL, None, None),
                                  ("abort", None, None), ("session.idle", True, None),
-                                 (cd.sdk_events.CONTROL, None, None), (cd.sdk_events.SEND, None, "interrupt"),
+                                 (cd.sdk_events.CONTROL, None, None), (cd.sdk_events.CONTROL, None, None),
+                                 (cd.sdk_events.SEND, None, "interrupt"),
                                  ("user.message", None, None), ("session.idle", None, None)])
         self.assertEqual([(c["request_id"], c["type"], c["dropped"]) for c in s["control"]],
                          [("q1", "send", True), ("i1", "interrupt", False)])
