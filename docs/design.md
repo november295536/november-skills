@@ -156,5 +156,5 @@ summary.json's decisions.
 - `$COPILOT_DELEGATE_STATE` moves the state directory; `$COPILOT_DELEGATE_PURGE_AFTER` sets the default of `gc
   --purge-after`.
 - Settings and model picks: `~/.config/copilot-delegate/` (`config.json`, `models.md`).
-- Repo: the plugin is `plugins/copilot/` (installed by users). This design, the plan and the SDK upgrade checklist
+- Repo: the plugin is `plugins/copilot/` (installed by users). This design and the SDK upgrade checklist
   (`upgrade-checklist.md`) live in `docs/` at the repo root, which is not installed.
