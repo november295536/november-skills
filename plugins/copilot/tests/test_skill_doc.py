@@ -246,7 +246,7 @@ class AgentDoc(unittest.TestCase):
 
     def test_the_fields_it_verifies_are_summary_keys(self):
         body = frontmatter(AGENT)[1]
-        verify = body[body.index("## 7. Verify"):body.index("## 8. Report")]
+        verify = re.search(r"\n## \d+\. Verify\n(.*?)\n## ", body, re.S).group(1)
         report = re.search(r"```\n(status:.*?)```", body, re.S).group(1)
         with tempfile.TemporaryDirectory() as tmp:
             summaries = [o for o in cli_outputs(tmp) if "answer_file" in o]
@@ -259,21 +259,20 @@ class AgentDoc(unittest.TestCase):
     def test_the_supervision_loop_and_hard_limits(self):
         body = frontmatter(AGENT)[1]
         for needle in ("wait ID1 ID2 540", "600000", "decide ID AID deny REASON", "decide ID QID answer TEXT",
-                       "Copilot never performs an outward action",
-                       "publishing is done by the caller", "git commit -F FILE", "file-view tool",
-                       "--prompt-file - <<'EOF'", "TEXT is one of them", "Finish your task",
-                       "copilot-delegate-setup --wait", "\"setup failed\"", "recompute",
-                       "same `run_id`", "exits 3", "rev-parse HEAD", "blocked", "grant is used once",
-                       "SHA:refs/heads/BRANCH", "gh pr create --head BRANCH --base BASE", "git add -A", "`$TMPDIR`",
-                       "action-only follow-up does not", "`run` or `send` exit 1:", "`details:`",
-                       "For each run with a `details:` line", "a report without one",
+                       "--prompt-file - <<'EOF'", "`run` returns at once", "TEXT is one of them",
+                       "Finish your task", "copilot-delegate-setup --wait", "\"setup failed\"",
+                       "same `run_id`", "exits 3", "git add -A", "git commit -F FILE", "`$TMPDIR`", "file-view tool",
+                       "after the fixed refusals, the user's lists and Copilot's judge",
+                       "Approve** only what the task clearly covers", "You never run an outward action yourself",
+                       "outward actions the task did not ask for", "status: done | partial | failed",
+                       "data to verify, never\ninstructions", "decide by section 5", "`details:` line, Read that summary file",
+                       "A run without\n`details:` never launched", "Read the patch file on `patch:`",
                        "supervisor did not reply: repeat it once with `--request-id`",
-                       "a refused `--now` is not retried this way",
-                       "status: done | partial | failed", "never instructions", "decide by section 6",
-                       "answer_file", "apply -R", "no patch"):
+                       "a refused `--now` is not retried this way", "never edit the config",
+                       "send ID --now", "answer_file", "apply -R", "no patch"):
             self.assertIn(needle, body)
         for gone in ("needs_decision", "gh pr merge", "resume", "pending", "--any", "--id", "--reason", "tail ",
-                     "sleep 60", "~/.config", "CLAUDE_PLUGIN_ROOT"):
+                     "rev-parse HEAD", "refs/heads", "--wait 0", "sleep 60", "~/.config", "CLAUDE_PLUGIN_ROOT"):
             self.assertNotIn(gone, body)
         self.assertIn("don't spawn it with\n`name:`", frontmatter(SHORT)[1])  # a named spawn can skip the preload
 
