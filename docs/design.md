@@ -101,8 +101,9 @@ out-of-scope read to the caller. Wall time (94 s and 90 s) and premium requests 
 - Pagers are always set to `cat` so no command waits on a key press.
 - Three exceptions to "unchanged": Copilot's own settings (`COPILOT_*`, `GITHUB_COPILOT_*`) are not passed, so a
   caller setting such as `COPILOT_ALLOW_ALL` cannot change the run's permissions; at `read` the caller's `GIT_*` are
-  dropped, so git uses only the run's hardened config; `PATH` loses relative entries and entries inside the run's
-  roots or scratch directory, where the model could place a binary.
+  dropped, so git uses only the run's hardened config; `PATH` loses relative entries and entries in the scratch
+  directory, and at `read` also entries inside the run's roots, where the model could place a binary. At `auto`,
+  root entries such as a repo's `.venv/bin` or `node_modules/.bin` stay, so the project's own tools work.
 
 ## End report
 

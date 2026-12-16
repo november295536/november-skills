@@ -36,6 +36,8 @@ Opus). Pushing and tagging wait for the owner.
 - Environment: inherit by default. With `account` set, strip the four token variables from the runtime and restore
   the caller's full environment in the shells through the `COPILOT_BASH_PATH` wrapper.
 - The owner's local config keeps its `account` as an explicit setting.
+- PATH filter: at `auto`, keep entries inside the run's roots; still drop relative and scratch entries. At `read`, drop
+  root entries as well.
 
 ### 3. New commands
 - `status` absorbs `result`, `pending` and `tail`.
