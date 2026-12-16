@@ -6,6 +6,31 @@ A Claude Code plugin marketplace: one plugin per tool, under `plugins/`.
 |---|---|
 | [`copilot`](plugins/copilot/) | A subagent that runs on a model of your choice through GitHub Copilot (GPT, Gemini, Grok, Claude), with the copilot-delegate command. |
 
+## What the copilot plugin does
+
+It hands a task from Claude Code to a GitHub Copilot model and returns the answer. The main session gives a request
+to the `copilot:delegate` agent, which writes the brief, picks the model, starts and supervises the runs, decides
+the tool calls and questions that reach it, verifies the result and returns one short report. Follow-ups go to the
+same agent with `SendMessage`. The agent approves an action outside the machine (push, PR, publish, deploy) only
+when the request names it, and never runs one itself.
+
+```
+Agent({subagent_type: "copilot:delegate", description: "GPT review", prompt: "Goal: review `git diff main...` in /repo for correctness bugs. Level: read. Outward actions: none."})
+```
+
+Each run works at one tool level: `read` runs in the macOS sandbox and changes no files; `auto` can edit, build and
+test in its working tree, or in a clone with `--isolate`.
+
+## Requirements
+
+- macOS.
+- Python 3.11–3.15 on PATH (`python3.15` … `python3.11` or `python3`); the launcher says so when none fits.
+- GitHub Copilot CLI (`copilot`), logged in once with `copilot login`.
+
+The Copilot SDK and its pinned runtime install themselves into `~/.cache/copilot-delegate/engine/` on first use;
+they are not part of this repository and are not redistributed. Runs are kept in `~/.cache/copilot-delegate`
+(override: `COPILOT_DELEGATE_STATE`).
+
 ## Install
 
 ```bash
@@ -13,8 +38,17 @@ claude plugin marketplace add november295536/november-skills
 claude plugin install copilot@november-skills
 ```
 
-Then make your own copy of the model picks and edit it to choose your models. The command copies the template from
-the newest installed version; if you already have a copy, it keeps it and still exits 0:
+Check the setup; it also shows the Copilot account in use:
+
+```bash
+copilot-delegate doctor
+```
+
+In the default permission mode, add the allow rule `Bash(copilot-delegate:*)` (in `permissions.allow` of your
+Claude Code settings) so the agent's calls do not prompt you; auto mode does not need it.
+
+Make your own copy of the model picks and edit it to choose your models. The command copies the template from the
+newest installed version; if you already have a copy, it keeps it and still exits 0:
 
 ```bash
 mkdir -p -m 700 ~/.config/copilot-delegate
@@ -23,52 +57,32 @@ mkdir -p -m 700 ~/.config/copilot-delegate
     | sort -V | tail -1)" ~/.config/copilot-delegate/models.md
 ```
 
-Runs use Copilot's own login. To make sure they run as one GitHub account, set it in
-`~/.config/copilot-delegate/config.json`; a run under another login then fails with `account_mismatch`:
+## Settings
+
+`~/.config/copilot-delegate/config.json` is optional. Plugin updates never touch `~/.config/copilot-delegate/`.
 
 ```json
-{"account": {"host": "https://github.com", "login": "YOUR-LOGIN"}}
+{
+  "account": {"host": "https://github.com", "login": "YOUR-LOGIN"},
+  "permissions": {"deny": [], "ask": ["git push", "gh pr merge"], "allow": ["npm run test:*"]}
+}
 ```
 
-Plugin updates replace the plugin directory but never touch `~/.config/copilot-delegate/`.
+- `account`: runs must use this Copilot login; a run under another login fails with `account_mismatch`.
+- `permissions`: your rules for Copilot's shell commands, all empty by default. `deny` refuses, `ask` sends the call
+  to the agent, `allow` runs it; deny wins over ask, ask over allow. An entry matches the leading words of a command,
+  and a trailing `*` matches the rest of a word. Calls the lists do not match go to Copilot's judge, which passes
+  anything outward or uncertain to the agent. `copilot-delegate doctor` shows the lists and rejects an invalid one.
 
-While the plugin is enabled, `copilot-delegate` is on the PATH of Claude's Bash tool, the
-`copilot:delegate` agent is available, and the skill loads as `/copilot:delegate` (also `/delegate` when no other
-skill holds the name). The CLI reference is the `copilot:delegate-cli` skill, which Claude loads itself.
-
-### The `copilot:delegate` agent
-
-The main session hands a whole task to the agent, which writes the brief, picks the model, launches and supervises the
-runs, decides every tool call and question itself, verifies the result and returns a short report. Copilot never acts
-outward (push, PR, publish, deploy, cloud); the agent itself performs exactly what the request grants. Follow-ups go
-to the same agent with `SendMessage`.
-
-The tool level is the boundary: `read` runs in the macOS sandbox and denies known remote writes; at `auto` Copilot's
-judge is the last check.
-
-```
-Agent({subagent_type: "copilot:delegate", description: "GPT review", prompt: "Goal: review `git diff main...` in /repo for correctness bugs. Level: read. Authority: none."})
-```
-
-In the default permission mode, add the allow rule `Bash(copilot-delegate:*)` (in `permissions.allow` of your
-Claude Code settings) so the agent's calls do not prompt you; auto mode does not need it.
+While the plugin is enabled, `copilot-delegate` is on the PATH of Claude's Bash tool, the `copilot:delegate` agent
+is available, and the skill loads as `/copilot:delegate` (also `/delegate` when no other skill holds the name). The
+full command reference, with every option, output, exit code and the matching rules, is the `copilot:delegate-cli`
+skill (`plugins/copilot/skills/delegate-cli/SKILL.md`), which Claude loads itself.
 
 Updates: `claude plugin marketplace update november-skills` and `claude plugin update copilot@november-skills`. To
 receive them automatically, set `extraKnownMarketplaces.november-skills.autoUpdate: true` in your Claude Code
 settings; Claude Code then updates in interactive sessions and loads the new version after `/reload-plugins` or at
 the next start.
-
-## Requirements (copilot)
-
-- macOS.
-- Python 3.11–3.15 on PATH (`python3.15` … `python3.11` or `python3`); the launcher says so when none fits.
-- GitHub Copilot CLI (`copilot`), logged in once with `copilot login`. Runs use that login; token variables
-  such as `GH_TOKEN` are never passed to Copilot.
-
-Runs are kept in `~/.cache/copilot-delegate` (override: `COPILOT_DELEGATE_STATE`).
-
-Runs use the Copilot SDK. The SDK and its pinned Copilot runtime install themselves into
-`~/.cache/copilot-delegate/engine/` on first use; they are not part of this repository and are not redistributed.
 
 ## Development
 
