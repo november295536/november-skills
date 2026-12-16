@@ -3,7 +3,7 @@
 One heading per release. Changes not yet released go under `## Unreleased`; a release renames that heading to the
 new version and bumps `version` in `.claude-plugin/plugin.json`.
 
-## Unreleased
+## 2.0.0
 
 A smaller command line: your permission lists, then Copilot's judge, then the agent decide each tool call; nine
 commands; one end report; and an agent that runs Copilot for your session.
