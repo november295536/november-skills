@@ -66,9 +66,9 @@ export COPILOT_DELEGATE_CONFIG=<scratch>/config.json COPILOT_DELEGATE_ENGINE_DIR
    - the permission kinds the SDK decodes and the judge statuses (an unknown one raises inside the SDK before our
      handler runs; add it to `policy.py`);
    - the git diagnostic (`smoke.py --check git_diag`): `safe.bareRepository=explicit`, `core.fsmonitor=false`, our
-     `GIT_CONFIG_GLOBAL`, no Authorization header in the git config values, `/bin/bash`, and the caller's token
-     variable set in the tool env (the shells get the caller's environment) while its value never appears in the
-     run's events;
+     `GIT_CONFIG_GLOBAL`, no Authorization header in the exported `GIT_CONFIG_VALUE_*` variables (config files are not
+     scanned), `/bin/bash`, and the caller's token variable set in the tool env (the shells get the caller's
+     environment) while its value never appears in the run's events;
    - `COPILOT_DISABLE_LOGIN_SHELL_ENV` still stops the runtime from capturing a login shell's environment for tool
      commands (the diagnostic does not show this: check that a variable exported only in a login profile does not
      reach a tool command);

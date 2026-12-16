@@ -48,9 +48,9 @@ New:
   the agent; `doctor` shows the lists and rejects an invalid one.
 - Nine commands: `run`, `wait`, `status`, `decide`, `send`, `stop`, `models`, `gc` and `doctor`. An ID names a
   conversation: `send` to an ended run starts its next turn under the same ID, with the run's options.
-- `wait` and `status` print an end report for an ended run: state, usage, tool calls, the patch for an `--isolate`
-  run (`patch: none` when it changed nothing), the summary's path and the answer. Everything else prints one JSON
-  object.
+- `wait` and `status` print an end report for an ended run: state, usage, tool calls, the patch for an `--isolate` run
+  (`patch: none` when it changed nothing), the summary's path when the run has one, and the answer. Everything else
+  prints one JSON object.
 - The `copilot:delegate` skill hands a task to the `copilot:copilot-wrapper` agent, which writes the brief, picks
   the model, supervises the runs, decides the calls and questions that reach it, and returns one short report.
   Follow-ups go to the same agent. Its file also holds the full command usage.

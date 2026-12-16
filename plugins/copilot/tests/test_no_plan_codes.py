@@ -36,9 +36,13 @@ def shell_prose(src):
     """(line, text) of every comment: a `#` at the line start or after whitespace, outside quotes (not `$#`)."""
     out = []
     for n, line in enumerate(src.splitlines(), 1):
-        quote = None
+        quote, escaped = None, False
         for i, ch in enumerate(line):
-            if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and quote != "'":  # a backslash escapes the next character, except in single quotes
+                escaped = True
+            elif quote:
                 quote = None if ch == quote else quote
             elif ch in "'\"":
                 quote = ch
@@ -89,8 +93,8 @@ class NoPlanCodes(unittest.TestCase):
         self.assertEqual(sorted(t for _, t in python_prose(src)), ["# a comment", "Cls.", "Doc.", "Mod."])
 
     def test_shell_comments(self):
-        src = '# top\nn=$#  # args\necho "a # b" \'c # d\'\necho x#y\n'
-        self.assertEqual(shell_prose(src), [(1, "# top"), (2, "# args")])
+        src = '# top\nn=$#  # args\necho "a # b" \'c # d\'\necho x#y\necho "q \\" # in" # out\n'
+        self.assertEqual(shell_prose(src), [(1, "# top"), (2, "# args"), (5, "# out")])
 
 if __name__ == "__main__":
     unittest.main()

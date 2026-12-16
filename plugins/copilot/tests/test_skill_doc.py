@@ -28,7 +28,7 @@ README = os.path.join(PLUGIN, "..", "..", "README.md")
 
 # What a summary's failure_reason can be: sdk_events.decide_state_sdk, its GATE_REASONS, and launch_failed.
 FAILURE_REASONS = ("timeout", "aborted", "no_answer", "copilot_error", "content_filtered", "schema_mismatch",
-                   "launch_failed", "supervisor_lost") + sdk_events.GATE_REASONS
+                   "launch_failed", "supervisor_lost", "interrupted") + sdk_events.GATE_REASONS
 
 
 def text(path=AGENT):
