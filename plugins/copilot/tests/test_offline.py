@@ -1,4 +1,4 @@
-"""G6: the suite runs with an empty HOME, without token variables and without the network."""
+"""The suite runs with an empty HOME, without token variables and without the network."""
 import os
 import socket
 import subprocess

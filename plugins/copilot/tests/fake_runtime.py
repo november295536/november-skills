@@ -65,7 +65,7 @@ pid, session) and every request to scenario["record"], and answers from the scen
                             steered into it but runs as a turn of its own after its idle, this much later (a
                             message landing at turn end); without it, it is steered in before the idle
 
-Like the pinned runtime (phase 8, V5), a message sent while a turn runs is answered at once: an immediate one is
+Like the pinned runtime, a message sent while a turn runs is answered at once: an immediate one is
 steered into the turn at its next step (a user.message with delivery "steering"), any other runs as its own turn
 afterwards (delivery "queued"); one sent while idle starts a turn (delivery "idle"). Each user.message carries the
 messageId session.send returned. An abort drops the steering messages still pending.

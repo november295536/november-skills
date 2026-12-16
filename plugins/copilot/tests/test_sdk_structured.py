@@ -1,4 +1,4 @@
-"""Structured output (AC-B6) against tests/fake_runtime.py: the schema on every message, the answer check,
+"""Structured output against tests/fake_runtime.py: the schema on every message, the answer check,
 and the schema on the next turn."""
 from sdk_helpers import cd  # noqa: F401 (first: offline guard)
 

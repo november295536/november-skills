@@ -275,6 +275,7 @@ def aborted(s):
 
 
 def interrupted(s):
+    """1.2.1 recorded an interrupt without a message as continues=False and ended the run."""
     s.start()
     s.sample("baseline", 0)
     s.send(lorem(6))

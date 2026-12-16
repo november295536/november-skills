@@ -4,5 +4,3 @@ __pycache__/
 venv/
 .DS_Store
 *.swp
-# Review records stay local, never committed.
-plugins/copilot/docs/reviews/

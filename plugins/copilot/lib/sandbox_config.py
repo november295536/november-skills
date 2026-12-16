@@ -1,4 +1,4 @@
-"""The `read` sandbox (plan §1 Read level, §4 git hardening): the per-platform SandboxConfig builder, the host-support
+"""The `read` sandbox: the per-platform SandboxConfig builder, the host-support
 check, `sandbox_read_paths` validation and the git grants. Stdlib only; the SDK engine turns the plain dict built
 here into the SDK's SandboxConfig."""
 import os
@@ -11,17 +11,17 @@ GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_D
                      "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX")
 # Command-scope git config for every git the model runs at `read` (and for the grants probe). It outranks repository
 # config. No `diff.external=`: git 2.50 then fails every `git diff` with a change ("cannot run"); a committed bare
-# repository, where that entry mattered (V3), is refused by safe.bareRepository=explicit. log.showSignature and a
+# repository, where that entry mattered, is refused by safe.bareRepository=explicit. log.showSignature and a
 # format.pretty with %G? would run gpg.program on a plain `git log`.
 GIT_HARDENING = (("safe.bareRepository", "explicit"), ("core.fsmonitor", "false"), ("core.hooksPath", "/dev/null"),
                  ("core.pager", "cat"), ("log.showSignature", "false"), ("format.pretty", "medium"))
-# The user's git keys copied into the run's git config (R3-21); log.showSignature would run gpg on `git log`.
+# The user's git keys copied into the run's git config; log.showSignature would run gpg on `git log`.
 GITCONFIG_KEYS = ("user.name", "user.email", "core.quotepath", "core.autocrlf", "diff.renames", "color.ui")
 GITCONFIG_PREFIXES = ("log.",)
 GITCONFIG_EXCLUDED = ("log.showsignature",)
 # Capabilities every sandboxed run needs.
 REQUIRED_CAPABILITIES = ("shell", "network")
-# A required capability missing from get_host_support() refuses the run (R8-05, decided): fail closed. The pinned
+# A required capability missing from get_host_support() refuses the run: fail closed. The pinned
 # 1.0.122 runtime lists every capability on macOS.
 ABSENT_CAPABILITY_REFUSES = True
 GIT_PROBE_TIMEOUT = 30
@@ -54,7 +54,7 @@ def forbidden(real, home):
 
 
 def read_paths(configured, home):
-    """The effective `sandbox_read_paths` (UD-7, R7-02, R8-09): (realpaths, warnings). `configured`: the user
+    """The effective `sandbox_read_paths`: (realpaths, warnings). `configured`: the user
     config's list, or None for the defaults. A missing default is skipped silently; a missing user entry or a
     non-directory is skipped with a warning. ConfigError for a relative entry, or a realpath that is `/`, HOME or an
     ancestor of HOME."""
@@ -134,7 +134,7 @@ def _alternates(objects, seen, warnings):
 
 
 def git_grants(directories, roots, home, env=None):
-    """Host-side git grants (R6-02, R7-06): for each directory, its toplevel, git dir and common dir and the
+    """Host-side git grants: for each directory, its toplevel, git dir and common dir and the
     alternates' object directories, as realpaths outside `roots`. A grant at `/`, HOME or an ancestor of HOME is
     skipped with a warning. Returns (grants, warnings)."""
     real_roots = [os.path.realpath(r) for r in roots]
@@ -169,7 +169,7 @@ def git_grants(directories, roots, home, env=None):
 
 
 def read_config(*, cwd, add_dirs, readonly, readwrite):
-    """The `read` sandbox (R2-02, AC-C14), every flag explicit; the seatbelt block only on darwin."""
+    """The `read` sandbox, every flag explicit; the seatbelt block only on darwin."""
     cfg = {"enabled": True, "allowBypass": False, "allowDevToolAccess": False, "addCurrentWorkingDirectory": False,
            "allowTempStorage": False,
            "userPolicy": {"filesystem": {"readonlyPaths": _unique([cwd, *add_dirs, *readonly]),
@@ -190,7 +190,7 @@ def _unique(paths):
 
 def check_host_support(answer):
     """Raises Unsupported unless `answer` ({supported, capabilities: [{name, supported, reason}]}, wire names) allows
-    a sandboxed run (UD-6, R7-11, R8-05). Unknown capability names are ignored."""
+    a sandboxed run. Unknown capability names are ignored."""
     if not isinstance(answer, dict) or answer.get("supported") is not True:
         why = answer.get("reason") if isinstance(answer, dict) else None
         raise Unsupported(f"the Copilot runtime cannot run its sandbox on this host{f' ({why})' if why else ''}; a "

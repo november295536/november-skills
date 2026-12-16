@@ -1,5 +1,5 @@
 """Isolate, snapshots, gc, the watchdog and leftover processes end to end: gc of runs, resumed chains and isolated
-chains (AC-E8), and of the shared models home and call dirs."""
+chains, and of the shared models home and call dirs."""
 from sdk_helpers import cd  # noqa: F401 (first: offline guard)
 
 import contextlib
@@ -85,7 +85,7 @@ class SdkIsolate(SdkConversationEnv):
         self.cli("stop", first["run_id"])
 
     def test_parallel_isolated_runs_on_one_repository_complete_independently(self):
-        # AC-E6: each in its own clone, neither a concurrent writer of the other.
+        # Each in its own clone, neither a concurrent writer of the other.
         r = self.repo()
         self.save_scenario(turn=[{"wait": 2}, {"append": {"path": "same.txt", "text": "x\n"}}, {"message": "ok"}])
         started = [self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", r, "--tools", "auto",
@@ -297,7 +297,7 @@ class SdkGc(SdkConversationEnv):
         self.assertEqual(os.listdir(os.path.join(self.state, "trash")), [])
 
     def test_runs_and_chains_are_pruned_and_purged_by_one_rule(self):
-        # AC-E8: a run, a resumed chain and an isolated chain with untracked changes.
+        # A run, a resumed chain and an isolated chain with untracked changes.
         r = self.repo()
         _, one = self.run_sdk("--tools", "auto", cwd=r)
         _, first = self.run_sdk("--tools", "auto", cwd=r)
@@ -1153,7 +1153,7 @@ class SdkLaunch(SdkConversationEnv):
             self.assertNotIn(os.path.basename(d), out["removed"])
 
 class SdkWatchdog(SdkConversationEnv):
-    """AC-E3 (c): the supervisor's watchdog."""
+    """The supervisor's watchdog."""
 
     @staticmethod
     def lifetime(sup, until):

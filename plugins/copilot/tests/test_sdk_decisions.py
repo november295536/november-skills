@@ -70,7 +70,7 @@ class DecisionEnv(SdkRunEnv):
 
 
 class Questions(DecisionEnv):
-    """AC-B3, AC-B4, V12."""
+    """ask_user questions through `decide`: answers, choices, timeouts, the cap, and a stop or interrupt."""
 
     def test_answer_by_text_at_read_and_auto(self):
         for level in ("read", "auto"):
@@ -229,7 +229,7 @@ class Questions(DecisionEnv):
                          [("q1", "First?", "timeout"), ("q2", "Again?", "caller")])
         self.assertEqual([u["result"]["answer"] for u in self.user_inputs()], [FALLBACK, FALLBACK, "green"])
 
-    def test_no_time_left_for_the_first_question(self):  # AC-B4
+    def test_no_time_left_for_the_first_question(self):
         out = self.start("--tools", "auto", "--timeout", "59", turn=[ask(), {"message": "got {answer}"}])
         code, s = self.finish(out["run_id"])
         self.assertEqual((code, s["state"]), (0, "done"), s)
@@ -254,7 +254,7 @@ class Questions(DecisionEnv):
 
 
 class Approvals(DecisionEnv):
-    """AC-C11, AC-C12, AC-A2."""
+    """Caller approvals through `decide`: each by its id, timeouts, late answers, the deadline and a stop."""
 
     def test_approve_and_deny_one_call_each(self):
         repo = self.repo()
@@ -285,7 +285,7 @@ class Approvals(DecisionEnv):
         self.assertEqual(self.outcomes(), {"t1": "ran", "t2": "denied"})
         self.assertEqual([os.path.exists(p) for p in ran], [True, False])
         self.assertEqual(self.feedback("t2"), ["Not now; use the web_fetch tool."])
-        # The hook asked once; the typed request reused the caller's verdict (asked once per call; R2-09, C8).
+        # The hook asked once; the typed request reused the caller's verdict (asked once per call).
         self.assertEqual([p["kind"] for p in (a["permission"] for a in self.answers() if "permission" in a)
                           if p["toolCallId"] == "t1"], ["hook", "shell"])
         adds = [x for x in self.own(s["run_dir"], cd.sdk_events.APPROVAL) if "resolution" not in x]
@@ -330,7 +330,7 @@ class Approvals(DecisionEnv):
                          [("t1", "timeout"), ("t2", "caller")])
         self.assertEqual([d["target"] for d in s["denied"]], ["curl https://a.example", "curl https://b.example"])
 
-    def test_parallel_timeouts_and_a_third_call_waits_its_own(self):  # UD-2
+    def test_parallel_timeouts_and_a_third_call_waits_its_own(self):
         out = self.start("--tools", "read",
                          decision=1, turn=[{"parallel": [bash("curl https://a.example", "t1"),
                                              bash("curl https://b.example", "t2")]},
@@ -348,7 +348,7 @@ class Approvals(DecisionEnv):
         # a3 came after two timeouts and still got its own full timeout.
         self.assertGreaterEqual(stamp_s(ends["a3"]["timestamp"]) - stamp_s(adds["a3"]["timestamp"]), 0.9)
 
-    def test_the_run_deadline_clamps_and_short_runs_deny_at_once(self):  # R3-16
+    def test_the_run_deadline_clamps_and_short_runs_deny_at_once(self):
         out = self.start("--tools", "read", "--timeout", "62",
                          turn=[bash("curl https://a.example", "t1"), {"message": "done"}])
         code, s = self.finish(out["run_id"])
@@ -364,7 +364,7 @@ class Approvals(DecisionEnv):
 
     def test_stop_while_waiting_denies_and_aborts(self):
         ran = os.path.join(self.tmp, "RAN")
-        # A streaming write just before: the waiting state does not wait for the progress throttle (R2-17).
+        # A streaming write just before: the waiting state does not wait for the progress throttle.
         delta = {"event": {"type": "assistant.message_delta", "data": {"messageId": "m1", "deltaContent": "x"}}}
         out = self.start("--tools", "read",
                          turn=[delta, bash("curl https://a.example", "t1", effect=ran), {"message": "late"}])
@@ -392,7 +392,7 @@ class Approvals(DecisionEnv):
         pid = cd.read_json(os.path.join(s["run_dir"], "supervisor.json"))["copilot_pid"]
         self.assertFalse(cd.alive(pid, None))  # no orphan runtime
 
-    def test_a_late_approve_after_the_run_ended(self):  # AC-C12
+    def test_a_late_approve_after_the_run_ended(self):
         out = self.start("--tools", "read",
                          decision=1, turn=[bash("curl https://a.example", "t1"), {"message": "done"}])
         rid = out["run_id"]
@@ -464,7 +464,7 @@ class Approvals(DecisionEnv):
 
 
 class QuestionAndApproval(DecisionEnv):
-    """R7-12: both kinds pending together, in both arrival and both resolution orders."""
+    """Both kinds pending together, in both arrival and both resolution orders."""
 
     def turn(self, approval_first):
         items = [bash("curl https://a.example", "t1"), ask()]
@@ -583,7 +583,7 @@ class Supervising(DecisionEnv):
 
 
 class Judge(DecisionEnv):
-    """AC-C13: the `auto` level's judge statuses through hook-kind requests (R4-04, R5-09)."""
+    """The `auto` level's judge statuses through hook-kind requests."""
 
     def test_statuses(self):
         cases = {
@@ -602,7 +602,7 @@ class Judge(DecisionEnv):
         code, s = self.finish(out["run_id"])
         self.assertEqual(self.outcomes(), {t: "ran" if t == "t1" else "denied" for t in cases})
         self.assertEqual(self.create_params()[0]["permissions"]["mode"], "assisted")
-        # Each went to the hook-kind request first (A5 T3).
+        # Each went to the hook-kind request first.
         hooks = [a["result"]["permissionDecision"] for a in self.answers() if "hook" in a]
         self.assertEqual(hooks, ["ask"] * len(cases))
         adds = {x["tool_call_id"]: x for x in self.own(s["run_dir"], cd.sdk_events.APPROVAL) if "resolution" not in x}
@@ -624,7 +624,7 @@ class Judge(DecisionEnv):
 
 
 class Reuse(DecisionEnv):
-    """R2-09, R4-05, R5-11: a verdict is reused only for the same id, class and target."""
+    """A verdict is reused only for the same id, class and target."""
 
     def test_both_requests_for_one_call(self):
         outside = os.path.join(self.tmp, "outside")
@@ -701,7 +701,7 @@ SHELL_REQUEST = {"kind": "shell", "fullCommandText": "echo ok", "intention": "",
 
 
 class DeniedCalls(DecisionEnv):
-    """AC-B5: a denial by the hook, by the handler and by the caller, each recorded and warned about."""
+    """A denial by the hook, by the handler and by the caller, each recorded and warned about."""
 
     def test_each_route(self):
         self.set_lists(allow=["git log"])  # the hook approves t2; its typed request asks for a sandbox bypass
@@ -734,7 +734,7 @@ class DeniedCalls(DecisionEnv):
 
 
 class AllKinds(DecisionEnv):
-    """AC-C16 through the fake transport."""
+    """`--tools all` approves every permission kind the pinned SDK decodes, through the fake transport."""
 
     def test_self_control_is_denied(self):
         ran = {"t1": os.path.join(self.tmp, "RAN-t1")}
@@ -754,7 +754,7 @@ class AllKinds(DecisionEnv):
 
 
 class LostWhileWaiting(DecisionEnv):
-    def test_a_supervisor_killed_with_an_approval_pending(self):  # AC-E1
+    def test_a_supervisor_killed_with_an_approval_pending(self):
         ran = os.path.join(self.tmp, "RAN")
         out = self.start("--tools", "read", turn=[bash("curl https://example.com", "t1", effect=ran),
                                                           {"message": "late"}])

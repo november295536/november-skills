@@ -53,7 +53,7 @@ async def hooks(arg):
 
 
 def recorder(arg):
-    """V7: what the recorder writes equals the raw wire event; the SDK's handler gets it exactly once."""
+    """What the recorder writes equals the raw wire event; the SDK's handler gets it exactly once."""
     path = os.path.join(tempfile.mkdtemp(), "events.jsonl")
     forwarded = []
 
@@ -118,7 +118,7 @@ async def options(arg):
 
 
 def supervise_hook(arg):
-    """A whole run through sdk_engine.supervise with the policy's preToolUse raising or never returning (G3, M2)."""
+    """A whole run through sdk_engine.supervise with the policy's preToolUse raising or never returning."""
     def raises(self, hook_input):
         raise RuntimeError("boom")
 

@@ -1,4 +1,4 @@
-"""Live progress on the SDK engine (phase 7, AC-B8): progress.json phases and the recent events through `status ID`,
+"""Live progress on the SDK engine: progress.json phases and the recent events through `status ID`,
 and no streaming deltas in events.jsonl."""
 from test_sdk_runs import SdkRunEnv, cd  # noqa: F401 (first: offline guard)
 

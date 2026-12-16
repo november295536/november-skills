@@ -1,5 +1,5 @@
-"""SDK-side checks of the phase-4b engine against the pinned SDK: the hook and handler wrappers (G3, M2), the lossless
-recorder (V7), the fixtures parsing as SDK events, and session_options at each level (R4-03)."""
+"""SDK-side checks of the engine against the pinned SDK: the hook and handler wrappers, the lossless
+recorder, the fixtures parsing as SDK events, and session_options at each level."""
 from sdk_helpers import SdkEnv, cd, sdk_python, require_sdk, LIB  # noqa: F401 (first: offline guard)
 
 import glob

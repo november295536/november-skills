@@ -83,7 +83,7 @@ FOLLOWUP_MIN_SECONDS = 60
 GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR",
                      "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX")
 # Alive (stop, settle and gc treat it as running); `wait` loops only while WAITABLE: a run waiting
-# for the caller's answer or approval returns at once (plan §1 Caller decisions).
+# for the caller's answer or approval returns at once.
 ACTIVE = ("starting", "running", "waiting_input", "waiting_approval")
 WAITABLE = ("starting", "running")
 RUN_MARKER = "COPILOT_DELEGATE_RUN"
@@ -812,7 +812,7 @@ def conversation_state(meta):
 def conversation_saved(meta):
     """Whether the run's conversation can be continued. The SDK runtime makes the state directory when it creates the
     session and writes events.jsonl there only once a message was sent; resuming it before fails ("Session not
-    found", phase 5)."""
+    found")."""
     path = conversation_state(meta)
     return os.path.exists(os.path.join(path, "events.jsonl"))
 
@@ -1193,14 +1193,16 @@ def kilo(n):
 
 def end_report(summary, conv):
     """What a Claude Code subagent notification carries, plus usage and tool-call counts (design.md, End report)."""
-    u, c = summary.get("usage") or {}, summary.get("tool_call_verdicts") or {}
+    u, c = summary.get("usage"), summary.get("tool_call_verdicts")
     head = f"run_id: {conv}   state: {summary['state']}"
     if summary.get("failure_reason"):
         head += f"   failure_reason: {summary['failure_reason']}"
-    lines = [head,
-             f"usage: {kilo(u.get('input_tokens'))} in ({kilo(u.get('cached_tokens'))} cached) · "
-             f"{kilo(u.get('output_tokens'))} out · {round(summary.get('duration_s') or 0)} s",
-             f"tool calls: {c.get('allowed', 0)} allowed, {c.get('denied', 0)} denied"]
+    # Absent from runs of older versions and runs that never started; zeros would read as a run that did nothing.
+    usage = "not recorded" if u is None else (f"{kilo(u.get('input_tokens'))} in "
+                                              f"({kilo(u.get('cached_tokens'))} cached) · "
+                                              f"{kilo(u.get('output_tokens'))} out")
+    calls = "not recorded" if c is None else f"{c.get('allowed', 0)} allowed, {c.get('denied', 0)} denied"
+    lines = [head, f"usage: {usage} · {round(summary.get('duration_s') or 0)} s", f"tool calls: {calls}"]
     if summary.get("isolated"):
         lines.append(f"patch: {summary.get('diff_file') or 'none'}")
     details = os.path.join(summary["run_dir"], "summary.json")
@@ -1844,7 +1846,7 @@ def compress_file(rdir, name):
 # --- SDK engine calls (models, doctor) --------------------------------------------------------------------------------
 
 SDK_ENGINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sdk_engine.py")
-# End-to-end bound of one `models` or doctor check, stopping the runtime included (AC-A11).
+# End-to-end bound of one `models` or doctor check, stopping the runtime included.
 SDK_CALL_TIMEOUT = 30
 # The engine gets the bound minus this, so it can stop the runtime itself before the hard kill.
 SDK_ENGINE_MARGIN = 3
@@ -2358,12 +2360,12 @@ def sdk_request(run_dir, meta):
             "first_ids": meta.get("first_ids")}
 
 
-# The runtime's built-in MCP servers (phase 4b live: configSource builtin), disabled on every run (AC-A5).
+# The runtime's built-in MCP servers (configSource builtin), disabled on every run.
 BUILTIN_MCP_SERVERS = ["github-mcp-server"]
 
 
 def supervise_sdk(run_dir, ctx, meta, sup, sup_path, stop_wanted):
-    """The SDK engine's run (plan §3): sdk_engine.supervise drives the session; this side keeps supervisor.json
+    """The SDK engine's run: sdk_engine.supervise drives the session; this side keeps supervisor.json
     (the runtime's pid and what it starts, for settle), stops what is left and writes the summary."""
     import asyncio
     import sdk_engine

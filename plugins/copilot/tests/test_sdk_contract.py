@@ -1,4 +1,4 @@
-"""The SDK contract (plan §1 Tests): every SDK attribute and wire method the engine and the fake runtime rely on exists
+"""The SDK contract: every SDK attribute and wire method the engine and the fake runtime rely on exists
 in the installed SDK, and the SDK still adds exactly the environment variables the engine expects. Runs in the SDK
 venv; part of the pin upgrade checklist."""
 from sdk_helpers import PIN, require_sdk, sdk_python
@@ -45,13 +45,13 @@ start = client_src.index("async def _start_cli_server")
 body = client_src[start:client_src.index("\n    async def ", start + 1)]
 out["env_set"] = sorted(set(re.findall(r'env\["([A-Z_]+)"\]\s*=', body)))
 out["appended_flags"] = sorted(set(re.findall(r'"(--[a-z-]+)"', body)))
-# The recorder's raw tap (phase-4a V7): a private hook, pinned here.
+# The recorder's raw tap: a private hook, pinned here.
 import copilot.client as client_mod
 out["raw_tap"] = {"handle_notification": callable(getattr(CopilotClient, "_handle_notification", None)),
                   "set_handler": callable(getattr(client_mod.JsonRpcClient, "set_notification_method_handler",
                                                   None)),
                   "client_is_jsonrpc": "self._client = JsonRpcClient(" in client_src}
-# session_options against both signatures (plan §3).
+# session_options against both signatures.
 sys.path.insert(0, sys.argv[2])
 import sdk_engine
 req = {"level": "read", "model": "m", "cwd": "/", "effort": "high", "subagents": True, "add_dirs": [],
@@ -59,7 +59,7 @@ req = {"level": "read", "model": "m", "cwd": "/", "effort": "high", "subagents":
 nothing = lambda *_: None
 create = sdk_engine.session_options(req, nothing, nothing)
 resume = sdk_engine.session_options(req, nothing, nothing, resume=True)
-# The resume path's mode calls (plan §1 Migration).
+# The resume path's mode calls.
 from copilot.rpc import PermissionsConfigureParams, PermissionsSetModeRequest
 from copilot.session_events import PermissionMode
 from copilot._generated.rpc import PermissionsApi
@@ -70,7 +70,7 @@ out["mode_api"] = {"methods": {m: inspect.iscoroutinefunction(getattr(Permission
                    "configure_request": PermissionsConfigureParams(assisted_approval_instructions="x").to_dict(),
                    "continue_pending_work": "continue_pending_work" in inspect.signature(
                        CopilotClient.resume_session).parameters}
-# The control channel (phase 8, V5): send's delivery mode, abort, and the user.message fields that confirm a message.
+# The control channel: send's delivery mode, abort, and the user.message fields that confirm a message.
 from copilot.session import CopilotSession
 from copilot._generated.session_events import UserMessageData, UserMessageDelivery
 send = inspect.signature(CopilotSession.send).parameters
@@ -85,7 +85,7 @@ out["options"] = {"create": sorted(create), "resume": sorted(resume),
                   "create_params": sorted(inspect.signature(CopilotClient.create_session).parameters),
                   "resume_params": sorted(inspect.signature(CopilotClient.resume_session).parameters),
                   "resume_permissions": sorted(resume["permissions"])}
-# Phase 9: questions register the user-input handler under the interaction options (V12).
+# Questions register the user-input handler under the interaction options.
 from copilot.client import SessionInteractionOptions
 asked = sdk_engine.session_options(dict(req, ask=True), nothing, nothing, on_user_input=nothing)
 out["interaction"] = {"keys": sorted(asked["interaction"]),

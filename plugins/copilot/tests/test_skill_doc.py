@@ -1,4 +1,4 @@
-"""AC-H3: the copilot-wrapper agent's "Using copilot-delegate" part documents every command and option of the CLI,
+"""The copilot-wrapper agent's "Using copilot-delegate" part documents every command and option of the CLI,
 and its examples parse; its own rules and the delegate skill only name commands, options and fields that exist. The
 model picks live in the models.example.md template; the user copies it to set their own."""
 import contextlib
@@ -28,7 +28,7 @@ README = os.path.join(PLUGIN, "..", "..", "README.md")
 
 # What a summary's failure_reason can be: sdk_events.decide_state_sdk, its GATE_REASONS, and launch_failed.
 FAILURE_REASONS = ("timeout", "aborted", "no_answer", "copilot_error", "content_filtered", "schema_mismatch",
-                   "launch_failed", "supervisor_lost") + sdk_events.GATE_REASONS
+                   "launch_failed", "supervisor_lost", "interrupted") + sdk_events.GATE_REASONS
 
 
 def text(path=AGENT):

@@ -1,4 +1,4 @@
-"""Phase 1: the engine cache and setup (lib/engine_setup.py, bin/copilot-delegate-setup), `doctor`, engine gc and the
+"""The engine cache and setup (lib/engine_setup.py, bin/copilot-delegate-setup), `doctor`, engine gc and the
 user config. Installs run against a copy of the plugin whose pins name a fake SDK wheel built here; pip and uv
 install it from a local directory, so nothing touches the network."""
 import base64
@@ -258,7 +258,7 @@ class EngineTest(Env):
 
 
 class EngineHash(unittest.TestCase):
-    """AC-I4: the hash changes when either pin file, the Python major.minor, the platform or the interpreter does."""
+    """The hash changes when either pin file, the Python major.minor, the platform or the interpreter does."""
 
     BASE = (b"lock", b"pin", "3.15", "darwin-arm64", "/usr/bin/python3.15")
 
@@ -303,7 +303,7 @@ class EngineHash(unittest.TestCase):
 
 
 class Pins(unittest.TestCase):
-    """AC-F1: the two pin files."""
+    """The two pin files."""
 
     def test_pin_file(self):
         pin = es.load_pin()
@@ -352,7 +352,7 @@ class Setup(EngineTest):
         self.assertEqual(self.sdk_events(), ["start", "done"])
 
     def test_setup_needs_no_ambient_sdk(self):
-        """R4-11: the system Python has no `copilot` (the decoy on PYTHONPATH fails on import), and the setup and
+        """The system Python has no `copilot` (the decoy on PYTHONPATH fails on import), and the setup and
         doctor never import one outside the venv."""
         proc = subprocess.run([sys.executable, "-c", "import copilot"], capture_output=True, text=True)
         self.assertIn("ambient copilot", proc.stderr)
@@ -407,7 +407,7 @@ class Setup(EngineTest):
     NO_HASH = "microsoft-copilot-sdk==2.0.9\n"
 
     def test_hash_checking_is_enforced(self):
-        """V10: a lock line with a wrong hash, or with none, fails the install."""
+        """A lock line with a wrong hash, or with none, fails the install."""
         self.assertLockRefused(self.WRONG_HASH, "pip install")
 
     def test_a_line_without_a_hash_is_refused(self):
@@ -705,7 +705,7 @@ class Backoff(EngineTest):
             self.assertEqual(mod.failure(mod.current())["attempts"], n)
 
     def test_sdk_command_without_an_engine(self):
-        """AC-I5: one JSON object with kind setup; the installer starts unless one runs or backs off."""
+        """One JSON object with kind setup; the installer starts unless one runs or backs off."""
         plugin = self.plugin(pin={"runtime_manifest_sha256": {"plan9-mips": "0" * 64}})
         mod = load_engine_setup(plugin)
         eng = mod.current()
@@ -733,7 +733,7 @@ class Backoff(EngineTest):
 
 
 class Hook(EngineTest):
-    """V9, AC-I5: the SessionStart hook returns within 1 s, with stdout read to EOF, prints nothing, never fails."""
+    """The SessionStart hook returns within 1 s, with stdout read to EOF, prints nothing, never fails."""
 
     def run_hook(self, plugin, env=None):
         with open(HOOKS) as f:
@@ -929,7 +929,7 @@ class Doctor(EngineTest):
 
 
 class Config(Env):
-    """AC-I6: doctor reads the account and the sandbox read paths from the config and never writes it."""
+    """`doctor` reads the account and the sandbox read paths from the config and never writes it."""
 
     def doctor(self, *argv):
         return self.cli("doctor", *argv)[1]
@@ -1016,7 +1016,7 @@ time.sleep(600)
 
 
 class EngineGc(EngineTest):
-    """AC-I4: gc removes an engine only when its hash is not current, nobody holds it and it is 14 days unused."""
+    """`gc` removes an engine only when its hash is not current, nobody holds it and it is 14 days unused."""
 
     def engine(self, name, age_days, last_used=True):
         d = os.path.join(self.engines, name)
@@ -1102,7 +1102,7 @@ class EngineGc(EngineTest):
         self.assertEqual(tree(plugin), before)
 
     def test_engines_from_two_locks_are_distinct(self):
-        """AC-I4: two lock files build two engines; the plugin copies stay unchanged."""
+        """Two lock files build two engines; the plugin copies stay unchanged."""
         first = self.plugin("one")
         second = self.plugin("two", lock=f"# another lock\nmicrosoft-copilot-sdk==2.0.9 \\\n"
                                          f"    --hash=sha256:{self.wheel_sha}\n")

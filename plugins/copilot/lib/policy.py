@@ -225,7 +225,7 @@ class Approval:
 
 
 class Approvals:
-    """Pending caller approvals (plan §1 Caller decisions): ids a1, a2, …; the first resolution wins under one lock;
+    """Pending caller approvals: ids a1, a2, …; the first resolution wins under one lock;
     a caller answer after the approval's wall-clock deadline resolves it as a timeout and is refused. `on_change`
     gets the pending list after every add or resolution; `on_event(kind, approval)` ("add" or "resolve") is called
     after it, outside the lock, so the resolution is recorded before the caller's answer returns."""
@@ -368,7 +368,7 @@ class Question:
 
 
 class Questions:
-    """ask_user questions waiting for the caller (plan §1 Caller decisions): ids q1, q2, …; the engine asks one at a
+    """ask_user questions waiting for the caller: ids q1, q2, …; the engine asks one at a
     time. No answer by the question's deadline (the ask timeout, never past the run deadline minus 60 s) gives
     FALLBACK_ANSWER and a warning; after one timeout or MAX_QUESTIONS questions later ones get it at once. Callbacks
     as in Approvals."""
@@ -506,7 +506,7 @@ class Questions:
 REUSE_CLASSES = ("shell", "read-path", "write-path", "url")
 
 
-# --- the level's tool options (plan §1 Policy mapping) ---
+# --- the level's tool options ---
 
 def tools_option(level, subagents, ask=False):
     """`tools` for create/resume: `read` lists what is offered; `auto` only excludes."""

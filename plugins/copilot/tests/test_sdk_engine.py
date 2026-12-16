@@ -1,4 +1,4 @@
-"""Phase 2: the runtime bootstrap (lib/runtime_shim.py, lib/sdk_engine.py) and `models` / `doctor` on the SDK engine,
+"""The runtime bootstrap (lib/runtime_shim.py, lib/sdk_engine.py) and `models` / `doctor` on the SDK engine,
 with the real SDK against tests/fake_runtime.py."""
 from sdk_helpers import ACCOUNT, AUTH, SDK_ENGINE, SHIM, SdkEnv, cd, model
 
@@ -32,7 +32,7 @@ def alive(pid):
 
 
 class Gates(SdkEnv):
-    """Every gate fails closed before any session exists (AC-D2, AC-F3, AC-I6)."""
+    """Every gate fails closed before any session exists."""
 
     def assertGate(self, reason, command="models", started=True, **changes):
         reply, _ = self.engine_request(command, **changes)
@@ -118,7 +118,7 @@ class Gates(SdkEnv):
         self.assertEqual(self.assertGate("copilot_error")["stage"], "status")
 
     def test_hangs_are_bounded(self):
-        """M9: a runtime that stops answering at any stage, or at shutdown, ends the call within its timeout,
+        """A runtime that stops answering at any stage, or at shutdown, ends the call within its timeout,
         stopping included, and the runtime is gone."""
         for method, stage in (("connect", "start"), ("auth.getStatus", "auth"), ("models.list", "models"),
                               ("runtime.shutdown", None)):
@@ -140,7 +140,7 @@ class Gates(SdkEnv):
 
 
 class Shim(SdkEnv):
-    """M1, G1: the runtime is started through lib/runtime_shim.py."""
+    """The runtime is started through lib/runtime_shim.py."""
 
     def test_own_session_pid_file_flags_and_stderr(self):
         self.save_scenario(stderr="runtime diagnostics\n")
@@ -328,7 +328,7 @@ class BuildRuntimeEnv(Env):
 
 
 class Models(SdkEnv):
-    """AC-A11: `models`."""
+    """`models`."""
 
     def setUp(self):
         super().setUp()
@@ -382,7 +382,7 @@ class Models(SdkEnv):
         self.assertEqual(self.models()[1]["cached"], False)
 
     def test_malformed_cache_is_a_miss(self):
-        """N-3: a cache file that is not JSON or not a list of models is refetched; --refresh never reads it."""
+        """A cache file that is not JSON or not a list of models is refetched; --refresh never reads it."""
         cache = os.path.join(self.state, "models-sdk.json")
         os.makedirs(self.state, exist_ok=True)
         with open(cache, "w") as f:
@@ -423,7 +423,7 @@ class Models(SdkEnv):
         self.assertFalse(os.path.exists(os.path.join(self.state, "models-sdk.json")))
 
     def test_hang_is_bounded(self):
-        """AC-A11: the timeout is end to end, stopping a runtime that hangs at shutdown too."""
+        """The timeout is end to end, stopping a runtime that hangs at shutdown too."""
         os.environ["COPILOT_DELEGATE_SDK_TIMEOUT"] = "8"
         for method in ("models.list", "runtime.shutdown"):
             with self.subTest(method=method):
@@ -485,7 +485,7 @@ class Models(SdkEnv):
         self.assertCleanedUp(self.stuck_pids_written())
 
     def test_an_interrupt_kills_the_engine_and_the_runtime_before_releasing(self):
-        """N-4: a KeyboardInterrupt mid-call: both groups go, then the lock and the call dir."""
+        """A KeyboardInterrupt mid-call: both groups go, then the lock and the call dir."""
         def interrupted(proc, text, timeout):
             proc.stdin.write(text)
             proc.stdin.close()
@@ -499,7 +499,7 @@ class Models(SdkEnv):
         self.assertCleanedUp(self.stuck_pids_written())
 
     def test_sigterm_mid_call_runs_the_same_cleanup(self):
-        """A2-1: a real SIGTERM to the process making the call: exit 143, both groups gone, lock and dir released."""
+        """A real SIGTERM to the process making the call: exit 143, both groups gone, lock and dir released."""
         stuck = self.stuck_engine()
         script = ("import json, sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, sys.argv[1])\n"
                   "import copilot_delegate as cd\ncd.SDK_ENGINE = sys.argv[2]\n"
@@ -537,7 +537,7 @@ class Models(SdkEnv):
             signal.signal(signal.SIGTERM, original)
 
     def test_sigterm_during_teardown_waits_for_the_cleanup(self):
-        """A3-1: a SIGTERM that lands while the timeout path's teardown is waiting for the engine is held until both
+        """A SIGTERM that lands while the timeout path's teardown is waiting for the engine is held until both
         process groups are gone, the lock is released and the call dir removed; then the call exits 143."""
         os.environ["COPILOT_DELEGATE_SDK_TIMEOUT"] = "2"
         stuck = self.stuck_engine()
@@ -577,7 +577,7 @@ class Models(SdkEnv):
                     os.killpg(pid, signal.SIGKILL)
 
     def test_an_unopenable_engine_lock_leaves_no_call_dir(self):
-        """A2-3: acquire_in_use failing (here: in-use.lock is a directory) removes the call dir too."""
+        """acquire_in_use failing (here: in-use.lock is a directory) removes the call dir too."""
         lock = os.path.join(self.eng["dir"], "in-use.lock")
         if os.path.exists(lock):
             os.unlink(lock)
@@ -591,7 +591,7 @@ class Models(SdkEnv):
             os.rmdir(lock)
 
     def test_refresh_bypasses_a_fresh_cache(self):
-        """F2-2: --refresh lists again even when the cache is valid and fresh."""
+        """--refresh lists again even when the cache is valid and fresh."""
         self.assertEqual(self.models()[1]["cached"], False)
         self.assertEqual(self.models()[1]["cached"], True)
         self.save_scenario(models=[model("new", 2)])
@@ -600,7 +600,7 @@ class Models(SdkEnv):
         self.assertEqual(self.methods().count("models.list"), 2)
 
     def test_the_gate_judges_by_the_release_pin_not_engine_json(self):
-        """A2-5: engine.json may disagree with the pin (a hand-edited cache); the pin decides."""
+        """engine.json may disagree with the pin (a hand-edited cache); the pin decides."""
         path = os.path.join(self.eng["dir"], "engine.json")
         info = cd.read_json(path)
         cd.write_json_atomic(path, dict(info, cli="9.9.9"))
@@ -614,7 +614,7 @@ class Models(SdkEnv):
         self.assertIn("9.9.9", out["error"])
 
     def test_never_writes_the_users_copilot_home(self):
-        """AC-A11, AC-C10: models and doctor read the login from ~/.copilot and never write there."""
+        """`models` and `doctor` read the login from ~/.copilot and never write there."""
         real_home = os.path.join(os.environ["HOME"], ".copilot")
         os.makedirs(real_home)
         homes = (self.user_home, real_home)
@@ -680,7 +680,7 @@ class Models(SdkEnv):
 
 
 class Doctor(SdkEnv):
-    """AC-I6: doctor checks the runtime and shows the account in use; a wrong account is a problem."""
+    """`doctor` checks the runtime and shows the account in use; a wrong account is a problem."""
 
     def setUp(self):
         super().setUp()
@@ -713,7 +713,7 @@ class Doctor(SdkEnv):
                                           "in_use": {"login": "anyone", "host": "https://github.com"}})
 
     def test_host_case_and_trailing_slash_do_not_matter(self):
-        """N-1: doctor compares hosts as the gate and the cache key do."""
+        """`doctor` compares hosts as the gate and the cache key do."""
         cd.write_json_atomic(cd.config_path(), {"account": {"host": "https://GitHub.com/", "login": "Someone"}})
         code, out = self.doctor()
         self.assertEqual((code, out["ok"], out["problems"]), (cd.EXIT_OK, True, []), out)
@@ -727,7 +727,7 @@ class Doctor(SdkEnv):
 
 class TokenVars(unittest.TestCase):
     def test_one_list_everywhere(self):
-        """F-6: the wrapper, the engine (which cannot import the wrapper) and these tests name the same variables."""
+        """The wrapper, the engine (which cannot import the wrapper) and these tests name the same variables."""
         with open(SDK_ENGINE) as f:
             tree = ast.parse(f.read())
         engine = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)

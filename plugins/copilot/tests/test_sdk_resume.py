@@ -40,7 +40,7 @@ class SdkConversationEnv(SdkRunEnv):
         return self.send_and_wait(run["run_id"], *extra, brief=brief, wait=wait)
 
     def assert_resumed(self, run, sid, home):
-        """`run` resumed conversation `sid` in `home` with the resume payload of plan §3 and the mode reset of §1."""
+        """`run` resumed conversation `sid` in `home` with the resume payload and the mode reset."""
         [start] = [e["start"] for e in self.calls(run) if "start" in e]
         self.assertEqual(start["env"]["COPILOT_HOME"], home)
         methods = self.methods_of(run)
@@ -51,7 +51,7 @@ class SdkConversationEnv(SdkRunEnv):
         self.assertNotIn("permissionMode", p)
         self.assertNotIn("mode", p.get("permissions") or {})
         self.assertTrue(p["permissions"]["request"])
-        # C11: the grouped payload on resume, as on create.
+        # The grouped payload on resume, as on create.
         self.assertEqual((p["skills"], p["extensions"], p["enableConfigDiscovery"]),
                          ({"enabled": False}, {"enabled": False}, False))
         self.assertEqual((p["hooks"]["enableRepositoryHooks"], p["hooks"]["enableHostHooks"]), (False, False))
@@ -153,7 +153,7 @@ class SdkFollowups(SdkConversationEnv):
         self.assertIn("session.abort", self.methods())
 
     def test_a_supervisor_lost_during_the_followup_keeps_the_measured_cost(self):
-        # AC-G2: killed after one idle; settle reads the samples written so far.
+        # Killed after one idle; settle reads the samples written so far.
         self.save_scenario(turns=[[], [{"wait": 120}]], usage=[0, 1])
         _, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp, "--tools", "auto")
         self.assertTrue(self.wait_for(lambda: self.methods().count("session.send") == 2))
@@ -212,7 +212,7 @@ class SdkResumes(SdkConversationEnv):
             self.assertEqual(f.read(), "the new answer")
 
     def test_a_chain_counts_each_runs_own_usage(self):
-        # AC-G2: the runtime's total includes the earlier runs; each run reports its high-water mark minus its own
+        # The runtime's total includes the earlier runs; each run reports its high-water mark minus its own
         # baseline.
         _, r1 = self.run_sdk("--tools", "auto")
         self.save_scenario(usage=[1, 3])

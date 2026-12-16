@@ -1,58 +1,61 @@
 # Changelog
 
-One heading per release. Every pull request that changes `plugins/copilot/` bumps `version` in
-`.claude-plugin/plugin.json` and adds its heading here.
+One heading per release. Changes not yet released go under `## Unreleased`; a release renames that heading to the
+new version and bumps `version` in `.claude-plugin/plugin.json`.
 
-## 1.3.0
+## Unreleased
 
-Fixes from a real multi-run review batch, where several runs were hard to supervise, and an agent that supervises
-runs for you.
+A smaller command line: your permission lists, then Copilot's judge, then the agent decide each tool call; nine
+commands; one end report; and an agent that runs Copilot for your session.
 
-- `gc` leaves runs written by earlier versions (format 1, or the CLI engine) alone and names them in a warning
-  on each pass; it never touches the old `sessions/`, `pruned-sessions/` and `session-locks/` directories. Remove
+Breaking changes:
+- Policy levels and the built-in command rules are gone: `--policy` (and `read-shell`), and `--tools edit` and
+  `all`. The levels are `read` and `auto`, and `auto` is the default (it was `all`). Commands you want to run
+  without a check go in `permissions.allow`.
+- The CLI engine is gone, with `--engine`. Every run uses the Copilot SDK runtime that setup downloads.
+- The old commands are gone:
+  - `answer`, `approve` and `deny`: now `decide ID QID approve|deny|answer`;
+  - `interrupt` with a message: now `send ID --now "message"`; without one: now `stop`;
+  - `resume`: now `send` to an ended run;
+  - `result`: now `status`, which prints the end report of an ended run;
+  - `tail`: none; `status` of a live run shows its latest 20 events, not a stream to follow;
+  - `tf-readonly`: none.
+- Changed commands: `send` queues after the current turn by default (it steered into it), and `--mode` is gone
+  (`--now` interrupts); `status` needs an ID; `wait` takes one or more IDs and waits 540 s by default (it was 100).
+- `run` options gone, with their replacement where there is one:
+  - `--allow-shell`, `--deny-shell`: the `permissions` lists in the config;
+  - `--subagents`: the `subagents` config key;
+  - `--session`: `send` to an ended run;
+  - `--wait`: `copilot-delegate wait`;
+  - `--ask`, `--ask-timeout`, `--approval-timeout`: questions are always on, and a question or an approval waits
+    up to 600 s;
+  - `--env`: none needed; Copilot's shells get your environment;
+  - `--no-followup`: none; the automatic follow-up comes only when a first turn ends with no answer;
+  - `--no-instructions`, `--instructions-dir`, `--system-file`: none; the repository's own instructions load;
+  - `--sandbox`, `--deny-path`: none; `read` is always sandboxed, `auto` never;
+  - `--long-context`: none.
+- `doctor` options gone: `--set-account` and `--host` (set `account` in the config instead) and `--adopt-state`.
+- The `delegate` skill no longer runs Copilot in your session: it hands the task to the `copilot:copilot-wrapper`
+  agent.
+- Runs written by the CLI engine or an older run format are read-only: `gc` leaves them alone and names them in a
+  warning, and it never touches the old `sessions/`, `pruned-sessions/` and `session-locks/` directories. Remove
   them by hand when no longer needed: `rm -rf ~/.cache/copilot-delegate/runs/RUN_ID` for each run the warning names,
   and `rm -rf ~/.cache/copilot-delegate/{sessions,pruned-sessions,session-locks}`.
 
-- The `copilot:delegate` agent takes a whole task from the main session: it writes the brief, picks the model,
-  launches and supervises one or more runs (`wait --any`, `pending`), decides every tool call and question itself
-  (every denial is listed), verifies the result and returns a short report. Copilot never acts outward; the agent
-  performs exactly the outward action the request grants, after verifying. It continues through `SendMessage`. The
-  `delegate` skill is now a short guide to calling the agent; the CLI reference is the `delegate-cli` skill, which the
-  agent preloads.
-- `show RUN_ID answer|diff [--max-bytes N]` prints a run's answer or patch, and `models --picks` prints the model
-  picks in effect (yours, else the bundled template), so the agent needs only the `Bash(copilot-delegate:*)` rule.
-- `read` with a shell (`--policy read-shell`) runs known local commands in any shell grammar without asking: loops,
-  subshells, `VAR=val` prefixes, `sed`, `awk` without commands, pipes or redirects, reads outside the cwd. Inline
-  code (`python3 -c`, `node -e`, a heredoc to an interpreter) always comes to you. The sandbox already blocks local writes. Known remote mutations (now also
-  `curl`/`wget` with a body or a write method in any `--next` transfer, `gh api graphql -X POST`, `git send-email`,
-  `helm upgrade`, `kubectl` and `helm` writes after global options, …) are denied wherever they appear (inside
-  `sh -c`, `$(…)`, `xargs`, loops); remote reads of a known shape (`gh`, `aws`, `terraform`, `kubectl`, `helm`)
-  run; every command not on the local list comes to you, as do words built at run time in remote tools (git's
-  local reads excepted: `git show $sha` runs; a write stays denied when only an option's value is built,
-  as in `terraform -chdir="$d" apply`), any `git -c`, programs fed to a shell on stdin with an expansion, `sed` and
-  `awk` programs that run commands, write files or are built at run time, and `fd -x`/`rg --pre` commands that are
-  not local.
-- The default level is now `auto` (it was `all`): a run without `--tools` or a policy level gets the judge and your
-  approvals instead of every permission. A `--session` turn without `--tools` keeps its last turn's level (only the
-  level: repeat `--policy read-shell` for the shell), resolved under the session lock; `resume`
-  keeps the recorded level, and the CLI engine (no `auto`) keeps `all` as its default; continuing an `auto` session
-  there needs `--tools`. Pass `--tools all` for the old behaviour.
-- `wait RUN_ID RUN_ID… [SECONDS]` (`--any` may be added anywhere, more than once) returns as soon as any of the runs
-  ends or waits for you, a waiting run before an ended one, and adds `runs: [{run_id, state}]`. A number among the
-  words is the timeout (negative or non-finite is a usage error); the single-run form is unchanged.
-- A session turn whose supervisor never takes over leaves the session's level and last turn as they were; a turn
-  that has started keeps its level, also when `run` then gives up on it (the error says so).
-- `pending` prints every open question and approval across active runs; `status` and `pending` skip stray files in
-  the state directory and runs removed while they list.
-- `status` and `result` of an active run show `model` and `effort`.
-- `tf-readonly validate` outside an initialised directory (`.terraform`, or `$TF_DATA_DIR`) says to run
-  `terraform init` first; the read-shell brief line mentions it.
-- At `auto`, reads of files inside the run's roots are approved by rule instead of the judge. With `--isolate` the
-  cwd is the run's clone under the state directory, and the judge had sent reads of it to you as outside the
-  repository. An `--isolate` run started in a subdirectory reads the whole clone this way.
-- Setup builds the engine venv from the interpreter's real path: a relocatable Python reached through a symlink in
-  another directory (`uv python install`'s `~/.local/bin/python3.11`) gave a venv that could not start without uv.
-- Plan: the CLI-engine removal (phase 13) is now 1.4.0.
+New:
+- Permission lists: `permissions` in `~/.config/copilot-delegate/config.json` holds `deny`, `ask` and `allow` lists
+  of shell commands, all empty by default. Each tool call goes through your lists first, then Copilot's judge, then
+  the agent; `doctor` shows the lists and rejects an invalid one.
+- Nine commands: `run`, `wait`, `status`, `decide`, `send`, `stop`, `models`, `gc` and `doctor`. An ID names a
+  conversation: `send` to an ended run starts its next turn under the same ID, with the run's options.
+- `wait` and `status` print an end report for an ended run: state, usage, tool calls, the patch for an `--isolate` run
+  (`patch: none` when it changed nothing), the summary's path when the run has one, and the answer. Everything else
+  prints one JSON object.
+- The `copilot:delegate` skill hands a task to the `copilot:copilot-wrapper` agent, which writes the brief, picks
+  the model, supervises the runs, decides the calls and questions that reach it, and returns one short report.
+  Follow-ups go to the same agent. Its file also holds the full command usage.
+- Setup builds the runtime's venv from the interpreter's real path, so a Python reached through a symlink (such as
+  `uv python install`'s) works without uv.
 
 ## 1.2.1
 

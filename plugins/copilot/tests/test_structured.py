@@ -1,4 +1,4 @@
-"""Offline (AC-B6): the --schema subset and the answer check (lib/structured.py), the validation of --schema, and how
+"""Offline: the --schema subset and the answer check (lib/structured.py), the validation of --schema, and how
 a schema failure decides the state."""
 import argparse
 import json
