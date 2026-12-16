@@ -11,8 +11,9 @@ session that keeps running in the background. You choose the model, the tool lev
 the calls and questions it passes to you, and check the result. For several opinions, start several runs.
 
 **Requirements:** macOS; Python 3.11–3.15. The engine (Copilot SDK and its pinned runtime) installs itself in the
-background on first use; `copilot-delegate doctor` checks it and shows the Copilot account in use. Design: `docs/design.md` in the
-november-skills repository; model research: `${CLAUDE_PLUGIN_ROOT}/docs/2026-12-01-model-research.md`.
+background on first use; `copilot-delegate doctor` checks it and shows the Copilot account in use. Design:
+`docs/design.md` in the november-skills repository; model research:
+`${CLAUDE_PLUGIN_ROOT}/docs/2026-12-01-model-research.md`.
 
 ## Commands
 

@@ -33,10 +33,10 @@ The agent sees only your prompt. State:
 - **Models**: a model or family, "one per family", or nothing (it picks from models.md).
 - Optional: a time budget, a test command to run as verification, whether to apply a returned patch.
 
-The agent never asks back: on an ambiguous request it takes the reasonable reading and states the assumption. A run
-that would write while the tree has uncommitted changes, or several runs that write at once, work in a clone; the
-report then hands back the patch (`diff_file` with `apply_cmd`), applied only when the request said so. An in-place
-run gives `undo_cmd`.
+The agent never asks back: on an ambiguous request it takes the reasonable reading and states the assumption. At
+`auto`, a run that would write while the tree has uncommitted changes, or several runs that write at once, work in
+a clone (never at `read`); the report then hands back the patch (`diff_file` with `apply_cmd`), applied only when
+the request said so. An in-place run gives `undo_cmd`.
 
 One agent per request; a multi-vendor review is one request. Unrelated tasks get one agent each.
 

@@ -70,9 +70,15 @@ mkdir -p -m 700 ~/.config/copilot-delegate
 
 - `account`: runs must use this Copilot login; a run under another login fails with `account_mismatch`.
 - `permissions`: your rules for Copilot's shell commands, all empty by default. `deny` refuses, `ask` sends the call
-  to the agent, `allow` runs it; deny wins over ask, ask over allow. An entry matches the leading words of a command,
-  and a trailing `*` matches the rest of a word. Calls the lists do not match go to Copilot's judge, which passes
-  anything outward or uncertain to the agent. `copilot-delegate doctor` shows the lists and rejects an invalid one.
+  to the agent, `allow` runs it; deny wins over ask, ask over allow. An entry matches the leading words of a command;
+  a `*` at the end of its last word matches the rest of that word, and a lone final `*` any further words.
+  `copilot-delegate doctor` shows the lists and rejects an invalid one.
+
+Each of Copilot's tool calls goes through your lists, then Copilot's judge, then the agent. The judge is told to
+pass anything that acts outside the machine, and anything it is unsure of, to the agent; it is a model, not a
+guaranteed gate. If a run warns that the judge's instructions could not be set, the judge may approve such a call
+on its own; if it warns that the judge is off, every call the lists leave goes to the agent. Put commands that must
+always reach the agent in `ask`.
 
 While the plugin is enabled, `copilot-delegate` is on the PATH of Claude's Bash tool, the `copilot:delegate` agent
 is available, and the skill loads as `/copilot:delegate` (also `/delegate` when no other skill holds the name). The
