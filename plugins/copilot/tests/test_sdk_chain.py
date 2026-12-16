@@ -30,7 +30,7 @@ class Chain(DecisionEnv):
             for a in out.get("approvals") or []:
                 if a["tool_call_id"] not in asked:
                     asked.append(a["tool_call_id"])
-                    self.cli("deny", rid, "--id", a["id"], "--reason", "no")
+                    self.cli("decide", rid, a["id"], "deny", "no")
             out = self.status_of(rid)
         code, s = self.finish(rid)
         self.assertEqual((code, s["state"]), (0, "done"), s)

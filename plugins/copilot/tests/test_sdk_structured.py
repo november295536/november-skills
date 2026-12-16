@@ -1,5 +1,5 @@
-"""Structured output (AC-B6) against tests/fake_runtime.py: the schema on every non-immediate turn, the answer check,
-and the schema on resume."""
+"""Structured output (AC-B6) against tests/fake_runtime.py: the schema on every message, the answer check,
+and the schema on the next turn."""
 from sdk_helpers import cd  # noqa: F401 (first: offline guard)
 
 import json
@@ -65,7 +65,7 @@ class Schema(Env):
         self.assertEqual(self.meta(s)["options"]["schema"], SCHEMA)
         [send] = self.params_of(s, "session.send")
         self.assertEqual(send["responseFormat"], FORMAT)
-        self.assertEqual(self.cli("result", s["run_id"])[1]["structured"], s["structured"])
+        self.assertEqual(self.cli("status", s["run_id"])[1]["structured"], s["structured"])
 
     def test_without_a_schema_nothing_is_asked_or_checked(self):
         self.answer_turn("plain text")
@@ -100,28 +100,25 @@ class Schema(Env):
         code, s = self.run_sdk("--tools", "auto", "--schema", self.schema())
         self.assertEqual((s["state"], s["failure_reason"], s["structured"]), ("failed", "copilot_error", None), s)
 
-    def test_enqueue_carries_the_schema_and_immediate_does_not(self):
+    def test_a_queued_message_carries_the_schema(self):
         self.save_scenario(turns=[[{"until": self.gate("g1")}, {"message": "first"}], [{"message": GOOD}]])
         rid, rdir = self.start("--schema", self.schema())
         self.turn_started(rdir)
-        code, r = self.send(rid, "Also this.", "--request-id", "s1")
-        self.assertEqual((code, r["accepted"]), (0, True), r)
-        code, r = self.send(rid, "Then this.", "--mode", "enqueue", "--request-id", "q1")
+        code, r = self.send(rid, "Then this.", "--request-id", "q1")
         self.assertEqual((code, r["accepted"]), (0, True), r)
         self.open_gate("g1")
         code, s = self.finish(rid)
         self.assertEqual((code, s["state"], s["structured"], s["turns"]), (0, "done", {"verdict": "ok", "count": 2},
                                                                            2), s)
         sends = [(p["prompt"], p.get("mode"), p.get("responseFormat")) for p in self.sends()]
-        self.assertEqual(sends, [("Do the task.", None, FORMAT), ("Also this.", "immediate", None),
-                                 ("Then this.", None, FORMAT)])
+        self.assertEqual(sends, [("Do the task.", None, FORMAT), ("Then this.", None, FORMAT)])
 
     def test_the_interrupt_continuation_carries_the_schema(self):
         self.save_scenario(turns=[[{"wait": 60}], [{"message": GOOD}]])
         rid, rdir = self.start("--schema", self.schema())
         self.turn_started(rdir)
-        code, r = self.cli("interrupt", rid, "--prompt-file", self.brief("Answer now."), "--request-id", "i1")
-        self.assertEqual((code, r["continues"]), (0, True), r)
+        code, r = self.send(rid, "Answer now.", "--now", "--request-id", "i1")
+        self.assertEqual((code, r["delivery"]), (0, "interrupted"), r)
         code, s = self.finish(rid)
         self.assertEqual((code, s["state"], s["structured"]), (0, "done", {"verdict": "ok", "count": 2}), s)
         self.assertEqual([(p["prompt"], p.get("responseFormat")) for p in self.sends()],

@@ -99,7 +99,7 @@ class Runs(Env):
         code, st = self.cli("wait", rid, "2")
         self.assertEqual((code, st["state"]), (124, "starting"))
         self.assertGreaterEqual(time.time() - start, 1.5)
-        code, st = self.cli("result", rid)
+        code, st = self.cli("status", rid)
         self.assertEqual(code, 124)
 
     def test_unknown_run_is_usage_error(self):

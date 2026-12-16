@@ -149,14 +149,14 @@ class Precedence(unittest.TestCase):
 
     def test_the_runs_own_control_commands_are_refused(self):
         p = pol("auto", permissions={"allow": ["copilot-delegate"]})
-        for text in ("copilot-delegate approve a1", "/x/bin/copilot-delegate decide r a1 approve",
-                     "ls && /x/copilot_delegate.py answer --text y", "COPILOT-DELEGATE deny a1"):
+        for text in ("copilot-delegate decide r a1 approve", "/x/bin/copilot-delegate send r go",
+                     "ls && /x/copilot_delegate.py decide r q1 answer y", "COPILOT-DELEGATE stop r"):
             with self.subTest(text=text):
                 d = p.decide_shell(text)
                 self.assertEqual((d.verdict, d.stage), ("deny", "fixed"))
         self.assertEqual(shell(p, "copilot-delegate status r"), ("approve", "allow"))
         # no wrapper scanning: what an interpreter or a shell runs is the judge's
-        self.assertEqual(shell(pol("auto"), "python3 /x/copilot_delegate.py approve a1"), ("judge", None))
+        self.assertEqual(shell(pol("auto"), "python3 /x/copilot_delegate.py decide r a1 approve"), ("judge", None))
 
 
 class Validation(unittest.TestCase):
@@ -240,7 +240,7 @@ class HookTable(unittest.TestCase):
         self.assertIsNone(hook(p, "write_bash", {"input": "ls"}))
         self.assertEqual(verdict_of(hook(p, "write_bash", {"input": "git push"})), "ask")
         self.assertEqual(verdict_of(hook(p, "write_bash", {"input": "y"})), "ask")
-        self.assertEqual(verdict_of(hook(p, "write_bash", {"input": "copilot-delegate approve a1"})), "deny")
+        self.assertEqual(verdict_of(hook(p, "write_bash", {"input": "copilot-delegate decide r a1 approve"})), "deny")
         # no single input: the lists can refuse or ask, never allow
         self.assertEqual(verdict_of(hook(p, "write_bash", {"input": "ls", "text": "ls -l"})), "ask")
         self.assertEqual(verdict_of(hook(p, "write_bash", {"input": "ls", "text": "rm -rf x"})), "deny")

@@ -223,7 +223,7 @@ class SdkGc(SdkConversationEnv):
     def assert_refused(self, s):
         runs = sorted(os.listdir(cd.runs_dir()))
         day = time.strftime("%Y-%m-%d", time.localtime(self.meta(s)["pruned"]))
-        code, out = self.cli("resume", s["run_id"])
+        code, out = self.cli("send", s["run_id"], "Go on.")
         self.assertEqual((code, out), (3, {"error": PRUNED.format(s["run_id"], day), "kind": "usage"}))
         self.assertEqual(sorted(os.listdir(cd.runs_dir())), runs)
 
@@ -265,8 +265,8 @@ class SdkGc(SdkConversationEnv):
         for k in ("summary.json", "answer.md", "diff.patch", "messages.md", *(conv + p for p in self.MODELS_FILES)):
             self.assertEqual(after[k], before[k], k)
         summary = json.loads(before["summary.json"])
-        self.assertEqual(self.cli("status", a["run_id"]), (0, dict(summary, pruned=True)))
-        self.assertEqual(self.cli("result", a["run_id"]), (0, summary))
+        code, st = self.cli("status", a["run_id"])  # the end report of a pruned run
+        self.assertEqual((code, {k: st[k] for k in summary}), (0, summary))
         self.assert_refused(a)
         subprocess.run(summary["apply_cmd"], shell=True, check=True, capture_output=True)
         self.assertEqual(cd.read_text(os.path.join(r, "one.txt")), "new file\n")
@@ -311,19 +311,19 @@ class SdkGc(SdkConversationEnv):
         old = (one, first, nxt, iso, iso_next)
         self.aged(8, *old)
         code, out = self.cli("gc")
-        iso_ids = sorted([iso["run_id"], iso_next["run_id"]])
+        iso_ids = sorted([iso["run_id"], self.turn_id(iso_next)])
         self.assertEqual((code, sorted(out["pruned"]), out["removed"], out["warnings"]),
-                         (0, sorted([one["run_id"], first["run_id"], nxt["run_id"]]), [],
+                         (0, sorted([one["run_id"], first["run_id"], self.turn_id(nxt)]), [],
                           [f"kept whole: isolated changes not fully tracked: {', '.join(iso_ids)}"]), out)
         for s in (one, first, nxt):
             self.assert_refused(s)
-            self.assertEqual(self.cli("result", s["run_id"])[1]["state"], "done")
+            self.assertEqual(self.cli("status", s["run_id"])[1]["state"], "done")
         self.assertTrue(os.path.exists(os.path.join(iso["run_dir"], "work")))
         self.assertNotIn("pruned", self.meta(young))
         # At the purge age everything old goes whole, the kept-whole chain too; the young run stays.
         self.aged(181, *old)
         code, out = self.cli("gc")
-        self.assertEqual((code, sorted(out["removed"])), (0, sorted(s["run_id"] for s in old)), out)
+        self.assertEqual((code, sorted(out["removed"])), (0, sorted(self.turn_id(s) for s in old)), out)
         self.assertEqual(sorted(os.listdir(cd.runs_dir())), [young["run_id"]])
 
     def test_the_shared_models_home_and_call_dirs_lose_what_is_past_the_prune_age(self):
@@ -458,13 +458,10 @@ class SdkGc(SdkConversationEnv):
         subprocess.run(a["undo_cmd"], shell=True, check=True, capture_output=True)
         self.assertEqual(cd.read_text(os.path.join(r, "a.txt")), "one\n")
 
-    def test_a_pruned_mark_is_reported_only_where_it_is(self):
+    def test_a_pruned_mark_stays_where_it_is(self):
         _, a = self.run_sdk("--tools", "auto")
         _, b = self.run_sdk("--tools", "auto")
         cd.mark_pruned(a["run_dir"], 1)
-        self.assertNotIn("pruned", self.cli("status", b["run_id"])[1])
-        self.assertEqual({r["run_id"]: r.get("pruned") for r in self.cli("status")[1]["runs"]},
-                         {a["run_id"]: True, b["run_id"]: None})
         _, c = self.resume(b)
         self.assertEqual(c["state"], "done")
 
@@ -641,7 +638,7 @@ class SdkGc(SdkConversationEnv):
         self.assertEqual((code, out["removed"], out["pruned"], early), (0, [], [a["run_id"]], {}))
         self.assertEqual(self.meta(a), dict(meta, pruned=self.meta(a)["pruned"]))
 
-    def test_gc_keeps_a_conversation_while_a_resume_of_it_is_running_or_recent(self):
+    def test_gc_keeps_a_conversation_while_a_turn_of_it_is_running_or_recent(self):
         _, a = self.run_sdk("--tools", "auto")
         _, b = self.resume(a)
         _, other = self.run_sdk("--tools", "auto")
@@ -649,34 +646,34 @@ class SdkGc(SdkConversationEnv):
         _, out = self.cli("gc")
         self.assertEqual(out["removed"], [other["run_id"]])  # b is recent, so a stays
         self.aged(1000, b)
-        c = self.start("resume", b["run_id"])
+        c = self.start("send", a["run_id"], "Go on.")
         _, out = self.cli("gc", "--older-than", "0", "--purge-after", "0")  # every run is old now, but c is running
         self.assertEqual(out["removed"], [])
         self.cli("stop", c["run_id"])
         _, out = self.cli("gc", "--older-than", "0", "--purge-after", "0")
         self.assertEqual(out["removed"][0], a["run_id"])  # the one holding the home first
-        self.assertEqual(sorted(out["removed"]), sorted([a["run_id"], b["run_id"], c["run_id"]]))
+        self.assertEqual(sorted(out["removed"]), sorted(self.turn_id(r) for r in (a, b, c)))
         self.assertEqual((self.run_count(), os.listdir(os.path.join(cd.state_dir(), "trash"))), (0, []))
 
-    def test_gc_waits_for_a_resume_to_check_and_record_its_run(self):
+    def test_gc_waits_for_a_send_to_check_and_record_its_turn(self):
         _, a = self.run_sdk("--tools", "auto")
         self.aged(1000, a)
         self.save_scenario(turn=[{"wait": 60}])
-        source, gc, waited = cd.resume_source, [], []
+        source, gc, waited = cd.continue_source, [], []
 
-        def gc_meanwhile(run_id):
+        def gc_meanwhile(rdir):
             gc.append(self.spawn("gc", "--older-than", "0", "--purge-after", "0"))
             waited.append(self.waiting_on_lock(gc[0], cd.gc_lock_path()))
-            return source(run_id)
+            return source(rdir)
 
-        with mock.patch.object(cd, "resume_source", gc_meanwhile):
-            code, b = self.cli("resume", a["run_id"])
+        with mock.patch.object(cd, "continue_source", gc_meanwhile):
+            code, b = self.cli("send", a["run_id"], "Go on.")
         self.assertEqual((code, b.get("state"), waited), (0, "running", [True]), b)
         self.assertEqual(self.result(gc[0], timeout=60), (0, self.NOTHING))  # b runs in a's home
         self.assertTrue(os.path.isdir(cd.conversation_state(self.meta(a))))
         self.cli("stop", b["run_id"])
 
-    def test_a_resume_waits_for_gcs_whole_pass(self):
+    def test_a_send_waits_for_gcs_whole_pass(self):
         # Never reads, let alone finalizes, a run gc is removing.
         _, a = self.run_sdk("--tools", "auto")
         self.aged(1000, a)
@@ -686,20 +683,22 @@ class SdkGc(SdkConversationEnv):
             if os.path.basename(src) == a["run_id"] and not resume:
                 for name in ("summary.json", "supervisor.json"):
                     os.unlink(os.path.join(src, name))
-                resume.append(self.spawn("resume", a["run_id"]))
+                resume.append(self.spawn("send", a["run_id"], "Go on."))
                 waited.append(self.waiting_on_lock(resume[0], cd.gc_lock_path()))
                 waited.append(os.path.exists(os.path.join(src, "summary.json")))
             return rename(src, dst)
 
         with mock.patch.object(cd.os, "rename", resume_meanwhile):
             code, out = self.cli("gc", "--older-than", "0", "--purge-after", "0")
-        self.assertEqual((code, out["removed"], waited), (0, [a["run_id"]], [True, False]))
+        # the send's continuation waits for the whole pass (its delivery attempt may settle the run first, as
+        # `status` may)
+        self.assertEqual((code, out["removed"], waited[0]), (0, [a["run_id"]], True))
         code, out = self.result(resume[0])
         self.assertEqual(code, 3)
         self.assertIn(f"unknown run: {a['run_id']}", out["error"])
         self.assertEqual((self.run_count(), len(self.starts())), (0, 1))
 
-    def test_a_resume_waits_for_gc_whatever_gc_read(self):
+    def test_a_send_waits_for_gc_whatever_gc_read(self):
         # gc read a's run.json as its launcher first wrote it (no conversation yet), and a ended since.
         _, a = self.run_sdk("--tools", "auto")
         read_json, resume, waited = cd.read_json, [], []
@@ -707,7 +706,7 @@ class SdkGc(SdkConversationEnv):
 
         def first_write(path, *args, **kw):
             if path == os.path.join(a["run_dir"], "run.json") and not resume:
-                resume.append(self.spawn("resume", a["run_id"]))
+                resume.append(self.spawn("send", a["run_id"], "Go on."))
                 waited.append(self.waiting_on_lock(resume[0], cd.gc_lock_path()))
                 return dict(first)
             return read_json(path, *args, **kw)
@@ -736,19 +735,19 @@ class SdkGc(SdkConversationEnv):
         with mock.patch.object(cd.os, "rename", stopped):
             code, _ = self.cli("gc", "--older-than", "0", "--purge-after", "0")
         self.assertEqual((code, moved), (1, [a["run_id"]]))
-        code, out = self.cli("resume", b["run_id"])
+        code, out = self.cli("send", self.turn_id(b), "Go on.")
         self.assertEqual(code, 3)
-        self.assertIn(f"the conversation of run {b['run_id']} no longer exists", out["error"])
-        self.assertEqual(os.listdir(cd.runs_dir()), [b["run_id"]])
+        self.assertIn(f"the conversation of run {a['run_id']} no longer exists", out["error"])
+        self.assertEqual(os.listdir(cd.runs_dir()), [self.turn_id(b)])
         _, out = self.cli("gc", "--older-than", "0", "--purge-after", "0")
         self.assertEqual((out["removed"], self.run_count(), os.listdir(os.path.join(cd.state_dir(), "trash"))),
-                         ([b["run_id"]], 0, []))
+                         ([self.turn_id(b)], 0, []))
 
     def test_a_gc_stopped_after_marking_some_runs_is_completed_by_the_next(self):
         _, a = self.run_sdk("--tools", "auto")
         _, b = self.resume(a)
         self.aged(8, a, b)
-        streams, mark, marked = {s["run_id"]: self.stream(s) for s in (a, b)}, cd.mark_pruned, []
+        streams, mark, marked = {self.turn_id(s): self.stream(s) for s in (a, b)}, cd.mark_pruned, []
 
         def stopped(rdir, now):
             if marked:
@@ -762,12 +761,12 @@ class SdkGc(SdkConversationEnv):
         [other] = [s for s in (a, b) if s["run_dir"] != marked[0]]
         self.assertNotIn("pruned", self.meta(other))
         for s in (a, b):
-            code, out = self.cli("resume", s["run_id"])
+            code, out = self.cli("send", self.turn_id(s), "Go on.")
             self.assertEqual((code, out["kind"]), (3, "usage"), out)
         code, out = self.cli("gc")
-        self.assertEqual((code, out["removed"], out["pruned"], out["warnings"]), (0, [], [other["run_id"]], []))
+        self.assertEqual((code, out["removed"], out["pruned"], out["warnings"]), (0, [], [self.turn_id(other)], []))
         for s in (a, b):
-            self.assert_trimmed(s, streams[s["run_id"]])
+            self.assert_trimmed(s, streams[self.turn_id(s)])
 
     def test_what_gc_cannot_delete_is_reported_and_left_for_the_next(self):
         _, a = self.run_sdk("--tools", "auto")
@@ -1000,7 +999,8 @@ class SdkLaunch(SdkConversationEnv):
 
         with mock.patch.object(cd, "flock", finalized_first):
             code, st = self.cli("status", s["run_id"])
-        self.assertEqual((code, st), (0, other))
+        del st["report"], other["report"]
+        self.assertEqual((code, st), (2, other))
 
     def test_a_failed_supervisor_leaves_the_stream_uncompressed(self):
         run_dir, write, writes = self.prepare_here("--tools", "auto"), cd.write_json_atomic, []
@@ -1401,7 +1401,7 @@ class SdkLostAndResumed(SdkConversationEnv):
         out, _ = self.started()
         code, st = self.cli("wait", out["run_id"], "1")
         self.assertEqual((code, st["state"]), (124, "running"))
-        self.assertEqual(self.cli("result", out["run_id"])[0], 124)
+        self.assertEqual(self.cli("status", out["run_id"])[0], 124)
         self.cli("stop", out["run_id"])
 
     def test_stop_immediately_after_run(self):
@@ -1428,60 +1428,60 @@ class SdkLostAndResumed(SdkConversationEnv):
         self.assertEqual((st["state"], st["failure_reason"]), ("failed", "supervisor_lost"))
         self.gone(sup["copilot_pid"], sup["copilot_start"])
 
-    def test_a_resume_waits_for_another_to_start_then_is_refused_not_queued(self):
-        # Only the other's setup is waited for, which holds the gc lock; then that run is found running.
+    def test_a_send_racing_another_sends_new_turn_is_queued_to_it(self):
+        # The other's setup holds the gc lock; once it is recorded, its turn is running and takes the message.
         _, a = self.run_sdk("--tools", "auto")
         self.save_scenario(turn=[{"wait": 60}])
         prepare, other, waited = cd.prepare_run, [], []
 
         def c_meanwhile(*args):
-            other.append(self.spawn("resume", a["run_id"]))
+            other.append(self.spawn("send", a["run_id"], "And this."))
             waited.append(self.waiting_on_lock(other[0], cd.gc_lock_path()))
             return prepare(*args)
 
         with mock.patch.object(cd, "prepare_run", c_meanwhile):
-            code, b = self.cli("resume", a["run_id"])
-        self.assertEqual((code, b["state"], waited), (0, "running", [True]))
-        code, out = self.result(other[0], timeout=30)
-        self.assertEqual(code, 3)
-        self.assertIn(f"run {b['run_id']} is still continuing the conversation of run {a['run_id']}", out["error"])
-        self.cli("stop", b["run_id"])
+            code, b = self.cli("send", a["run_id"], "Go on.")
+        self.assertEqual((code, b["state"], b["turn"], waited), (0, "running", 2, [True]))
+        code, out = self.result(other[0], timeout=60)
+        self.assertEqual((code, out["run_id"], out["delivery"]), (0, a["run_id"], "queued"), out)
+        self.cli("stop", a["run_id"])
         self.assertEqual(len(os.listdir(cd.runs_dir())), 2)
 
-    def test_a_resume_whose_supervisor_died_is_stopped_before_the_next(self):
+    def test_a_turn_whose_supervisor_died_is_stopped_before_the_next(self):
         _, a = self.run_sdk("--tools", "auto")
-        b, sup = self.started("resume", a["run_id"])
+        b, sup = self.started("send", a["run_id"], "Go on.")
         os.kill(sup["pid"], signal.SIGKILL)
         self.gone(sup["pid"], sup["start"])
         self.save_scenario(turn=[{"message": "the answer"}])
         _, c = self.resume(a)  # no status call in between
-        self.assertEqual(c["state"], "done")
+        self.assertEqual((c["state"], c["turn"]), ("done", 3))
         self.assertEqual(cd.read_json(os.path.join(b["run_dir"], "summary.json"))["failure_reason"], "supervisor_lost")
         self.gone(sup["copilot_pid"], sup["copilot_start"])
 
-    def test_a_resume_whose_launcher_died_before_its_supervisor_recorded_itself_is_refused_at_once(self):
+    def test_a_send_to_a_turn_whose_launcher_died_before_its_supervisor_recorded_itself(self):
         # b's supervisor holds b's run lock until it has recorded itself, so b is starting whatever happened to its
-        # launcher: the next resume is refused without waiting for that supervisor, and gc keeps b.
+        # launcher: a send to it is delivered to b's inbox, and gc keeps b.
         _, a = self.run_sdk("--tools", "auto")
         self.save_scenario(turn=[{"wait": 60}])
         reached, release = self.gate_supervisors()
-        b = self.spawn("resume", a["run_id"], "--prompt-file", self.brief("Go on."))
+        b = self.spawn("send", a["run_id"], "--prompt-file", self.brief("Go on."))
         reached()
         b.kill()
         b.wait()
         [rid] = set(os.listdir(cd.runs_dir())) - {a["run_id"]}
-        c = self.spawn("resume", a["run_id"], "--prompt-file", self.brief("Go on."))
-        self.assertFalse(self.still_waiting(c, 5))
+        os.environ["COPILOT_DELEGATE_CONTROL_TIMEOUT"] = "1"
+        c = self.spawn("send", a["run_id"], "--prompt-file", self.brief("Go on."))
+        self.assertFalse(self.still_waiting(c, 10))
         code, out = self.result(c)
-        self.assertEqual(code, 3, out)
-        self.assertIn(f"run {rid} is still continuing the conversation of run {a['run_id']}", out["error"])
-        self.assertEqual(self.cli("status", rid)[1]["state"], "starting")
+        self.assertEqual((code, out["state"], out["kind"]), (1, "starting", "internal"), out)
+        self.assertEqual(self.cli("status", a["run_id"])[1]["state"], "starting")
         self.assertEqual(self.cli("gc", "--older-than", "0", "--purge-after", "0")[1]["removed"], [])
         release()
-        self.assertEqual(self.cli("stop", rid)[1]["state"], "aborted")
+        self.assertEqual(self.cli("stop", a["run_id"])[1]["state"], "aborted")
         self.save_scenario(turn=[{"message": "the answer"}])
         _, d = self.resume(a)
-        self.assertEqual((d["state"], len(os.listdir(cd.runs_dir()))), ("done", 3))
+        self.assertEqual((d["state"], len(os.listdir(cd.runs_dir())), self.turn_id(d) not in (a["run_id"], rid)),
+                         ("done", 3, True))
 
     def test_refused_when_its_directory_or_conversation_is_gone(self):
         work = os.path.join(self.tmp, "work")
@@ -1489,20 +1489,20 @@ class SdkLostAndResumed(SdkConversationEnv):
         _, a = self.run_sdk("--tools", "auto", cwd=work)
         _, b = self.resume(a)
         shutil.rmtree(work)
-        code, out = self.cli("resume", b["run_id"])
+        code, out = self.cli("send", b["run_id"], "Go on.")
         self.assertEqual(code, 3)
-        self.assertIn(f"the directory run {b['run_id']} worked in is gone", out["error"])
+        self.assertIn(f"the directory run {a['run_id']} worked in is gone", out["error"])
         _, c = self.run_sdk("--tools", "auto")
         _, d = self.resume(c)
-        shutil.rmtree(c["run_dir"])  # the run that started the conversation, and with it the conversation
-        code, out = self.cli("resume", d["run_id"])
+        shutil.rmtree(c["run_dir"])  # the conversation's first turn, and with it the conversation
+        code, out = self.cli("send", self.turn_id(d), "Go on.")
         self.assertEqual(code, 3)
-        self.assertIn(f"the conversation of run {d['run_id']} no longer exists", out["error"])
+        self.assertIn(f"the conversation of run {c['run_id']} no longer exists", out["error"])
         _, e = self.run_sdk("--tools", "auto")
         _, f = self.resume(e)
         shutil.rmtree(cd.conversation_state(self.meta(e)))  # only the runtime's state
-        code, out = self.cli("resume", f["run_id"])
+        code, out = self.cli("send", f["run_id"], "Go on.")
         self.assertEqual(code, 3)
-        self.assertIn(f"run {f['run_id']} has no conversation to resume (Copilot saved none, or it was deleted)",
+        self.assertIn(f"run {e['run_id']} has no conversation to continue (Copilot saved none, or it was deleted)",
                       out["error"])
         self.assertEqual((len(os.listdir(cd.runs_dir())), len(self.starts())), (5, 6))

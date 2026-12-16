@@ -23,7 +23,7 @@ READ_KINDS = ("shell", "read", "url", "hook")  # the permission kinds a `read` r
 
 # The run's own control commands: a model must not decide its own pending calls.
 SELF_HEADS = ("copilot-delegate", "copilot_delegate.py", "copilot_delegate")
-SELF_VERBS = ("approve", "deny", "answer", "decide", "send", "interrupt", "stop")
+SELF_VERBS = ("decide", "send", "stop")
 
 TIMEOUT_FEEDBACK = ("No approval from the caller within {n} s, so this call was denied. Do not retry it; continue "
                     "without it or explain in your final answer.")
@@ -817,7 +817,7 @@ class Policy:
     async def _ask_caller(self, request, d, tool, target, tcid, agent):
         record = {"tool_call_id": tcid, "tool": tool, "target": target, "command": self._shell_text(request),
                   "detail": _detail(request), "agent_id": agent, "stage": d.stage, "list": d.list,
-                  "rule_reason": d.reason, "judge": d.judge, "created": self.clock()}
+                  "reason": d.reason, "judge": d.judge, "created": self.clock()}
         a = self.approvals.add(record)
         await self.approvals.wait(a)
         stage = "caller" if a.resolution == "caller" else ("stop" if a.resolution in ("stop", "interrupt")

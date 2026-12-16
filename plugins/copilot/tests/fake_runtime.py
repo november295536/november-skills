@@ -522,7 +522,8 @@ class Fake:
                     text = step["message"].replace("{answer}", self.last_answer)
                     self.event("assistant.message", {"messageId": str(uuid.uuid4()), "content": text,
                                                      "model": self.sc.get("answer_model", "m1")})
-                    self.event("assistant.usage", {"model": self.sc.get("answer_model", "m1")})
+                    self.event("assistant.usage", {"model": self.sc.get("answer_model", "m1"), "inputTokens": 1500,
+                                                   "cacheReadTokens": 1000, "outputTokens": 200})
                 elif "tool" in step:
                     self.tool(step["tool"])
                 elif "ask" in step:

@@ -80,7 +80,7 @@ class SdkRuns(SdkRunEnv):
         with open(summary["answer_file"]) as f:
             self.assertEqual(f.read(), "the answer")
         self.assertEqual(summary["premium_requests"], 1)
-        code, again = self.cli("result", out["run_id"])
+        code, again = self.cli("status", out["run_id"])
         self.assertEqual((code, again["state"]), (0, "done"))
 
     def test_read_run_payload_sandbox_and_summary(self):
@@ -165,7 +165,7 @@ class SdkRuns(SdkRunEnv):
     def test_events_file_exists_after_compression(self):
         # C7: the summary's events_file names the stream that exists.
         code, s = self.run_sdk("--tools", "auto")
-        code, r = self.cli("result", s["run_id"])
+        code, r = self.cli("status", s["run_id"])
         self.assertTrue(r["events_file"].endswith("events.jsonl.xz"), r["events_file"])
         self.assertTrue(os.path.exists(r["events_file"]))
         # Compression fails: the raw stream stays and is named.
@@ -175,7 +175,7 @@ class SdkRuns(SdkRunEnv):
         os.mkdir(os.path.join(out["run_dir"], "events.jsonl.xz"))  # os.replace onto a directory fails
         code, s = self.cli("wait", out["run_id"], "180")
         self.quiet(s)
-        code, r = self.cli("result", out["run_id"])
+        code, r = self.cli("status", out["run_id"])
         self.assertEqual(r["events_file"], os.path.join(out["run_dir"], "events.jsonl"))
         self.assertTrue(os.path.exists(r["events_file"]))
 
@@ -318,7 +318,7 @@ class NoAccount(SdkRunEnv):
         self.save_scenario(auth=dict(AUTH, login="anyone", authType="token"))
         code, s = self.run_sdk("--tools", "auto")
         self.assertEqual((code, s["state"]), (0, "done"), s)
-        _, again = self.resume_and_wait(s["run_id"])
+        _, again = self.send_and_wait(s["run_id"])
         self.assertEqual(again["state"], "done", again)
 
 
@@ -565,7 +565,7 @@ class Lifecycle(SdkRunEnv):
         self.assertEqual(st["state"], "running")
         code, stopped = self.cli("stop", out["run_id"])
         self.assertEqual((code, stopped["state"]), (0, "aborted"))
-        code, s = self.cli("result", out["run_id"])
+        code, s = self.cli("status", out["run_id"])
         self.assertEqual((s["state"], s["failure_reason"]), ("aborted", "aborted"))
         self.assertIn("session.abort", self.methods())
         self.runtime_gone(s)
@@ -604,7 +604,7 @@ class Lifecycle(SdkRunEnv):
         code, st = self.cli("stop", out["run_id"])
         self.assertEqual((code, st["state"]), (0, "aborted"), st)
         self.child_gone(pid_file)
-        code, s = self.cli("result", out["run_id"])
+        code, s = self.cli("status", out["run_id"])
         self.runtime_gone(self.quiet(s))
 
     def reparented_pid(self, pid_file):
@@ -652,7 +652,7 @@ class Lifecycle(SdkRunEnv):
         code, s = self.run_sdk("--tools", "auto")
         self.assertTrue(os.path.exists(os.path.join(s["run_dir"], "events.jsonl.xz")))
         os.unlink(os.path.join(s["run_dir"], "summary.json"))
-        code, again = self.cli("result", s["run_id"])
+        code, again = self.cli("status", s["run_id"])
         self.assertEqual((code, again["state"], again["failure_reason"]), (0, "done", None), again)
         with open(again["answer_file"]) as f:
             self.assertEqual(f.read(), "the answer")
@@ -677,7 +677,7 @@ class Lifecycle(SdkRunEnv):
         sup = cd.read_json(os.path.join(out["run_dir"], "supervisor.json"))
         os.kill(sup["pid"], 9)
         self.assertTrue(self.wait_for(lambda: not cd.alive(sup["pid"], sup["start"]), 30))
-        code, s = self.cli("result", out["run_id"])
+        code, s = self.cli("status", out["run_id"])
         self.assertEqual((s["state"], s["failure_reason"]), ("failed", "supervisor_lost"), s)
         self.runtime_gone(s)
 
@@ -704,7 +704,7 @@ class Lifecycle(SdkRunEnv):
         sup = cd.read_json(os.path.join(out["run_dir"], "supervisor.json"))
         os.kill(sup["pid"], 9)
         self.assertTrue(self.wait_for(lambda: not cd.alive(sup["pid"], sup["start"]), 30))
-        code, s = self.cli("result", out["run_id"])
+        code, s = self.cli("status", out["run_id"])
         self.assertEqual((s["state"], s["failure_reason"]), ("failed", "supervisor_lost"), s)
         self.assertFalse(os.path.exists(os.path.join(out["run_dir"], cd.RUNTIME_ENV)))
 
@@ -724,30 +724,47 @@ class Contract(SdkRunEnv):
         self.assertLessEqual(keys, set(result[1]), result[1])
         return result[1]
 
-    def test_every_subcommand_prints_one_json_object(self):  # AC-A1 (Env.cli asserts the single JSON line)
+    def test_every_command_prints_one_json_object_or_the_end_report(self):  # AC-A1 (Env.cli checks the shape)
         brief = self.brief()
-        out = self.has(self.cli("run", "--model", "m1", "--prompt-file", brief, "--cwd", self.tmp, "--tools", "auto"),
+        out = self.has(self.cli("run", "--model", "m1", "--prompt-file", brief, "--cwd", self.tmp, "--tools", "read"),
                        {"run_id", "run_dir", "state"})
         rid = out["run_id"]
         s = self.quiet(self.has(self.cli("wait", rid, "180"), SUMMARY_KEYS))
         self.assertEqual(s["state"], "done", s)
-        for argv in (("result", rid), ("status", rid)):
-            self.assertEqual(self.has(self.cli(*argv), SUMMARY_KEYS)["state"], "done", argv)
+        self.assertEqual(self.has(self.cli("status", rid), SUMMARY_KEYS)["state"], "done")
         self.assertEqual(self.has(self.cli("stop", rid), {"run_id", "state"})["state"], "done")
-        self.assertIn(rid, [r["run_id"] for r in self.has(self.cli("status"), {"runs"})["runs"]])
-        r = self.has(self.cli("resume", rid, "--prompt-file", self.brief("Go on."), "--tools", "read"),
-                     {"run_id", "run_dir", "state"})
-        r = self.quiet(self.has(self.cli("wait", r["run_id"], "180"), SUMMARY_KEYS))
-        self.assertEqual((r["state"], r["resumed_from"], r["tools"]), ("done", rid, "read"), r)
+        r = self.has(self.cli("send", rid, "Go on."), {"run_id", "run_dir", "state", "turn"})
+        self.assertEqual((r["run_id"], r["turn"]), (rid, 2))
+        r = self.quiet(self.has(self.cli("wait", rid, "180"), SUMMARY_KEYS))
+        self.assertEqual((r["state"], r["run_id"], r["conversation_id"], r["turn"], r["tools"]),
+                         ("done", rid, rid, 2, "read"), r)
         self.assertEqual(self.has(self.cli("models", "--refresh"), {"models", "source"})["source"], "sdk")
         self.has(self.cli("gc"), {"removed", "pruned", "warnings", "freed_bytes"})
         for argv in (("run", "--prompt-file", brief, "--cwd", self.tmp),
                      ("run", "--model", "m1", "--prompt-file", brief, "--cwd", self.tmp, "--tools", "bogus"),
-                     ("resume", NO_RUN, "--prompt-file", brief), ("wait", "not-a-run"), ("result", NO_RUN),
-                     ("status", NO_RUN), ("stop", NO_RUN), ("models", "--picks"),
-                     ("gc", "--purge-after", "soon")):
+                     ("send", NO_RUN, "--prompt-file", brief), ("wait", "not-a-run"), ("status", NO_RUN),
+                     ("status",), ("stop", NO_RUN), ("decide", NO_RUN, "a1", "approve"), ("models", "--picks"),
+                     ("gc", "--purge-after", "soon"), ("result", rid), ("resume", rid), ("pending",)):
             code, out = self.cli(*argv)
             self.assertEqual((code, set(out), out["kind"]), (cd.EXIT_USAGE, ERROR_KEYS, "usage"), argv)
+
+    def test_the_end_report(self):
+        code, s = self.run_sdk("--tools", "auto")
+        self.assertEqual((code, s["state"]), (0, "done"), s)
+        head, rest = s["report"].split("\n", 1)
+        self.assertEqual(head, f"run_id: {s['run_id']}   state: done")
+        u = s["usage"]
+        self.assertEqual(u, {"input_tokens": 1500, "cached_tokens": 1000, "cache_write_tokens": 0,
+                             "output_tokens": 200})
+        self.assertIn("usage: 2k in (1k cached) · 200 out · ", s["report"])
+        lines = rest.split("\n")
+        self.assertEqual(lines[0], f"usage: {cd.kilo(u['input_tokens'])} in ({cd.kilo(u['cached_tokens'])} cached) "
+                                   f"· {cd.kilo(u['output_tokens'])} out · {round(s['duration_s'])} s")
+        c = s["tool_call_verdicts"]
+        self.assertEqual(lines[1], f"tool calls: {c['allowed']} allowed, {c['denied']} denied")
+        self.assertEqual(lines[2:4], [f"details: {s['run_dir']}/summary.json", "---"])
+        with open(s["answer_file"]) as f:
+            self.assertEqual("\n".join(lines[4:]), f.read().rstrip("\n") + "\n")
 
     def test_a_large_brief_the_skill_tool_and_the_runs_own_home(self):  # AC-A5
         big = "Do the task.\n" + "x" * cd.LARGE_BRIEF
@@ -817,8 +834,8 @@ class UserCopilotHome(SdkRunEnv):
             code, s = self.cli("wait", out["run_id"], "180")
             self.assertEqual((code, self.quiet(s)["state"]), (0, "done"), s)
             self.assertEqual(self.cli("status", s["run_id"])[1]["state"], "done")
-            self.assertEqual(self.cli("result", s["run_id"])[1]["state"], "done")
-            code, r = self.resume_and_wait(s["run_id"])
+            self.assertEqual(self.cli("status", s["run_id"])[1]["state"], "done")
+            code, r = self.send_and_wait(s["run_id"])
             self.assertEqual((code, r["state"]), (0, "done"), r)
             code, t = self.run_and_wait("--tools", "read")
             self.assertEqual((code, t["state"]), (0, "done"), t)

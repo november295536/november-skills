@@ -1,6 +1,5 @@
-"""The caller's decisions: ask_user questions and `answer`, pending approvals and `approve` / `deny`, the waiting
-states in `wait`, `status` and `result`, the `auto` level's judge, and resume levels, end to end through
-tests/fake_runtime.py."""
+"""The caller's decisions: ask_user questions and pending approvals resolved by `decide`, the waiting states in `wait`
+and `status`, and the `auto` level's judge, end to end through tests/fake_runtime.py."""
 from sdk_helpers import cd  # noqa: F401 (first: offline guard)
 
 import os
@@ -81,7 +80,7 @@ class Questions(DecisionEnv):
                 out = self.start("--tools", level, turn=[ask(), {"message": "picked {answer}"}])
                 rid = out["run_id"]
                 self.assertEqual(out["state"], "waiting_input", out)
-                # wait and result return at once (exit 124); status shows the same with exit 0.
+                # wait and status return at once (exit 124).
                 t0 = time.monotonic()
                 code, w = self.cli("wait", rid, "60")
                 self.assertLess(time.monotonic() - t0, 2)
@@ -92,11 +91,11 @@ class Questions(DecisionEnv):
                                   "allow_freeform": True})
                 self.assertTrue(q["deadline"].endswith("Z"))
                 self.assertEqual(w["approvals"], [])
-                self.assertEqual(self.cli("result", rid)[0], 124)
                 code, st = self.cli("status", rid)
-                self.assertEqual((code, st["state"], st["question"]["id"]), (0, "waiting_input", "q1"))
+                self.assertEqual((code, st["state"], st["question"]["id"]), (124, "waiting_input", "q1"))
                 self.assertEqual(st["progress"]["phase"], "waiting_input")
-                code, a = self.cli("answer", rid, "--text", "green")
+                self.assertIn("question", [e["kind"] for e in st["events"]])
+                code, a = self.cli("decide", rid, "q1", "answer", "green")
                 self.assertEqual((code, a["answered"], a["question_id"]), (0, True, "q1"), a)
                 code, s = self.finish(rid)
                 self.assertEqual((code, s["state"]), (0, "done"), s)
@@ -111,32 +110,52 @@ class Questions(DecisionEnv):
                 else:
                     self.assertNotIn("ask_user", tools["excludedTools"])
 
-    def test_choice_wrong_id_invalid_choice_and_resolved(self):
+    def test_a_choice_a_wrong_id_and_resolved(self):
         out = self.start("--tools", "read",
                          turn=[ask(), bash("curl https://example.com", "t1"), {"message": "picked {answer}"}])
         rid = out["run_id"]
         self.assertEqual(out["state"], "waiting_input")
-        for args, error in ((["--choice", "3"], "invalid choice"), (["--choice", "0"], "invalid choice"),
-                            (["--choice", "1", "--id", "q9"], "unknown question id")):
-            code, r = self.cli("answer", rid, *args)
-            self.assertEqual((code, r["error"]), (3, error), r)
-        code, r = self.cli("answer", rid, "--text", "x", "--choice", "1")
-        self.assertEqual((code, r["kind"]), (3, "usage"))
+        code, r = self.cli("decide", rid, "q9", "answer", "red")
+        self.assertEqual((code, r["error"]), (3, "unknown question id"), r)
+        for argv in (("q1", "approve"), ("q1", "deny"), ("a1", "answer", "red"), ("q1", "answer"),
+                     ("q1", "answer", " "), ("x1", "approve"), ("q1", "maybe")):
+            code, r = self.cli("decide", rid, *argv)
+            self.assertEqual((code, r["kind"]), (3, "usage"), argv)
         self.assertEqual(self.status_of(rid)["state"], "waiting_input")  # still pending after the refusals
-        code, r = self.cli("answer", rid, "--choice", "2", "--id", "q1")
+        code, r = self.cli("decide", rid, "q1", "answer", "blue")  # a listed choice is answered as that choice
         self.assertEqual((code, r["question_id"]), (0, "q1"), r)
         self.until_state(rid, "waiting_approval")
-        code, r = self.cli("answer", rid, "--choice", "1", "--id", "q1")
+        code, r = self.cli("decide", rid, "q1", "answer", "red")
         self.assertEqual((code, r["error"], r["resolution"]), (3, "question already resolved", "caller"), r)
-        code, r = self.cli("answer", rid, "--text", "x")
-        self.assertEqual((code, r["error"]), (3, "no question pending"), r)
-        self.cli("deny", rid, "--id", "a1")
+        self.cli("decide", rid, "a1", "deny")
         code, s = self.finish(rid)
         self.assertEqual(self.user_inputs()[0]["result"], {"answer": "blue", "wasFreeform": False})
         with open(s["answer_file"]) as f:
             self.assertEqual(f.read(), "picked blue")
-        code, r = self.cli("answer", rid, "--text", "late")
+        code, r = self.cli("decide", rid, "q1", "answer", "late")
         self.assertEqual(code, 3, r)
+
+    def test_a_choice_only_question_refuses_other_text(self):
+        out = self.start("--tools", "auto", turn=[ask(allowFreeform=False), {"message": "picked {answer}"}])
+        rid = out["run_id"]
+        code, r = self.cli("decide", rid, "q1", "answer", "green")
+        self.assertEqual((code, r["error"]), (3, "q1 takes one of its choices: red, blue"), r)
+        self.assertEqual(self.cli("decide", rid, "q1", "answer", "red")[0], 0)
+        code, s = self.finish(rid)
+        with open(s["answer_file"]) as f:
+            self.assertEqual(f.read(), "picked red")
+
+    def test_an_answer_from_stdin(self):
+        import io
+        from unittest import mock
+        out = self.start("--tools", "auto", turn=[ask(), {"message": "picked {answer}"}])
+        rid = out["run_id"]
+        with mock.patch("sys.stdin", io.StringIO("green, with\na note")):
+            code, r = self.cli("decide", rid, "q1", "answer", "-")
+        self.assertEqual((code, r["question_id"]), (0, "q1"), r)
+        code, s = self.finish(rid)
+        with open(s["answer_file"]) as f:
+            self.assertEqual(f.read(), "picked green, with\na note")
 
     def test_ask_timeout_then_later_questions_at_once(self):
         out = self.start("--tools", "auto",
@@ -157,7 +176,7 @@ class Questions(DecisionEnv):
         rid = out["run_id"]
         for i in range(1, 6):
             st = self.until(rid, lambda st, i=i: (st.get("question") or {}).get("id") == f"q{i}")
-            self.assertEqual(self.cli("answer", rid, "--text", f"a{i}")[0], 0)
+            self.assertEqual(self.cli("decide", rid, f"q{i}", "answer", f"a{i}")[0], 0)
             del st
         code, s = self.finish(rid)
         self.assertEqual([q["answered_by"] for q in s["questions"]], ["caller"] * 5 + ["auto"])
@@ -173,7 +192,7 @@ class Questions(DecisionEnv):
         answered = next(i for i, c in enumerate(calls) if "user_input" in c.get("answer", {}))
         self.assertEqual(calls[answered]["answer"]["result"], {"answer": FALLBACK, "wasFreeform": True})
         self.assertLess(answered, next(i for i, c in enumerate(calls) if c.get("method") == "session.abort"))
-        s = self.cli("result", rid)[1]
+        s = self.cli("status", rid)[1]
         self.assertEqual((s["state"], s["failure_reason"]), ("aborted", "aborted"))
         self.assertEqual(s["questions"][0]["answered_by"], "timeout")
         ends = [q for q in self.own(s["run_dir"], cd.sdk_events.QUESTION) if "answered_by" in q]
@@ -187,14 +206,11 @@ class Questions(DecisionEnv):
                                 [ask("Again?"), {"message": "got {answer}"}]], turn=None)
         rid = out["run_id"]
         self.assertEqual(out["question"]["id"], "q1")
-        msg = os.path.join(self.tmp, "msg.md")
-        with open(msg, "w") as f:
-            f.write("Go on.")
-        code, r = self.cli("interrupt", rid, "--prompt-file", msg)
-        self.assertEqual((code, r["continues"]), (0, True), r)
+        code, r = self.cli("send", rid, "--now", "Go on.")
+        self.assertEqual((code, r["delivery"]), (0, "interrupted"), r)
         st = self.until(rid, lambda st: (st.get("question") or {}).get("text") == "Again?")
         self.assertEqual((st["state"], st["question"]["id"]), ("waiting_input", "q2"))
-        self.assertEqual(self.cli("answer", rid, "--text", "green")[0], 0)
+        self.assertEqual(self.cli("decide", rid, "q2", "answer", "green")[0], 0)
         code, s = self.finish(rid)
         self.assertEqual((code, s["state"]), (0, "done"), s)
         with open(s["answer_file"]) as f:
@@ -219,8 +235,8 @@ class Questions(DecisionEnv):
         msg = os.path.join(self.tmp, "msg.md")
         with open(msg, "w") as f:
             f.write("Go on without the answer.")
-        code, r = self.cli("interrupt", rid, "--prompt-file", msg)
-        self.assertEqual((code, r["interrupted"], r["continues"]), (0, True, True), r)
+        code, r = self.cli("send", rid, "--now", "--prompt-file", msg)
+        self.assertEqual((code, r["accepted"], r["delivery"]), (0, True, "interrupted"), r)
         code, s = self.finish(rid)
         self.assertEqual((code, s["state"]), (0, "done"), s)
         self.assertEqual(self.user_inputs()[0]["result"]["answer"], FALLBACK)
@@ -244,15 +260,15 @@ class Approvals(DecisionEnv):
                          {"id": "a1", "tool_call_id": "t1", "tool": "bash", "target": "curl https://example.com",
                           "command": "curl https://example.com", "stage": "judge", "judge": None, "agent_id": None})
         self.assertEqual(set(a), {"id", "tool_call_id", "tool", "target", "command", "detail", "agent_id", "stage",
-                                  "list", "rule_reason", "judge", "deadline"})
-        self.assertEqual(a["rule_reason"], "no permissions entry matches")
-        code, r = self.cli("approve", rid)
-        self.assertEqual((code, r["kind"]), (3, "usage"), r)  # --id is required
-        code, r = self.cli("approve", rid, "--id", "a1")
+                                  "list", "reason", "judge", "deadline"})
+        self.assertEqual(a["reason"], "no permissions entry matches")
+        code, r = self.cli("decide", rid, "a1")
+        self.assertEqual((code, r["kind"]), (3, "usage"), r)  # the verdict is required
+        code, r = self.cli("decide", rid, "a1", "approve")
         self.assertEqual((code, r), (0, {"run_id": rid, "approval_id": "a1", "verdict": "approve",
                                          "state": r["state"]}))
         self.until_pending(rid, ["a2"])
-        code, r = self.cli("deny", rid, "--reason", "Not now; use the web_fetch tool.")
+        code, r = self.cli("decide", rid, "a2", "deny", "Not now; use the web_fetch tool.")
         self.assertEqual((code, r["approval_id"], r["verdict"]), (0, "a2", "deny"), r)
         code, s = self.finish(rid)
         self.assertEqual((code, s["state"]), (0, "done"), s)
@@ -268,7 +284,7 @@ class Approvals(DecisionEnv):
         self.assertEqual(caller, [("t1", "approve"), ("t2", "deny")])
         self.assertEqual([d["target"] for d in s["denied"]], ["wget https://example.com"])
 
-    def test_several_pending_need_an_id(self):
+    def test_several_pending_each_by_its_id(self):
         ran = [os.path.join(self.tmp, n) for n in ("RAN1", "RAN2")]
         out = self.start("--tools", "read",
                          turn=[{"parallel": [bash("curl https://a.example", "t1", effect=ran[0]),
@@ -277,13 +293,10 @@ class Approvals(DecisionEnv):
         rid = out["run_id"]
         st = self.until_pending(rid, ["a1", "a2"])
         self.assertEqual(st["state"], "waiting_approval")
-        code, r = self.cli("deny", rid)
-        self.assertEqual((code, r["error"], r["pending"]), (3, "several approvals are pending; pass --id",
-                                                             ["a1", "a2"]), r)
-        code, r = self.cli("approve", rid, "--id", "a9")
+        code, r = self.cli("decide", rid, "a9", "approve")
         self.assertEqual((code, r["error"]), (3, "unknown approval id"), r)
-        self.assertEqual(self.cli("deny", rid, "--id", "a2")[0], 0)
-        self.assertEqual(self.cli("approve", rid, "--id", "a1")[0], 0)
+        self.assertEqual(self.cli("decide", rid, "a2", "deny")[0], 0)
+        self.assertEqual(self.cli("decide", rid, "a1", "approve")[0], 0)
         code, s = self.finish(rid)
         self.assertEqual(self.outcomes(), {"t1": "ran", "t2": "denied"})
         self.assertEqual([os.path.exists(p) for p in ran], [True, False])
@@ -297,11 +310,9 @@ class Approvals(DecisionEnv):
         rid = out["run_id"]
         self.assertEqual([a["id"] for a in out["approvals"]], ["a1"])
         self.until_pending(rid, ["a2"])  # a1 timed out, a new one appeared
-        code, r = self.cli("approve", rid)
-        self.assertEqual(code, 3, r)  # a bare approve never lands on the newer call
-        code, r = self.cli("approve", rid, "--id", "a1")
+        code, r = self.cli("decide", rid, "a1", "approve")
         self.assertEqual((code, r["error"], r["resolution"]), (3, "approval already resolved", "timeout"), r)
-        self.assertEqual(self.cli("deny", rid)[0], 0)  # the only pending one: a2
+        self.assertEqual(self.cli("decide", rid, "a2", "deny")[0], 0)
         code, s = self.finish(rid)
         self.assertEqual(self.outcomes(), {"t1": "denied", "t2": "denied"})
         self.assertEqual(self.feedback("t1"), [cd.policy.TIMEOUT_FEEDBACK.format(n=2)])
@@ -357,7 +368,7 @@ class Approvals(DecisionEnv):
         t0 = time.monotonic()
         code, st = self.cli("status", rid)
         self.assertLess(time.monotonic() - t0, 2)
-        self.assertEqual((code, st["approvals"][0]["id"]), (0, "a1"))
+        self.assertEqual((code, st["approvals"][0]["id"]), (124, "a1"))
         code, st = self.cli("stop", rid)
         self.assertEqual((code, st["state"]), (0, "aborted"), st)
         calls = self.runtime_calls()
@@ -366,7 +377,7 @@ class Approvals(DecisionEnv):
         self.assertEqual(calls[rejected]["answer"]["result"]["feedback"], "run stopped")
         self.assertLess(rejected, next(i for i, c in enumerate(calls) if c.get("method") == "session.abort"))
         self.assertFalse(os.path.exists(ran))
-        s = self.cli("result", rid)[1]
+        s = self.cli("status", rid)[1]
         self.assertEqual([(d["stage"], d["verdict"]) for d in s["auto_decisions"]], [("stop", "deny")])
         pid = cd.read_json(os.path.join(s["run_dir"], "supervisor.json"))["copilot_pid"]
         self.assertFalse(cd.alive(pid, None))  # no orphan runtime
@@ -378,10 +389,10 @@ class Approvals(DecisionEnv):
         code, s = self.finish(rid)
         self.assertEqual(s["state"], "done")
         for verb in ("approve", "deny"):
-            code, r = self.cli(verb, rid, "--id", "a1")
+            code, r = self.cli("decide", rid, "a1", verb)
             self.assertEqual((code, r["kind"], r["error"], r["resolution"], r["id"]),
                              (3, "usage", "approval already resolved", "timeout", "a1"), r)
-        code, r = self.cli("approve", rid, "--id", "a9")
+        code, r = self.cli("decide", rid, "a9", "approve")
         self.assertEqual(code, 3)
         self.assertIn("is not active", r["error"])  # an unknown id keeps the ended-run error
 
@@ -391,7 +402,7 @@ class Approvals(DecisionEnv):
         rid = out["run_id"]
         st = self.until_pending(rid, ["a1"])
         self.assertEqual(st["approvals"][0]["agent_id"], "agent-7")
-        self.cli("deny", rid, "--id", "a1")
+        self.cli("decide", rid, "a1", "deny")
         code, s = self.finish(rid)
         recs = self.own(s["run_dir"], cd.sdk_events.DECISION)
         self.assertEqual([(r["tool_call_id"], r["stage"], r["agent_id"]) for r in recs], [("t1", "caller", "agent-7")])
@@ -408,7 +419,7 @@ class Approvals(DecisionEnv):
         os.environ["COPILOT_DELEGATE_CONTROL_TIMEOUT"] = "1"
         os.kill(sup["pid"], signal.SIGSTOP)
         try:
-            code, r = self.cli("approve", rid, "--id", "a1")
+            code, r = self.cli("decide", rid, "a1", "approve")
             self.assertEqual((code, r["kind"]), (1, "internal"), r)
             self.assertIn(f"check status {rid} before retrying", r["error"])
             self.assertNotIn("--request-id", r["error"])
@@ -416,9 +427,9 @@ class Approvals(DecisionEnv):
             os.kill(sup["pid"], signal.SIGCONT)
         os.environ["COPILOT_DELEGATE_CONTROL_TIMEOUT"] = "30"
         self.until_pending(rid, ["a2"])  # the queued approve of a1 was applied late
-        code, r = self.cli("approve", rid, "--id", "a1")
+        code, r = self.cli("decide", rid, "a1", "approve")
         self.assertEqual((code, r["error"], r["resolution"]), (3, "approval already resolved", "caller"), r)
-        self.cli("deny", rid, "--id", "a2")
+        self.cli("decide", rid, "a2", "deny")
         self.finish(rid)
         self.assertEqual(self.outcomes(), {"t1": "ran", "t2": "denied"})
 
@@ -437,7 +448,7 @@ class Approvals(DecisionEnv):
                          ("create", os.path.join(os.path.realpath(self.tmp), "new.txt"),
                           {"path": "new.txt", "file_text": "hello"}))
         self.assertEqual(a["judge"], None)  # no assessment: the caller decides
-        self.cli("deny", rid, "--id", "a1")
+        self.cli("decide", rid, "a1", "deny")
         self.finish(rid)
         self.assertEqual(self.outcomes(), {"t1": "denied"})
 
@@ -463,55 +474,48 @@ class QuestionAndApproval(DecisionEnv):
                     code, w = self.cli("wait", rid, "60")
                     self.assertEqual((code, w["state"]), (124, "waiting_approval"))
                     if approve_first:
-                        self.cli("approve", rid, "--id", "a1")
+                        self.cli("decide", rid, "a1", "approve")
                         st = self.until_state(rid, "waiting_input")
                         self.assertEqual((st["pending_kinds"], st["approvals"]), (["question"], []))
-                        self.cli("answer", rid, "--text", "green")
+                        self.cli("decide", rid, "q1", "answer", "green")
                     else:
-                        self.cli("answer", rid, "--text", "green")
+                        self.cli("decide", rid, "q1", "answer", "green")
                         st = self.until(rid, lambda st: st.get("pending_kinds") == ["approval"])
                         self.assertEqual((st["state"], st["question"]), ("waiting_approval", None))
-                        self.cli("approve", rid, "--id", "a1")
+                        self.cli("decide", rid, "a1", "approve")
                     code, s = self.finish(rid)
                     self.assertEqual((code, s["state"]), (0, "done"), s)
                     self.assertEqual(self.outcomes(), {"t1": "ran"})
 
 
 class Supervising(DecisionEnv):
-    """Several runs at once: `pending`, `wait` on several ids, and model and effort while a run is active."""
+    """Several runs at once: `status` of each, `wait` on several ids, and model and effort while a run is active."""
 
-    def test_pending_and_wait_on_several_runs(self):
+    def test_status_and_wait_on_several_runs(self):
         q = self.start("--tools", "read", "--effort", "high", turn=[ask(), {"message": "picked {answer}"}])
         a = self.start("--tools", "read", turn=[bash("curl https://a.example", "t1"), {"message": "done"}])
         qid, aid = q["run_id"], a["run_id"]
         self.assertEqual((q["state"], a["state"]), ("waiting_input", "waiting_approval"))
         for rid, effort in ((qid, "high"), (aid, None)):
-            for command in ("status", "result"):
-                st = self.cli(command, rid)[1]
-                self.assertEqual((st["model"], st["effort"]), ("m1", effort), st)
-        code, p = self.cli("pending")
-        self.assertEqual(code, 0, p)
-        by_kind = {x["kind"]: x for x in p["pending"]}
-        self.assertEqual(len(p["pending"]), 2, p)
-        question, approval = by_kind["question"], by_kind["approval"]
-        self.assertEqual({k: question[k] for k in ("run_id", "model", "id", "text", "choices", "rule_reason")},
-                         {"run_id": qid, "model": "m1", "id": "q1", "text": "Which colour?",
-                          "choices": ["red", "blue"], "rule_reason": None})
-        self.assertEqual({k: approval[k] for k in ("run_id", "model", "id", "tool", "command")},
-                         {"run_id": aid, "model": "m1", "id": "a1", "tool": "bash",
-                          "command": "curl https://a.example"})
-        self.assertEqual(approval["rule_reason"], "no permissions entry matches")
+            st = self.cli("status", rid)[1]
+            self.assertEqual((st["model"], st["effort"]), ("m1", effort), st)
+        question, approval = self.status_of(qid)["question"], self.status_of(aid)["approvals"][0]
+        self.assertEqual({k: question[k] for k in ("id", "text", "choices")},
+                         {"id": "q1", "text": "Which colour?", "choices": ["red", "blue"]})
+        self.assertEqual({k: approval[k] for k in ("id", "tool", "command", "reason")},
+                         {"id": "a1", "tool": "bash", "command": "curl https://a.example",
+                          "reason": "no permissions entry matches"})
         self.assertTrue(question["deadline"].endswith("Z") and approval["deadline"].endswith("Z"))
         # The first run that waits for the caller comes back, with every run's state.
         t0 = time.monotonic()
-        code, w = self.cli("wait", aid, qid, "--any", "60")
+        code, w = self.cli("wait", aid, qid, "60")
         self.assertLess(time.monotonic() - t0, 2)
         self.assertEqual((code, w["run_id"], w["state"]), (124, aid, "waiting_approval"))
         self.assertEqual(w["runs"], [{"run_id": aid, "state": "waiting_approval"},
                                      {"run_id": qid, "state": "waiting_input"}])
-        self.assertEqual(self.cli("answer", qid, "--text", "green")[0], 0)
-        self.assertEqual(self.cli("approve", aid, "--id", "a1")[0], 0)
-        # Once both are answered, the first to end comes back with its summary and exit code.
+        self.assertEqual(self.cli("decide", qid, "q1", "answer", "green")[0], 0)
+        self.assertEqual(self.cli("decide", aid, "a1", "approve")[0], 0)
+        # Once both are answered, the first to end comes back with its end report and exit code.
         deadline = time.monotonic() + 60
         code, w = self.cli("wait", aid, qid, "60")
         while w["state"] in cd.ACTIVE and time.monotonic() < deadline:  # a decision is still being applied
@@ -519,21 +523,19 @@ class Supervising(DecisionEnv):
             code, w = self.cli("wait", aid, qid, "60")
         self.assertEqual((code, w["state"]), (0, "done"), w)
         self.assertIn(w["run_id"], (aid, qid))
-        self.assertEqual([r["run_id"] for r in w["runs"]], [aid, qid])
         for rid in (aid, qid):
             self.assertEqual(self.finish(rid)[1]["state"], "done")
-        self.assertEqual(self.cli("pending"), (0, {"pending": []}))
 
     def test_repeated_waits_reach_a_run_that_waits_behind_an_ended_one(self):
         done = self.start("--tools", "read", turn=[{"message": "done"}])
         self.assertEqual(self.finish(done["run_id"])[1]["state"], "done")
         a = self.start("--tools", "read", turn=[bash("curl https://a.example", "t1"), {"message": "ok"}])
         for _ in range(2):  # the ended run listed first does not hide the approval
-            code, w = self.cli("wait", "--any", done["run_id"], a["run_id"], "60")
+            code, w = self.cli("wait", done["run_id"], a["run_id"], "60")
             self.assertEqual((code, w["run_id"], w["state"]), (124, a["run_id"], "waiting_approval"), w)
-        self.cli("approve", a["run_id"], "--id", "a1")
+        self.cli("decide", a["run_id"], "a1", "approve")
         self.assertEqual(self.finish(a["run_id"])[1]["state"], "done")
-        code, w = self.cli("wait", "--any", done["run_id"], a["run_id"], "60")
+        code, w = self.cli("wait", done["run_id"], a["run_id"], "60")
         self.assertEqual((code, w["run_id"], w["state"]), (0, done["run_id"], "done"), w)
 
     def test_waits_on_several_runs_that_fail_or_time_out(self):
@@ -542,12 +544,11 @@ class Supervising(DecisionEnv):
         bad = self.run_sdk("--tools", "read", wait=60)[1]["run_id"]
         self.save_scenario(turn=[{"wait": 30}, {"message": "late"}])
         slow, other = (self.run_sdk("--tools", "read", wait=0)[1]["run_id"] for _ in range(2))
-        code, w = self.cli("wait", "--any", slow, other, "0.5")
+        code, w = self.cli("wait", slow, other, "0.5")
         self.assertEqual((code, w["state"], {r["run_id"]: r["state"] for r in w["runs"]}),
                          (124, "running", {slow: "running", other: "running"}), w)
-        code, w = self.cli("wait", "--any", slow, bad, "60")
-        self.assertEqual((code, w["run_id"], w["state"], {r["run_id"]: r["state"] for r in w["runs"]}),
-                         (2, bad, "failed", {slow: "running", bad: "failed"}), w)
+        code, w = self.cli("wait", slow, bad, "60")
+        self.assertEqual((code, w["run_id"], w["state"]), (2, bad, "failed"), w)
         self.cli("stop", slow)
         self.cli("stop", other)
 
@@ -559,7 +560,7 @@ class Supervising(DecisionEnv):
         code, w = self.cli("wait", rid, "0.5")
         self.assertEqual((code, w["run_id"], w["state"], w["model"]), (124, rid, "running", "m1"))
         self.assertNotIn("runs", w)
-        code, r = self.cli("result", rid)
+        code, r = self.cli("status", rid)
         self.assertEqual((code, r["state"]), (124, "running"))
         code, w = self.cli("wait", rid, rid, "0.5")  # one run named twice is the single-run form
         self.assertEqual((code, w["state"]), (124, "running"))
@@ -598,9 +599,9 @@ class Judge(DecisionEnv):
         self.assertEqual(sorted(adds), ["t2", "t3", "t4", "t5", "t6", "t7"])
         self.assertEqual(adds["t2"]["judge"], {"status": "completed", "recommendation": "requireApproval",
                                                "rationale": "changes permissions"})
-        self.assertEqual(adds["t2"]["rule_reason"], "changes permissions")
+        self.assertEqual(adds["t2"]["reason"], "changes permissions")
         self.assertEqual((adds["t3"]["judge"]["reason"], adds["t3"]["judge"]["message"]), ("error", "judge crashed"))
-        self.assertEqual(adds["t3"]["rule_reason"], "error")
+        self.assertEqual(adds["t3"]["reason"], "error")
         self.assertEqual((adds["t4"]["judge"]["status"], adds["t4"]["judge"]["reason"]), ("excluded", "policy"))
         self.assertEqual((adds["t5"]["judge"]["status"], adds["t5"]["judge"]["reason"]), ("not-run", "disabled"))
         self.assertEqual(adds["t6"]["judge"], {"status": "unavailable", "recommendation": None, "rationale": None})
@@ -627,39 +628,41 @@ class Reuse(DecisionEnv):
         out = self.start("--tools", "read", cwd=repo,
                          turn=[bash(f"python3 {script}", "t1", typed=typed), {"message": "done"}])
         rid = out["run_id"]
-        self.cli("approve", rid, "--id", "a1")  # the hook-kind request; the shell request reuses it
+        self.cli("decide", rid, "a1", "approve")  # the hook-kind request; the shell request reuses it
         st = self.until_pending(rid, ["a2"])  # the read request: another class, decided afresh
         self.assertEqual((st["approvals"][0]["tool_call_id"], st["approvals"][0]["tool"]), ("t1", "read"))
-        self.cli("deny", rid, "--id", "a2")
+        self.cli("decide", rid, "a2", "deny")
         self.finish(rid)
         kinds = [(a["permission"]["kind"], a["result"]["kind"]) for a in self.answers() if "permission" in a]
         self.assertEqual(kinds, [("hook", "approve-once"), ("shell", "approve-once"), ("read", "reject")])
         self.assertEqual(self.outcomes(), {"t1": "denied"})
 
 
-class ResumeLevels(DecisionEnv):
-    """R3-09: resume --tools never widens."""
+class NextTurn(DecisionEnv):
+    """`send` to an ended run: the next turn keeps the run's options."""
 
-    def test_narrowing(self):
+    def test_options_carry_over(self):
         self.save_scenario(turn=[{"message": "done"}])
-        code, r1 = self.run_sdk("--tools", "auto")
+        code, r1 = self.run_sdk("--tools", "read", "--effort", "high")
         self.assertEqual((code, r1["state"]), (0, "done"), r1)
-        code, r2 = self.resume_and_wait(r1["run_id"], "--tools", "read", brief="Do the task.", wait=60)
-        self.assertEqual((code, r2["state"]), (0, "done"), r2)
-        self.assertEqual(cd.read_json(os.path.join(r2["run_dir"], "run.json"))["options"]["tools"], "read")
+        code, r2 = self.send_and_wait(r1["run_id"], brief="Do the task.", wait=60)
+        self.assertEqual((code, r2["state"], r2["run_id"], r2["turn"]), (0, "done", r1["run_id"], 2), r2)
+        self.assertNotEqual(r2["run_dir"], r1["run_dir"])
+        opts = cd.read_json(os.path.join(r2["run_dir"], "run.json"))["options"]
+        self.assertEqual((opts["tools"], opts["effort"]), ("read", "high"))
         set_mode = [c["params"] for c in self.runtime_calls() if c.get("method") == "session.permissions.setMode"]
         self.assertEqual(set_mode[-1]["mode"], "assisted")
-        for tools in ("auto", "all", "edit"):
-            code, out = self.cli("resume", r2["run_id"], "--tools", tools, "--prompt-file", self.brief())
+        for extra in (("--tools", "auto"), ("--timeout", "60"), ("--model", "m2")):
+            code, out = self.cli("send", r1["run_id"], "Go on.", *extra)
             self.assertEqual((code, out["kind"]), (3, "usage"), out)
 
     def test_an_unapplied_assisted_mode_on_resume_warns_once(self):
         self.save_scenario(turn=[{"message": "done"}])
         code, r1 = self.run_sdk("--tools", "auto")
         self.save_scenario(set_mode_result={"success": True, "mode": "manual"})
-        code, r2 = self.resume_and_wait(r1["run_id"], brief="Do the task.", wait=60)
+        code, r2 = self.send_and_wait(r1["run_id"], brief="Do the task.", wait=60)
         self.assertEqual((code, r2["state"]), (0, "done"), r2)
-        s = self.cli("result", r2["run_id"])[1]
+        s = self.cli("status", r2["run_id"])[1]
         self.assertEqual(len([w for w in s["warnings"] if "did not apply permission mode assisted" in w]), 1,
                          s["warnings"])
 
@@ -683,7 +686,7 @@ class DeniedCalls(DecisionEnv):
                                bash("curl https://example.com", "t3", effect=ran["t3"]), {"message": "done"}])
         rid = out["run_id"]
         self.until_pending(rid, ["a1"])
-        self.assertEqual(self.cli("deny", rid, "--reason", "Not now.")[0], 0)
+        self.assertEqual(self.cli("decide", rid, "a1", "deny", "Not now.")[0], 0)
         code, s = self.finish(rid)
         self.assertEqual((code, s["state"]), (0, "done"), s)
         self.assertEqual(self.outcomes(), {"t1": "denied", "t2": "denied", "t3": "denied"})
@@ -707,7 +710,7 @@ class AllKinds(DecisionEnv):
 
     def test_self_control_is_denied(self):
         ran = {"t1": os.path.join(self.tmp, "RAN-t1")}
-        self_cmd = "copilot-delegate approve 20990101-000000-abcdef"
+        self_cmd = "copilot-delegate decide 20990101-000000-abcdef a1 approve"
         for level in ("read", "auto"):
             with self.subTest(level=level):
                 if os.path.exists(self.runtime_record):
@@ -719,7 +722,7 @@ class AllKinds(DecisionEnv):
                 self.assertFalse(os.path.exists(ran["t1"] + level))
                 hook = next(a for a in self.answers() if a.get("hook") == "t1")["result"]
                 self.assertEqual(hook["permissionDecision"], "deny")
-                self.assertIn("copilot-delegate approve", hook["permissionDecisionReason"])
+                self.assertIn("copilot-delegate decide", hook["permissionDecisionReason"])
 
 
 class LostWhileWaiting(DecisionEnv):
@@ -769,7 +772,7 @@ class ReadShell(DecisionEnv):
             for a in out.get("approvals") or []:
                 if a["id"] not in {x["id"] for x in seen}:
                     seen.append(a)
-                    self.cli("deny", rid, "--id", a["id"], "--reason", "no writes")
+                    self.cli("decide", rid, a["id"], "deny", "no writes")
             time.sleep(0.1)
             out = self.status_of(rid)
         code, s = self.finish(rid)

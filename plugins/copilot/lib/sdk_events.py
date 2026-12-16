@@ -141,6 +141,16 @@ def premium(samples, sent, free):
     return value, f"premium_requests unknown: {why}"
 
 
+# assistant.usage fields summed over every model call, subagents included; input counts the cached part too
+USAGE_KEYS = {"inputTokens": "input_tokens", "cacheReadTokens": "cached_tokens",
+              "cacheWriteTokens": "cache_write_tokens", "outputTokens": "output_tokens"}
+
+
+def _call(calls, call_id, i):
+    """One entry per tool call; an id-less call counts on its own."""
+    calls.setdefault(call_id or f"@{i}", True)
+
+
 def _deny(denied, by_id, call_id, tool, target, reason, ours):
     """One `denied` entry per non-empty tool call id, whichever of decision and completion comes first; our
     decision's wording wins. Id-less entries are never merged."""
@@ -161,7 +171,7 @@ def analyse_sdk(events, removed_tools=()):
          "answer": "", "models": [], "tool_calls": 0, "commands": [], "denied": [], "auto_decisions": [],
          "subagents": {}, "disabled_tools": None, "errors": [], "invalid_request": False, "gate_failure": None,
          "content_filtered": False, "premium_total": None, "followup": None, "followup_skipped": None,
-         "questions": [], "control": [],
+         "questions": [], "control": [], "usage": dict.fromkeys(USAGE_KEYS.values(), 0), "calls": {},
          "turns": 0, "sent": False, "warnings": []}
     starts, denied_ids = {}, {}  # denied_ids: tool_call_id -> entry
     queued, settled = {}, set()  # queued: request_id -> mode, owed a result; settled: ids sent or dropped
@@ -206,7 +216,13 @@ def analyse_sdk(events, removed_tools=()):
             a["messages"].append((i, d.get("content") or ""))
             if d.get("model") and d["model"] not in a["models"]:
                 a["models"].append(d["model"])
-        elif t == "assistant.usage" and main:
+        elif t == "assistant.usage":
+            for key, name in USAGE_KEYS.items():
+                n = d.get(key)
+                if isinstance(n, int) and not isinstance(n, bool):
+                    a["usage"][name] += n
+            if not main:
+                continue
             if d.get("model") and d["model"] not in a["models"]:
                 a["models"].append(d["model"])
             usage_flags.append((i, bool(d.get("contentFilterTriggered"))))
@@ -220,6 +236,7 @@ def analyse_sdk(events, removed_tools=()):
         elif t == "tool.execution_start":
             starts[d.get("toolCallId")] = d
             a["tool_calls"] += 1
+            _call(a["calls"], d.get("toolCallId"), i)
             if main:
                 last_tool = i
         elif t == "tool.execution_complete":
@@ -234,6 +251,7 @@ def analyse_sdk(events, removed_tools=()):
                 code = (d.get("shellExecution") or {}).get("exitCode")
                 a["commands"].append({"command": target, "exit": code, "ran": bool(d.get("success"))})
         elif t == DECISION:
+            _call(a["calls"], d.get("tool_call_id"), i)
             entry = {k: d.get(k) for k in ("tool_call_id", "tool", "target", "stage", "list", "verdict", "reason",
                                            "judge")}
             # one entry per call: a later record of the same call is its final verdict, but a refusal is final
@@ -315,6 +333,8 @@ def analyse_sdk(events, removed_tools=()):
     a["final_message"] = answer[-1] if answer else ""  # what --schema checks: the turn's last answer message
     a["messages"] = [c for _, c in a["messages"]]
     a["subagents"] = list(a["subagents"].values())
+    # every denied entry is one of the calls counted (its decision or its start)
+    a["calls"] = {"allowed": max(0, len(a["calls"]) - len(a["denied"])), "denied": len(a["denied"])}
     if a["disabled_tools"] is None:
         a["disabled_tools"] = list(removed_tools)
     # An unknown model fails before any model call (G7), so an unmeasured run cost nothing.

@@ -1,4 +1,4 @@
-"""Follow-ups and resume, against tests/fake_runtime.py."""
+"""Follow-ups and the next turns of a conversation, against tests/fake_runtime.py."""
 from sdk_helpers import cd  # noqa: F401 (first: offline guard)
 
 import json
@@ -17,7 +17,7 @@ class SdkConversationEnv(SdkRunEnv):
         out, mine = [], False
         for e in self.runtime_calls():
             if "start" in e:
-                mine = e["start"]["env"].get(cd.RUN_MARKER) == run["run_id"]
+                mine = e["start"]["env"].get(cd.RUN_MARKER) == self.turn_id(run)
             if mine:
                 out.append(e)
         return out
@@ -37,7 +37,7 @@ class SdkConversationEnv(SdkRunEnv):
             return [json.loads(line)["prompt"] for line in f]
 
     def resume(self, run, *extra, brief="Go on.", wait=180):
-        return self.resume_and_wait(run["run_id"], *extra, brief=brief, wait=wait)
+        return self.send_and_wait(run["run_id"], *extra, brief=brief, wait=wait)
 
     def assert_resumed(self, run, sid, home):
         """`run` resumed conversation `sid` in `home` with the resume payload of plan §3 and the mode reset of §1."""
@@ -146,7 +146,7 @@ class SdkFollowups(SdkConversationEnv):
         self.assertTrue(self.wait_for(lambda: self.methods().count("session.send") == 2))
         code, stopped = self.cli("stop", out["run_id"])
         self.assertEqual((code, stopped["state"]), (0, "aborted"), stopped)
-        code, s = self.cli("result", out["run_id"])
+        code, s = self.cli("status", out["run_id"])
         self.quiet(s)
         self.assertEqual((code, s["state"], s["failure_reason"]), (2, "aborted", "aborted"), s)
         self.assertEqual(s["followup"], {"attempted": True, "reason": "no_answer", "answered": False})
@@ -160,7 +160,7 @@ class SdkFollowups(SdkConversationEnv):
         sup = cd.read_json(os.path.join(out["run_dir"], "supervisor.json"))
         os.kill(sup["pid"], signal.SIGKILL)
         self.assertTrue(self.wait_for(lambda: not cd.alive(sup["pid"], sup["start"])))
-        code, s = self.cli("result", out["run_id"])
+        code, s = self.cli("status", out["run_id"])
         self.assertEqual((code, s["state"], s["failure_reason"]), (2, "failed", "supervisor_lost"), s)
         self.assertEqual(s["premium_requests"], 1)
         self.assertFalse(cd.alive(sup["copilot_pid"], sup["copilot_start"]))
@@ -178,12 +178,12 @@ class SdkFollowups(SdkConversationEnv):
 
 
 class SdkResumes(SdkConversationEnv):
-    def test_resume_continues_the_conversation_with_the_runs_options(self):
+    def test_send_continues_the_conversation_with_the_runs_options(self):
         repo = self.repo()
-        code, r1 = self.run_sdk("--tools", "read", cwd=repo, brief="First.")
+        code, r1 = self.run_sdk("--tools", "read", "--timeout", "900", cwd=repo, brief="First.")
         self.assertEqual((code, r1["state"]), (0, "done"), r1)
         self.save_scenario(usage=[1, 3])
-        code, r2 = self.resume(r1, "--timeout", "900", brief="Second.")
+        code, r2 = self.resume(r1, brief="Second.")
         self.assertEqual((code, r2["state"]), (0, "done"), r2)
         meta1, meta2 = self.meta(r1), self.meta(r2)
         p = self.assert_resumed(r2, r1["session_uuid"], meta1["home"])
@@ -197,7 +197,8 @@ class SdkResumes(SdkConversationEnv):
         self.assertEqual(self.prompts_of(r2), [line + "Second."])
         self.assertEqual(self.conversation_prompts(r2), [line + "First.", line + "Second."])
         self.assertEqual((meta2["options"]["tools"], meta2["options"]["timeout"]), ("read", 900))
-        self.assertEqual((r2["resumed_from"], r2["premium_requests"]), (r1["run_id"], 2))
+        self.assertEqual((r2["run_id"], r2["conversation_id"], r2["turn"]), (r1["run_id"], r1["run_id"], 2))
+        self.assertEqual((r2["resumed_from"], r2["premium_requests"]), (self.turn_id(r1), 2))
 
     def test_resumed_history_is_not_replayed_into_the_answer(self):
         _, r1 = self.run_sdk("--tools", "auto")
@@ -219,8 +220,12 @@ class SdkResumes(SdkConversationEnv):
         self.save_scenario(usage=[3, 3.5])
         _, r3 = self.resume(r2)
         self.assertEqual([r["premium_requests"] for r in (r1, r2, r3)], [1, 2, 0.5])
-        self.assertEqual((r3["resumed_from"], r3["session_uuid"]), (r2["run_id"], r1["session_uuid"]))
-        self.assertEqual(self.meta(r3)["conversation_seq"], 2)
+        self.assertEqual((r3["resumed_from"], r3["session_uuid"]), (self.turn_id(r2), r1["session_uuid"]))
+        self.assertEqual((self.meta(r3)["conversation_seq"], r3["turn"], r3["run_id"]), (2, 3, r1["run_id"]))
+        # status names the conversation and shows its latest turn; any turn's id names the same conversation
+        for rid in (r1["run_id"], self.turn_id(r2), self.turn_id(r3)):
+            code, st = self.cli("status", rid)
+            self.assertEqual((code, st["run_id"], st["run_dir"]), (0, r1["run_id"], r3["run_dir"]))
 
     def test_the_baseline_failing_on_resume_leaves_the_cost_unknown(self):
         _, r1 = self.run_sdk("--tools", "auto")
@@ -263,14 +268,13 @@ class SdkResumes(SdkConversationEnv):
         _, a = self.run_sdk("--tools", "read")
         code, out = self.resume(a, "--tools", "auto")
         self.assertEqual((code, out["kind"]), (3, "usage"), out)
-        self.assertIn("may only narrow", out["error"])
         # Never sent: the runtime made the state directory but saved no conversation.
         self.save_scenario(mode_result={"success": True, "mode": "allow-all"})
         _, never = self.run_sdk("--tools", "read")
         self.assertEqual(never["failure_reason"], "engine_mismatch")
         code, out = self.resume(never)
         self.assertEqual((code, out["kind"]), (3, "usage"))
-        self.assertIn("has no conversation to resume", out["error"])
+        self.assertIn("has no conversation to continue", out["error"])
         # Gated before the session: nothing at all.
         self.scenario.pop("mode_result")
         self.save_scenario(auth=dict(self.scenario["auth"], login="other"))
@@ -279,16 +283,17 @@ class SdkResumes(SdkConversationEnv):
         code, out = self.resume(gated)
         self.assertEqual((code, out["kind"]), (3, "usage"))
 
-    def test_a_running_run_and_a_second_resume_are_refused(self):
+    def test_send_to_a_running_turn_queues(self):
         _, r1 = self.run_sdk("--tools", "auto")
-        self.save_scenario(turn=[{"wait": 120}])
-        code, r2 = self.cli("resume", r1["run_id"], "--prompt-file", self.brief())
-        self.assertEqual(code, 0, r2)
+        self.save_scenario(turns=[[{"wait": 3}, {"message": "first"}], [{"message": "second"}]])
+        code, r2 = self.cli("send", r1["run_id"], "--prompt-file", self.brief())
+        self.assertEqual((code, r2["run_id"], r2["turn"]), (0, r1["run_id"], 2), r2)
         self.assertTrue(self.wait_for(lambda: "session.send" in self.methods_of(r2)))
-        for target in (r1, r2):
-            code, out = self.resume(target)
-            self.assertEqual((code, out["kind"]), (3, "usage"), out)
-        self.cli("stop", r2["run_id"])
+        code, out = self.cli("send", r1["run_id"], "And this.")
+        self.assertEqual((code, out["accepted"], out["delivery"], out["queued"]), (0, True, "queued", 1), out)
+        code, s = self.cli("wait", r1["run_id"], "60")
+        self.assertEqual((code, s["state"], s["run_dir"], s["turn"]), (0, "done", r2["run_dir"], 2), s)
+        self.assertEqual(self.prompts_of(s), ["Do the task.", "And this."])
 
 
 if __name__ == "__main__":

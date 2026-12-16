@@ -42,14 +42,13 @@ class Unknown(SdkRunEnv):
                 rid, rdir = s["run_id"], s["run_dir"]
                 record = self.mark(s, fields)
                 before = sorted(os.listdir(rdir))
-                for argv in (("result", rid), ("wait", rid, "1"), ("stop", rid)):
+                for argv in (("status", rid), ("wait", rid, "1"), ("stop", rid)):
                     code, out = self.cli(*argv)
                     self.assertEqual(code, cd.EXIT_USAGE, (argv, out))
                     self.assertIn("written by another copilot-delegate version", out["error"])
                 code, out = self.cli("status", rid)
-                self.assertEqual((code, out["state"]), (cd.EXIT_OK, "unknown"), out)
-                self.assertEqual({r["run_id"]: r["state"] for r in self.cli("status")[1]["runs"]}[rid], "unknown")
-                code, out = self.cli("resume", rid, "--prompt-file", self.brief())
+                self.assertEqual((code, out["state"]), (cd.EXIT_USAGE, "unknown"), out)
+                code, out = self.cli("send", rid, "--prompt-file", self.brief())
                 self.assertEqual(code, cd.EXIT_USAGE, out)
                 code, out = self.cli("gc", "--older-than", "0", "--purge-after", "0")
                 self.assertNotIn(rid, out["pruned"] + out["removed"])
@@ -66,12 +65,12 @@ class Unknown(SdkRunEnv):
                 stored = cd.read_json(os.path.join(rdir, "summary.json"))
                 record = self.mark(s, fields)
                 before = sorted(os.listdir(rdir))
-                for argv in (("result", rid), ("wait", rid, "1")):
-                    self.assertEqual(self.cli(*argv), (cd.EXIT_OK, stored), argv)
-                for argv in (("status", rid), ("stop", rid)):
+                for argv in (("status", rid), ("wait", rid, "1")):
                     code, out = self.cli(*argv)
-                    self.assertEqual((code, out["state"]), (cd.EXIT_OK, "done"), argv)
-                code, out = self.cli("resume", rid, "--prompt-file", self.brief())
+                    self.assertEqual((code, {k: out[k] for k in stored}), (cd.EXIT_OK, stored), argv)
+                code, out = self.cli("stop", rid)
+                self.assertEqual((code, out["state"]), (cd.EXIT_OK, "done"))
+                code, out = self.cli("send", rid, "--prompt-file", self.brief())
                 self.assertEqual(code, cd.EXIT_USAGE, out)
                 self.assertIn("written by another copilot-delegate version", out["error"])
                 code, out = self.cli("gc", "--older-than", "0", "--purge-after", "0")

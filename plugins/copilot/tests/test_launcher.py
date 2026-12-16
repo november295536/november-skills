@@ -98,8 +98,9 @@ class Launcher(Env):
 
     def test_real_python(self):
         path = os.path.dirname(sys.executable) + ":/usr/bin:/bin"
-        proc = self.launch(path, "status")
-        self.assertEqual((proc.returncode, json.loads(proc.stdout)), (0, {"runs": []}), proc.stderr)
+        proc = self.launch(path, "status", "20990101-000000-abcdef")
+        self.assertEqual((proc.returncode, json.loads(proc.stdout)),
+                         (3, {"error": "unknown run: 20990101-000000-abcdef", "kind": "usage"}), proc.stderr)
 
 
 if __name__ == "__main__":

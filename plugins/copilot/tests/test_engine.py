@@ -984,7 +984,8 @@ class Config(Env):
                 cfg = cd.read_config()
                 cfg["permissions"] = value
                 cd.write_json_atomic(cd.config_path(), cfg)
-                for argv in (["run", "--model", "m1", "--prompt-file", "-"], ["resume", "20990101-000000-abcdef"]):
+                for argv in (["run", "--model", "m1", "--prompt-file", "-"],
+                             ["send", "20990101-000000-abcdef", "Go on."]):
                     code, out = self.cli(*argv)
                     self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), (argv, out))
                     self.assertTrue(out["error"].startswith(f"{cd.config_path()}: `permissions"), out)

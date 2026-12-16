@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -125,6 +126,11 @@ class Env(unittest.TestCase):
                    if st.st_nlink == 1)
 
     @staticmethod
+    def turn_id(out):
+        """The run id of one turn: `run_id` in command output names the conversation."""
+        return os.path.basename(out["run_dir"])
+
+    @staticmethod
     def meta(out):
         """run.json of a run, from its run output."""
         return cd.read_json(os.path.join(out["run_dir"], "run.json"))
@@ -141,15 +147,29 @@ class Env(unittest.TestCase):
             os.chmod(path, 0o600)
 
     def cli(self, *argv):
+        """(exit code, output): one JSON line, or an end report read back as its summary.json plus `report` and the
+        report's `run_id` (the conversation's)."""
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = cd.main(list(argv))
-        lines = [l for l in out.getvalue().splitlines() if l.strip()]
-        self.assertEqual(len(lines), 1, f"expected one JSON line, got {out.getvalue()!r}")
-        result = json.loads(lines[0])
+        text = out.getvalue()
+        if text.startswith("run_id: "):
+            result = self.read_report(text)
+        else:
+            lines = [l for l in text.splitlines() if l.strip()]
+            self.assertEqual(len(lines), 1, f"expected one JSON line, got {text!r}")
+            result = json.loads(lines[0])
         if argv[:1] == ("stop",) and code == cd.EXIT_OK:  # an ended run's supervisor still compresses its stream
-            self.supervisor_gone(os.path.join(cd.runs_dir(), argv[1]))
+            self.supervisor_gone(cd.latest_turn(argv[1])[0])
         return code, result
+
+    @staticmethod
+    def read_report(text):
+        head = dict(re.findall(r"(\w+): (\S+)", text.split("\n", 1)[0]))
+        details = re.search(r"^details: (.+)$", text, re.M).group(1)
+        summary = cd.read_json(details) or {"state": head["state"], "failure_reason": head.get("failure_reason"),
+                                            "run_dir": os.path.dirname(details)}
+        return dict(summary, run_id=head["run_id"], report=text)
 
     def brief(self, text="Do the task."):
         path = os.path.join(self.tmp, f"brief-{time.time_ns()}.md")
@@ -180,10 +200,9 @@ class Env(unittest.TestCase):
         code, out = self.cli("wait", out["run_id"], str(wait))
         return code, self.quiet(out)
 
-    def resume_and_wait(self, run_id, *extra, brief="Go on.", wait=180):
-        """`resume` (with a brief unless `brief` is None), then `wait` on the new run."""
-        args = ["--prompt-file", self.brief(brief)] if brief is not None else []
-        code, out = self.cli("resume", run_id, *args, *extra)
+    def send_and_wait(self, run_id, *extra, brief="Go on.", wait=180):
+        """`send` to an ended run (its next turn), then `wait` on it."""
+        code, out = self.cli("send", run_id, "--prompt-file", self.brief(brief), *extra)
         if code != cd.EXIT_OK:
             return code, out
         code, out = self.cli("wait", out["run_id"], str(wait))
@@ -319,7 +338,6 @@ class Env(unittest.TestCase):
         except subprocess.TimeoutExpired:
             return True
 
-    @staticmethod
-    def result(proc, timeout=30):
+    def result(self, proc, timeout=30):
         out, _ = proc.communicate(timeout=timeout)
-        return proc.returncode, json.loads(out)
+        return proc.returncode, self.read_report(out) if out.startswith("run_id: ") else json.loads(out)

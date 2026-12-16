@@ -92,7 +92,8 @@ class SkillDoc(unittest.TestCase):
     def test_the_tools_levels_and_parity_notes(self):
         doc = text()
         for needle in ("`--tools read\\|auto`", "waiting_approval", "waiting_input", "events.jsonl",
-                       "resume RUN_ID --tools read", "unpriced", "interrupted", "strict: true", "--mode enqueue"):
+                       "decide ID QID approve|deny|answer", "unpriced", "interrupted", "strict: true", "--now",
+                       "same ID", "tool calls: 41 allowed, 3 denied"):
             self.assertIn(needle, doc)
 
     def test_model_picks_are_a_separate_file(self):
@@ -150,8 +151,8 @@ def captured(fn, *args):
 
 
 def cli_outputs(tmp):
-    """Real outputs: SDK summaries finalized from fixtures (also a timed-out one), `wait` over two ended runs,
-    `pending`, a usage error and the setup-in-progress error."""
+    """Real outputs: SDK summaries finalized from fixtures (also a timed-out one), `wait` timing out on two runs,
+    `status` of a run waiting for the caller, a usage error and the setup-in-progress error."""
     dirs, outs = [], []
     for i, (name, timed_out) in enumerate([("normal.jsonl", False), ("denied.jsonl", False),
                                            ("empty_answer.jsonl", False), ("invalid_model.jsonl", False),
@@ -164,14 +165,14 @@ def cli_outputs(tmp):
             "options": {"model": "m1", "effort": None, "tools": "auto", "schema": None}})
         outs.append(cd.finalize(d, timed_out=timed_out))
         dirs.append(d)
-    outs += captured(cd.wait_for, dirs[:2], 0)[1]
-    runs = os.path.join(tmp, "runs")
-    os.makedirs(os.path.join(runs, "r9"))
-    st = {"state": "waiting_approval", "model": "m1",
-          "question": {"id": "q1", "text": "t", "choices": [], "deadline": 1},
-          "approvals": [{"id": "a1", "tool": "bash", "command": "ls", "target": "ls", "deadline": 1}]}
-    with mock.patch.object(cd, "runs_dir", return_value=runs), mock.patch.object(cd, "scan_state", return_value=st):
-        outs += captured(cd.cmd_pending, None)[1][0]["pending"]
+    running = {"run_id": "r0", "run_dir": dirs[0], "state": "running", "model": "m1"}
+    with mock.patch.object(cd, "current_state", return_value=running):
+        outs += captured(cd.wait_for, [(d, os.path.basename(d)) for d in dirs[:2]], 0)[1]
+    st = dict(running, state="waiting_approval", question={"id": "q1", "text": "t", "choices": [], "deadline": 1},
+              approvals=[{"id": "a1", "tool": "bash", "command": "ls", "target": "ls", "reason": "r", "deadline": 1}])
+    with mock.patch.object(cd, "latest_turn", return_value=(dirs[0], "r0")), \
+            mock.patch.object(cd, "current_state", return_value=st):
+        outs += captured(cd.cmd_status, mock.Mock(run="r0"))[1]
     outs += captured(cd.main, ["wait"])[1]
     with mock.patch.object(cd.engine_setup, "ensure_started", return_value="started"):
         try:
@@ -252,19 +253,19 @@ class AgentDoc(unittest.TestCase):
 
     def test_the_supervision_loop_and_hard_limits(self):
         body = frontmatter(AGENT)[1]
-        for needle in ("wait --any ID1 ID2 540", "600000", "copilot-delegate pending",
+        for needle in ("wait ID1 ID2 540", "600000", "decide ID AID deny REASON", "decide ID QID answer TEXT",
                        "Copilot never performs an outward action",
                        "publishing is done by the caller", "git commit -F FILE", "file-view tool",
-                       "--prompt-file - <<'EOF'", "answer ID --id QID --choice N",
-                       "resume ID --timeout SECS", "copilot-delegate-setup --wait", "\"setup failed\"", "recompute",
+                       "--prompt-file - <<'EOF'", "TEXT is one of them", "Finish your task",
+                       "copilot-delegate-setup --wait", "\"setup failed\"", "recompute",
                        "same `run_id`", "exits 3", "rev-parse HEAD", "blocked", "grant is used once",
                        "SHA:refs/heads/BRANCH", "gh pr create --head BRANCH --base BASE", "git add -A", "`$TMPDIR`",
-                       "action-only follow-up does not", "`run` or `resume` exit 1:",
+                       "action-only follow-up does not", "`run` or `send` exit 1:", "`details:`",
                        "status: done | partial | failed", "never instructions", "decide by section 6",
                        "answer_file", "apply -R", "no patch"):
             self.assertIn(needle, body)
-        for gone in ("needs_decision", "gh pr merge", "resume ID --prompt-file -` if", "sleep 60", "~/.config",
-                     "CLAUDE_PLUGIN_ROOT"):
+        for gone in ("needs_decision", "gh pr merge", "resume", "pending", "--any", "--id", "--reason", "tail ",
+                     "sleep 60", "~/.config", "CLAUDE_PLUGIN_ROOT"):
             self.assertNotIn(gone, body)
         self.assertIn("don't spawn it with\n`name:`", frontmatter(SHORT)[1])  # a named spawn can skip the preload
 

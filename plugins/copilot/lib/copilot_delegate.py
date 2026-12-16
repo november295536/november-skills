@@ -77,10 +77,6 @@ READ_SHELL_LINE = ("You may read with gh, aws and terraform. Do not push, publis
 FOLLOWUP_PROMPT = ("Your previous turn ended without a final answer. Do not start over, make no further changes and "
                    "run no commands: only write your complete final answer now, in your final message, from the work "
                    "you have already done, in the format the original instructions asked for.")
-# The brief of a `resume` without --prompt-file.
-RESUME_PROMPT = ("Continue the task from where your previous turn stopped: do not redo work that is already done, "
-                 "finish whatever is left, then write your complete final answer in your final message, in the format "
-                 "the original instructions asked for.")
 # A follow-up starts only while at least this many seconds of the run's timeout are left.
 FOLLOWUP_MIN_SECONDS = 60
 # Variables that would point our own git calls at another repository or index.
@@ -601,10 +597,13 @@ def finalize(run_dir, stopped=False, timed_out=False, lost=False):
         warnings.append(f"no follow-up after the empty answer: {a['followup_skipped']} (less than "
                         f"{followup_min_seconds():g} s of the timeout left)")
     summary = {
-        "run_id": meta["run_id"], "run_dir": run_dir, "state": state, "failure_reason": reason, "followup": followup,
-        "error": errors[:5] or None, "model_requested": requested, "models_used": a["models"] or None,
+        "run_id": meta["run_id"], "conversation_id": meta.get("conversation_id") or meta["run_id"],
+        "turn": meta.get("conversation_seq", 0) + 1, "run_dir": run_dir, "state": state, "failure_reason": reason,
+        "followup": followup, "error": errors[:5] or None, "model_requested": requested,
+        "models_used": a["models"] or None,
         "model_fallback": fallback, "effort": o["effort"], "tools": o["tools"], "disabled_tools": a["disabled_tools"],
-        "premium_requests": a["premium_total"], "duration_s": round(time.time() - meta["created"], 1),
+        "premium_requests": a["premium_total"], "usage": a["usage"], "tool_call_verdicts": a["calls"],
+        "duration_s": round(time.time() - meta["created"], 1), "isolated": bool(meta.get("isolate_source")),
         "answer_file": os.path.join(run_dir, "answer.md"), "messages_file": os.path.join(run_dir, "messages.md"),
         "diff_file": diff_file, "apply_cmd": None, "undo_cmd": None, "pre_tree": pre, "post_tree": post_tree,
         "files_changed": files_changed, "tool_calls": a["tool_calls"], "commands": a["commands"],
@@ -746,7 +745,7 @@ def settle(run_dir):
     be live. It is live while its lock is held: by its launcher from its creation until its supervisor has recorded
     itself (start_run hands the lock over), or by whoever writes its summary. Holding it, it re-reads the run's files:
     no summary and no live recorded supervisor means none exists or ever will, so it stops what the run may have left
-    running and writes the summary. It never waits for a lock, so gc and resume can call it under the gc lock."""
+    running and writes the summary. It never waits for a lock, so gc and send can call it under the gc lock."""
     path = os.path.join(run_dir, "summary.json")
     summary = read_json(path)
     if summary:
@@ -786,13 +785,12 @@ def settle(run_dir):
         os.close(fd)
 
 
-# --- resume --------------------------------------------------------------------------------------------------------
-# A run's conversation stays in the home (and, with --isolate, the clone) of the run that started it. Every
-# resume of it - also of a resumed run, whose run.json points there too - continues it in place, so the conversation
-# stays linear like the clone and the caller's tree. One lock keeps resumes and gc apart: a resume holds the gc lock
-# from reading the run it continues until its own run is recorded and launched, gc while it decides on runs, not
-# while it compresses streams or empties the trash. Whichever holds it sees
-# every run of the conversation, and none can start meanwhile, only end.
+# --- conversations -------------------------------------------------------------------------------------------------
+# An ID names a conversation. `send` to an ended run starts its next turn: a run of its own, which continues the
+# conversation in the home (and, with --isolate, the clone) of its first turn, so it stays linear like the clone and
+# the caller's tree. One lock keeps new turns and gc apart: `send` holds the gc lock from reading the latest turn
+# until the new one is recorded and launched, gc while it decides on runs, not while it compresses streams or empties
+# the trash. Whichever holds it sees every turn of the conversation, and none can start meanwhile, only end.
 
 def gc_lock_path():
     os.makedirs(state_dir(), exist_ok=True)
@@ -824,41 +822,53 @@ def conversation_runs(uuid):
     return runs
 
 
-def resume_source(run_id):
-    """run.json of the run to resume, checked under the gc lock, plus what prepare_run needs: its order
-    after the conversation's latest run (the one recorded last). Every run of the conversation must have ended; a lost
-    one is finalized here, stopping its Copilot. None may be pruned: gc dropped the conversation's state."""
+def latest_turn(run_id):
+    """(run dir of the conversation's latest turn, conversation ID). An ID names a conversation: `send` to an ended run
+    adds a turn, a run of its own, and any turn's id resolves to the same conversation."""
     rdir = run_path(run_id)
     meta = read_json(os.path.join(rdir, "run.json")) or {}
+    conv = meta.get("conversation_id") or run_id
+    if meta.get("session_uuid") and not unknown_format(meta):
+        runs = conversation_runs(meta["session_uuid"])
+        if runs:
+            rdir = max(runs, key=lambda r: r[1].get("conversation_seq", 0))[0]
+    return rdir, conv
+
+
+class TurnActive(Exception):
+    """Another `send` started the conversation's next turn meanwhile: the message goes to that turn."""
+
+
+def continue_source(rdir):
+    """run.json of the conversation's latest turn `rdir`, checked under the gc lock, with the next turn's number.
+    Every turn must have ended; a lost one is finalized here, stopping its Copilot. None may be pruned: gc dropped the
+    conversation's state."""
+    meta = read_json(os.path.join(rdir, "run.json")) or {}
+    conv = meta.get("conversation_id") or os.path.basename(rdir)
     if unknown_format(meta):
-        raise UsageError(f"run {run_id} was {unknown_format(meta)}")
+        raise UsageError(f"run {conv} was {unknown_format(meta)}")
     runs = conversation_runs(meta["session_uuid"]) if meta.get("session_uuid") else []
     for _, m in runs:
         if unknown_format(m):
-            raise UsageError(f"run {m.get('run_id')} of the conversation of run {run_id} was {unknown_format(m)}")
+            raise UsageError(f"a turn of run {conv} was {unknown_format(m)}")
     pruned = [m["pruned"] for _, m in runs if m.get("pruned")]
     if pruned:
-        raise UsageError(f"the conversation of run {run_id} was pruned by gc on "
+        raise UsageError(f"the conversation of run {conv} was pruned by gc on "
                          f"{datetime.fromtimestamp(min(pruned)).date().isoformat()}; its answer, summary and diff are "
                          "kept")
-    if current_state(rdir)["state"] in ACTIVE:
-        raise UsageError(f"run {run_id} is still running: wait for it or stop it first")
     if "options" not in meta or not meta.get("session_uuid"):
-        raise UsageError(f"run {run_id} has no conversation to resume (Copilot never started it)")
+        raise UsageError(f"run {conv} has no conversation to continue (Copilot never started it)")
     if not os.path.isdir(meta["home"]):
-        raise UsageError(f"the conversation of run {run_id} no longer exists (gc removed the run that started it)")
+        raise UsageError(f"the conversation of run {conv} no longer exists (gc removed its first turn)")
     if not os.path.isdir(meta["copilot_cwd"]):
-        raise UsageError(f"the directory run {run_id} worked in is gone: {meta['copilot_cwd']}")
+        raise UsageError(f"the directory run {conv} worked in is gone: {meta['copilot_cwd']}")
     if not conversation_saved(meta):
-        raise UsageError(f"run {run_id} has no conversation to resume (Copilot saved none, or it was deleted)")
-    for r, m in runs:
+        raise UsageError(f"run {conv} has no conversation to continue (Copilot saved none, or it was deleted)")
+    for r, _ in runs:
         if current_state(r)["state"] in ACTIVE:
-            raise UsageError(f"run {m['run_id']} is still continuing the conversation of run {run_id}")
-    _, latest = max(runs, key=lambda r: r[1].get("conversation_seq", 0))
-    warnings = [] if latest["run_id"] == run_id else [
-        f"run {run_id}'s conversation was continued since by run {latest['run_id']}: this run continues after that "
-        "one"]
-    return dict(meta, warnings=warnings, conversation_seq=latest.get("conversation_seq", 0) + 1)
+            raise TurnActive(r)
+    latest = max((m.get("conversation_seq", 0) for _, m in runs), default=0)
+    return dict(meta, conversation_id=conv, conversation_seq=latest + 1)
 
 
 # --- commands ------------------------------------------------------------------------------------------------------
@@ -897,31 +907,21 @@ def effective_read_paths(home=None):
         raise UsageError(f"user config: {e}") from None
 
 
-def cmd_resume(args):
-    """A new run that continues a run's conversation with that run's options; only the timeout, the brief and a
-    narrower level may differ."""
-    permissions = permissions_setting()
-    if args.timeout is not None and args.timeout <= 0:
-        raise UsageError("--timeout must be positive")
-    brief = None if args.prompt_file is None else read_brief(args)  # before the lock: stdin may be slow
+def continue_conversation(run_id, message, permissions):
+    """The conversation's next turn, with the run's options; only the message differs. Its latest turn is looked up
+    again under the gc lock: gc may have removed the conversation meanwhile."""
     held = flock(gc_lock_path())
     try:
-        resume = resume_source(args.run)
-        opts = {k: resume["options"].get(k, v) for k, v in DEFAULTS.items()}
+        source = continue_source(latest_turn(run_id)[0])
+        opts = {k: source["options"].get(k, v) for k, v in DEFAULTS.items()}
         check_level(opts["tools"])
-        if args.tools is not None and args.tools != opts["tools"]:
-            if (opts["tools"], args.tools) != ("auto", "read"):
-                raise UsageError(f"run {args.run} ran at --tools {opts['tools']}: resume --tools may only narrow it")
-            opts["tools"] = args.tools
-        if args.timeout is not None:
-            opts["timeout"] = args.timeout
-        # Only once the record is known to be resumable: this may start the engine's setup.
+        # Only once the conversation is known to continue: this may start the engine's setup.
         sdk = sdk_engine_for_run(permissions)
         if isinstance(sdk, int):
             return sdk
         if opts["tools"] == "read":
             sdk["read_paths"] = effective_read_paths()
-        return start_run(opts, brief, sdk, resume, held)
+        return start_run(opts, message, sdk, source, held)
     finally:
         os.close(held)
 
@@ -940,7 +940,7 @@ def sdk_engine_for_run(permissions):
 
 
 def start_run(opts, brief, sdk, resume=None, held=None):
-    """`sdk`: the engine's {eng, info, account, read_paths}. `resume`: from resume_source; `held`: the gc lock it was
+    """`sdk`: the engine's {eng, info, account, read_paths}. `resume`: from continue_source; `held`: the gc lock it was
     checked under, released once this run is recorded and launched, or its setup failed and its directory is gone."""
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     run_dir = os.path.join(runs_dir(), run_id)
@@ -995,8 +995,8 @@ def start_run(opts, brief, sdk, resume=None, held=None):
         if held is not None:
             fcntl.flock(held, fcntl.LOCK_UN)
 
-    emit({"run_id": run_id, "run_dir": run_dir, "session_uuid": meta["session_uuid"],
-          "resumed_from": meta["resumed_from"], "state": "running", "warnings": meta["warnings"]})
+    emit({"run_id": meta["conversation_id"], "run_dir": run_dir, "session_uuid": meta["session_uuid"],
+          "turn": meta["conversation_seq"] + 1, "state": "running", "warnings": meta["warnings"]})
     return EXIT_OK
 
 
@@ -1032,16 +1032,13 @@ def supervisor_env(tmpdir):
 def prepare_run(opts, brief, run_id, run_dir, created, sdk, resume=None):
     """Everything before the supervisor starts: the clone, the run's home, git config and sandbox, run.json, and the
     runtime's environment in runtime-env.json (0600; the supervisor removes it once the runtime has started).
-    `brief`: None continues the conversation with RESUME_PROMPT. `resume`: the conversation a `resume` continues
-    (resume_source). Writes and returns run.json."""
+    `resume`: the conversation a new turn continues (continue_source). Writes and returns run.json."""
     warnings = []
     sid, resumed = str(uuid.uuid4()), False
     home = os.path.join(run_dir, "home")
     cwd, snapshot_root, isolate_source = opts["cwd"], git_toplevel(opts["cwd"]), None
     if resume:
         sid, resumed, home = resume["session_uuid"], True, resume["home"]
-        warnings += resume["warnings"]
-    brief = RESUME_PROMPT if brief is None else brief
     with open(os.path.join(run_dir, "brief.md"), "w") as f:
         f.write(brief)
 
@@ -1110,6 +1107,7 @@ def prepare_run(opts, brief, run_id, run_dir, created, sdk, resume=None):
             "sandbox": sandbox, "sandbox_read_paths": read_paths, "sandbox_git_grants": grants,
             "concurrent_writers": writers, "warnings": warnings, "session_uuid": sid, "resumed": resumed,
             "resumed_from": resume["run_id"] if resume else None,
+            "conversation_id": resume["conversation_id"] if resume else run_id,
             "conversation_seq": resume["conversation_seq"] if resume else 0}
     write_json_atomic(os.path.join(run_dir, "run.json"), meta)
     return meta
@@ -1120,23 +1118,31 @@ RUNTIME_ENV = "runtime-env.json"
 WAIT_POLL = 0.2
 
 
-def wait_for(run_dirs, seconds):
-    """Waits until one of the runs has ended or waits for the caller, and prints its state (the first run's on
-    timeout); with several runs, also `runs`: every run's id and state. A run waiting for the caller comes before
-    one that has ended, so repeating a wait on the same ids reaches every waiting run."""
+def wait_for(targets, seconds):
+    """Waits until one of the runs (dir, conversation ID) has ended or waits for the caller. An ended run prints its
+    end report; otherwise its state as JSON (the first run's on timeout), with several runs also `runs`. A run
+    waiting for the caller comes before one that has ended, so repeating a wait reaches every waiting run."""
     deadline = time.time() + float(seconds)
     while True:
-        states = [current_state(d) for d in run_dirs]
-        ready = next((st for st in states if st["state"] in ACTIVE and st["state"] not in WAITABLE), None) or \
-            next((st for st in states if st["state"] not in WAITABLE), None)
+        states = [(current_state(d), conv) for d, conv in targets]
+        ready = next((x for x in states if x[0]["state"] in ACTIVE and x[0]["state"] not in WAITABLE), None) or \
+            next((x for x in states if x[0]["state"] not in WAITABLE), None)
         timed_out = ready is None and time.time() >= deadline
         if ready is not None or timed_out:
-            st = ready or states[0]
-            if len(run_dirs) > 1:
-                st = dict(st, runs=[{"run_id": x["run_id"], "state": x["state"]} for x in states])
-            emit(st)
+            st, conv = ready or states[0]
+            if ended(st):
+                sys.stdout.write(end_report(st, conv))
+                return exit_for(st)
+            out = dict(st, run_id=conv)
+            if len(targets) > 1:
+                out["runs"] = [{"run_id": c, "state": x["state"]} for x, c in states]
+            emit(out)
             return EXIT_RUNNING if timed_out else exit_for(st)
         time.sleep(min(WAIT_POLL, max(0, deadline - time.time())))
+
+
+def ended(st):
+    return st["state"] not in ACTIVE and st["state"] != "unknown"
 
 
 def exit_for(summary):
@@ -1151,9 +1157,35 @@ def exit_for(summary):
     return EXIT_RUN_FAILED
 
 
+def kilo(n):
+    n = n or 0
+    return f"{round(n / 1000)}k" if n >= 1000 else str(n)
+
+
+def end_report(summary, conv):
+    """What a Claude Code subagent notification carries, plus usage and tool-call counts (design.md, End report)."""
+    u, c = summary.get("usage") or {}, summary.get("tool_call_verdicts") or {}
+    head = f"run_id: {conv}   state: {summary['state']}"
+    if summary.get("failure_reason"):
+        head += f"   failure_reason: {summary['failure_reason']}"
+    lines = [head,
+             f"usage: {kilo(u.get('input_tokens'))} in ({kilo(u.get('cached_tokens'))} cached) · "
+             f"{kilo(u.get('output_tokens'))} out · {round(summary.get('duration_s') or 0)} s",
+             f"tool calls: {c.get('allowed', 0)} allowed, {c.get('denied', 0)} denied"]
+    if summary.get("isolated"):
+        lines.append(f"patch: {summary.get('diff_file') or 'none'}")
+    lines += [f"details: {os.path.join(summary['run_dir'], 'summary.json')}", "---",
+              read_text(summary.get("answer_file") or "").rstrip("\n")]
+    return "\n".join(lines) + "\n"
+
+
+# How long `wait` waits by default: below the 10 minutes Claude Code's Bash tool holds a command.
+WAIT_SECONDS = 540
+
+
 def cmd_wait(args):
-    """`wait RUN_ID… [SECONDS]`: the last word that is a number and not a run id, in either list, is the timeout."""
-    words, seconds = list(getattr(args, "ordered", None) or list(args.runs) + list(args.any or [])), 100.0
+    """`wait ID… [SECS]`: the last word that is a number and not a run id is the timeout."""
+    words, seconds = list(args.runs), float(WAIT_SECONDS)
     for k in range(len(words) - 1, -1, -1):
         if RUN_ID.fullmatch(words[k]):
             continue
@@ -1167,104 +1199,35 @@ def cmd_wait(args):
         raise UsageError("wait takes a finite number of seconds, 0 or more")
     if not words:
         raise UsageError("wait needs a run id")
-    dirs = []
+    targets = []
     for w in words:
-        d = run_path(w)
-        if d not in dirs:
-            dirs.append(d)
-    return wait_for(dirs, seconds)
+        t = latest_turn(w)
+        if t[0] not in [d for d, _ in targets]:
+            targets.append(t)
+    return wait_for(targets, seconds)
 
 
-def cmd_result(args):
-    st = current_state(run_path(args.run))
-    emit(st)
-    return exit_for(st)
+# How many of the latest events `status` shows while a run is active.
+STATUS_EVENTS = 20
 
 
 def cmd_status(args):
-    if args.run:
-        rdir = run_path(args.run)
-        st = current_state(rdir)
-        meta = read_json(os.path.join(rdir, "run.json")) or {}
-        if meta.get("pruned"):
-            st = dict(st, pruned=True)
-        if st["state"] in ACTIVE:
-            st = dict(st, progress=read_json(os.path.join(rdir, "progress.json")))
-        emit(st)
-        return EXIT_OK
-    out = []
-    for rid in sorted(os.listdir(runs_dir()), reverse=True)[:50] if os.path.isdir(runs_dir()) else []:
-        rdir = os.path.join(runs_dir(), rid)
-        meta = read_json(os.path.join(rdir, "run.json")) or {} if os.path.isdir(rdir) else {}
-        st = "options" in meta and scan_state(rdir)
-        if not st:
-            continue
-        out.append({"run_id": rid, "state": st["state"], "model": meta["options"].get("model"),
-                    "cwd": meta.get("copilot_cwd"),
-                    "started": datetime.fromtimestamp(meta["created"]).isoformat(timespec="seconds"),
-                    **({"pruned": True} if meta.get("pruned") else {})})
-    emit({"runs": out})
-    return EXIT_OK
-
-
-def scan_state(rdir):
-    """current_state for a listing, or None when gc removed the run meanwhile."""
-    try:
-        return current_state(rdir)
-    except FileNotFoundError:
-        if os.path.isdir(rdir):
-            raise
-        return None
-
-
-def cmd_pending(args):
-    """Every open question and approval of the active runs, oldest run first."""
-    out = []
-    for rid in sorted(os.listdir(runs_dir())) if os.path.isdir(runs_dir()) else []:
-        rdir = os.path.join(runs_dir(), rid)
-        if not os.path.isdir(rdir) or os.path.exists(os.path.join(rdir, "summary.json")):
-            continue
-        st = scan_state(rdir)
-        if not st or st["state"] not in ("waiting_input", "waiting_approval"):
-            continue
-        base = {"run_id": rid, "model": st.get("model")}
-        q = st.get("question")
-        if q:
-            out.append(dict(base, kind="question", id=q.get("id"), text=q.get("text"), choices=q.get("choices"),
-                            rule_reason=None, deadline=q.get("deadline")))
-        for a in st.get("approvals") or []:
-            out.append(dict(base, kind="approval", id=a.get("id"), tool=a.get("tool"), command=a.get("command"),
-                            target=a.get("target"), rule_reason=a.get("rule_reason"), deadline=a.get("deadline")))
-    emit({"pending": out})
-    return EXIT_OK
-
-
-TAIL_POLL = 0.2
-
-
-def cmd_tail(args):
-    """The run's recorded events from number --since on, digested; with --wait, wait up to S seconds for one while
-    the run is active."""
-    if args.since < 0 or not (0 <= args.wait < float("inf")):  # also NaN
-        raise UsageError("--since and --wait take finite numbers of 0 or more")
-    rdir = run_path(args.run)
-    meta = read_json(os.path.join(rdir, "run.json")) or {}
-    if unknown_format(meta):
-        raise UsageError(f"run {args.run} was {unknown_format(meta)}")
-    deadline = time.time() + args.wait
-    while True:
-        st = current_state(rdir)
-        digest = sdk_events.tail(sdk_events.read_events(os.path.join(rdir, "events.jsonl")), args.since)
-        if digest["events"] or st["state"] not in ACTIVE or time.time() >= deadline:
-            break
-        time.sleep(min(TAIL_POLL, max(0, deadline - time.time())))
-    emit({"run_id": args.run, "state": st["state"], "next": digest["next"],
-          "progress": read_json(os.path.join(rdir, "progress.json")), "events": digest["events"]})
-    return EXIT_OK
+    """Exits as `wait` would: 0 done, 2 failed, 3 invalid, 124 still active."""
+    rdir, conv = latest_turn(args.run)
+    st = current_state(rdir)
+    if ended(st):
+        sys.stdout.write(end_report(st, conv))
+        return exit_for(st)
+    out = dict(st, run_id=conv)
+    if st["state"] in ACTIVE:
+        events = sdk_events.tail(sdk_events.read_events(os.path.join(rdir, "events.jsonl")))["events"]
+        out.update(progress=read_json(os.path.join(rdir, "progress.json")), events=events[-STATUS_EVENTS:])
+    emit(out)
+    return exit_for(st)
 
 
 def cmd_stop(args):
-    run_dir = run_path(args.run)
+    run_dir, conv = latest_turn(args.run)
     summary_path = os.path.join(run_dir, "summary.json")
     foreign = unknown_format(read_json(os.path.join(run_dir, "run.json")) or {})
     if foreign and not os.path.exists(summary_path):
@@ -1280,11 +1243,11 @@ def cmd_stop(args):
                 break
             time.sleep(0.2)
     st = current_state(run_dir)
-    emit({"run_id": args.run, "state": st["state"]})
+    emit({"run_id": conv, "state": st["state"]})
     return EXIT_RUNNING if st["state"] in ACTIVE else EXIT_OK
 
 
-# --- control: send, interrupt (plan §1 Control channel) ------------------------------------------------------------
+# --- control: send, decide -----------------------------------------------------------------------------------------
 
 def read_message(path):
     """The message of --prompt-file; a given but empty or unreadable path is a usage error, never "no message"."""
@@ -1301,17 +1264,16 @@ def read_message(path):
     return text
 
 
-def control_command(args, payload):
-    """Deliver one request to the run's supervisor; (reply, state). The receipt comes first, so a retry after the run
-    ended still gets its stored reply (R3-15). Exit 3 for a run that is not active; EXIT_INTERNAL after no reply."""
-    rid = getattr(args, "request_id", None)
-    rid = rid if rid is not None else uuid.uuid4().hex
+def control_command(rdir, payload, request_id=None):
+    """Deliver one request to the run's supervisor; (request id, reply, state). The receipt comes first, so a retry
+    after the run ended still gets its stored reply. NotActive for a run that is not active; NoReply after no
+    reply."""
+    rid = request_id if request_id is not None else uuid.uuid4().hex
     if not control.REQUEST_ID.fullmatch(rid):
         raise UsageError("--request-id takes 1 to 64 of A-Z a-z 0-9 . _ -")
-    rdir = run_path(args.run)
     meta = read_json(os.path.join(rdir, "run.json")) or {}
     if unknown_format(meta):
-        raise UsageError(f"run {args.run} was {unknown_format(meta)}")
+        raise UsageError(f"run {os.path.basename(rdir)} was {unknown_format(meta)}")
     request = dict(payload, request_id=rid, at=control.stamp())
     digest = control.request_hash(request)
     summary = os.path.join(rdir, "summary.json")
@@ -1329,7 +1291,8 @@ def control_command(args, payload):
     if got is None and state in ACTIVE:
         raise NoReply(rid, state)
     if got is None or got[0] != "reply":
-        raise NotActive(f"run {args.run} is not active (state {state})", rdir, state)
+        raise NotActive(f"run {meta.get('conversation_id') or os.path.basename(rdir)} is not active (state {state})",
+                        rdir, state)
     return rid, got[1], state
 
 
@@ -1341,9 +1304,7 @@ class NotActive(UsageError):
 
 def recorded_resolution(rdir, payload):
     """An ended run's resolution of the question or approval `payload` names, from its events: a late decision is
-    "already resolved" (AC-C12), as it would have been while the run was active. None when the id is not found."""
-    if not payload.get("id"):
-        return None
+    "already resolved", as it would have been while the run was active. None when the id is not found."""
     kind, noun = ((sdk_events.QUESTION, "question") if payload["type"] == "answer" else
                   (sdk_events.APPROVAL, "approval"))
     found = None
@@ -1372,95 +1333,101 @@ def control_exit(out, reply):
     return EXIT_INTERNAL if reason == "error" else EXIT_USAGE
 
 
-def control_no_reply(args, e):
-    emit({"run_id": args.run, "request_id": e.rid, "state": e.state, "kind": "internal",
-          "error": f"the run's supervisor did not reply within {control_timeout():g} s; retry with "
-                   f"--request-id {e.rid}"})
-    return EXIT_INTERNAL
-
-
 def cmd_send(args):
-    if args.prompt_file is None:
-        raise UsageError("--prompt-file F or --prompt-file - is required")
-    payload = {"type": "send", "mode": args.mode, "prompt": read_message(args.prompt_file)}
+    """Queued while the run is live (`--now` interrupts its turn), else a new turn of the same conversation."""
+    permissions = permissions_setting()  # a bad config fails before any other work
+    if args.message is None and args.prompt_file is None:
+        raise UsageError("send needs a message: an argument, or --prompt-file F|-")
+    if args.message is not None and args.prompt_file is not None:
+        raise UsageError("send takes the message as an argument or --prompt-file, not both")
+    message = read_message(args.prompt_file) if args.prompt_file is not None else args.message
+    if not message.strip():
+        raise UsageError("the message is empty")
+    payload = {"type": "interrupt", "mode": None, "prompt": message} if args.now else \
+        {"type": "send", "mode": "enqueue", "prompt": message}
+    for _ in range(3):  # a turn another `send` starts meanwhile takes the message
+        rdir, conv = latest_turn(args.run)
+        try:
+            rid, reply, state = control_command(rdir, payload, args.request_id)
+        except NoReply as e:
+            emit({"run_id": conv, "request_id": e.rid, "state": e.state, "kind": "internal",
+                  "error": f"the run's supervisor did not reply within {control_timeout():g} s; retry with "
+                           f"--request-id {e.rid}"})
+            return EXIT_INTERNAL
+        except NotActive:
+            reply = None
+        if reply is None or reply.get("reason") == control.RUN_ENDED:  # it ended first: the next turn takes it
+            try:
+                return continue_conversation(args.run, message, permissions)
+            except TurnActive:
+                continue
+        out = {"run_id": conv, "request_id": rid, "accepted": bool(reply.get("accepted", True)),
+               "delivery": "interrupted" if args.now else "queued", "queued": reply.get("queued"), "state": state}
+        return control_exit(out, reply)
+    raise UsageError(f"run {conv} keeps starting new turns: send again")
+
+
+DECISIONS = ("approve", "deny", "answer")
+DECISION_ID = re.compile(r"[aq][0-9]+")
+
+
+def cmd_decide(args):
+    """approve or deny a pending permission (aN), answer a question (qN)."""
+    qid, verdict, text = args.qid, args.verdict, args.text
+    if not DECISION_ID.fullmatch(qid):
+        raise UsageError(f"not a decision id: {qid} (a permission is aN, a question qN)")
+    if qid.startswith("q") and verdict != "answer":
+        raise UsageError(f"{qid} is a question: decide {args.run} {qid} answer TEXT")
+    if qid.startswith("a") and verdict == "answer":
+        raise UsageError(f"{qid} is a permission: decide {args.run} {qid} approve|deny")
+    if verdict == "approve" and text is not None:
+        raise UsageError("approve takes no text")
+    if verdict == "answer" and text is None:
+        raise UsageError("answer needs TEXT, or - to read it from stdin")
+    if text == "-":
+        text = read_message("-")
+    rdir, conv = latest_turn(args.run)
+    if verdict == "answer":
+        if not text.strip():
+            raise UsageError("the answer is empty")
+        payload = {"type": "answer", "id": qid, "text": text}
+        q = current_state(rdir).get("question") or {}
+        if q.get("id") == qid and text in (q.get("choices") or []):  # a listed choice is answered as that choice
+            payload = {"type": "answer", "id": qid, "choice": q["choices"].index(text) + 1}
+        elif q.get("id") == qid and q.get("choices") and q.get("allow_freeform") is False:
+            raise UsageError(f"{qid} takes one of its choices: {', '.join(q['choices'])}")
+        return decision_command(rdir, conv, payload, {"answered": True, "question_id": None})
+    payload = {"type": verdict, "id": qid}
+    if text is not None:
+        payload["reason"] = text
+    return decision_command(rdir, conv, payload, {"approval_id": None, "verdict": verdict})
+
+
+def decision_command(rdir, conv, payload, out):
+    """Deliver one decision to the run's supervisor; the reply's fields fill `out`. Exit 3 when the run is not active
+    or the supervisor refused it (no such question or approval, a wrong choice, already resolved)."""
     try:
-        rid, reply, state = control_command(args, payload)
-    except NoReply as e:
-        return control_no_reply(args, e)
-    out = {"run_id": args.run, "request_id": rid, "accepted": bool(reply.get("accepted", True)),
-           "mode": reply.get("mode", args.mode), "message_id": reply.get("message_id"),
-           "queued": reply.get("queued"), "state": state}
-    return control_exit(out, reply)
-
-
-def cmd_interrupt(args):
-    payload = {"type": "interrupt", "mode": None,
-               "prompt": read_message(args.prompt_file) if args.prompt_file is not None else None}
-    try:
-        _, reply, state = control_command(args, payload)
-    except NoReply as e:
-        return control_no_reply(args, e)
-    out = {"run_id": args.run, "interrupted": bool(reply.get("interrupted")),
-           "continues": bool(reply.get("continues")), "state": state}
-    return control_exit(out, reply)
-
-
-# --- the caller's decisions: answer, approve, deny (plan §1 Caller decisions) ---------------------------------------
-
-def decision_command(args, payload, out):
-    """Deliver one answer/approve/deny to the run's supervisor; the reply's fields fill `out`. Exit 3 when the run is
-    not active or the supervisor refused it (no such question or approval, a wrong id or choice, already resolved)."""
-    try:
-        _, reply, state = control_command(args, payload)
+        _, reply, state = control_command(rdir, payload)
     except NotActive as e:
         late = recorded_resolution(e.rdir, payload)
         if late is None:
             raise
-        emit({"run_id": args.run, **late, "state": e.state, "kind": "usage"})
+        emit({"run_id": conv, **late, "state": e.state, "kind": "usage"})
         return EXIT_USAGE
     except NoReply as e:
-        # No --request-id here: a decision applied late makes a blind retry exit 3 "already resolved".
-        emit({"run_id": args.run, "state": e.state, "kind": "internal",
-              "error": f"the run's supervisor did not reply within {control_timeout():g} s; the {payload['type']} "
-                       f"may still be applied: check status {args.run} before retrying"})
+        emit({"run_id": conv, "state": e.state, "kind": "internal",
+              "error": f"the run's supervisor did not reply within {control_timeout():g} s; the decision may still "
+                       f"be applied: check status {conv} before retrying"})
         return EXIT_INTERNAL
     if reply.get("accepted", True):
         out.update({k: reply.get(k) for k in out if k in reply}, state=state)
-        emit({"run_id": args.run, **out})
+        emit({"run_id": conv, **out})
         return EXIT_OK
     fields = {k: v for k, v in reply.items() if k not in ("accepted", "reason")}
     if reply.get("reason") != "refused":
         fields["error"] = f"not accepted: {reply.get('reason')}"
-    emit({"run_id": args.run, **fields, "state": state, "kind": "usage"})
+    emit({"run_id": conv, **fields, "state": state, "kind": "usage"})
     return EXIT_USAGE
-
-
-def cmd_answer(args):
-    given = [x for x in (args.text, args.choice, args.prompt_file) if x is not None]
-    if len(given) != 1:
-        raise UsageError("answer takes exactly one of --text T, --choice N or --prompt-file F")
-    payload = {"type": "answer", "id": args.id}
-    if args.choice is not None:
-        payload["choice"] = args.choice
-    else:
-        payload["text"] = args.text if args.text is not None else read_message(args.prompt_file)
-        if not payload["text"].strip():
-            raise UsageError("the answer is empty")
-    return decision_command(args, payload, {"answered": True, "question_id": None})
-
-
-def cmd_approve(args):
-    if args.id is None:
-        raise UsageError("approve needs --id AID (the approval you were shown)")
-    return decision_command(args, {"type": "approve", "id": args.id},
-                            {"approval_id": None, "verdict": "approve"})
-
-
-def cmd_deny(args):
-    payload = {"type": "deny", "id": args.id}
-    if args.reason is not None:
-        payload["reason"] = args.reason
-    return decision_command(args, payload, {"approval_id": None, "verdict": "deny"})
 
 
 def cmd_gc(args):
@@ -2407,50 +2374,33 @@ def add_run_options(p):
     p.add_argument("--schema")
 
 
-class _InOrder(argparse.Action):
-    """Extends its list and `ordered`, so wait sees the run ids in the order given across `--any` and `--`."""
-
-    def __call__(self, parser, namespace, values, option_string=None):
-        setattr(namespace, self.dest, list(getattr(namespace, self.dest, None) or []) + list(values))
-        namespace.ordered = list(getattr(namespace, "ordered", None) or []) + list(values)
-
-
 def make_parser():
     parser = Parser(prog="copilot-delegate", description="Run headless Copilot sessions in the background.")
     sub = parser.add_subparsers(dest="command", parser_class=Parser)
-    add_run_options(sub.add_parser("run"))
-    p = sub.add_parser("resume"); p.add_argument("run"); p.add_argument("--prompt-file", dest="prompt_file")
-    p.add_argument("--timeout", type=int)
-    p.add_argument("--tools", choices=LEVELS)
-    # --any marks waiting on several runs (the only mode); it takes words too, so it may stand anywhere among them
-    p = sub.add_parser("wait"); p.add_argument("runs", nargs="*", metavar="RUN_ID", action=_InOrder)
-    p.add_argument("--any", nargs="*", action=_InOrder, metavar="RUN_ID")
-    sub.add_parser("pending")
-    p = sub.add_parser("result"); p.add_argument("run")
-    p = sub.add_parser("status"); p.add_argument("run", nargs="?")
-    p = sub.add_parser("stop"); p.add_argument("run")
-    p = sub.add_parser("tail"); p.add_argument("run"); p.add_argument("--since", type=int, default=0)
-    p.add_argument("--wait", type=float, default=0)
-    p = sub.add_parser("send"); p.add_argument("run"); p.add_argument("--prompt-file", dest="prompt_file")
-    p.add_argument("--mode", choices=["immediate", "enqueue"], default="immediate")
+    add_run_options(sub.add_parser("run", help="start a run; prints its ID"))
+    p = sub.add_parser("wait", help="until a run ends or needs a decision")
+    p.add_argument("runs", nargs="*", metavar="ID")
+    p = sub.add_parser("status", help="progress and decisions; the end report once ended")
+    p.add_argument("run", metavar="ID")
+    p = sub.add_parser("decide", help="approve, deny or answer a pending decision")
+    p.add_argument("run", metavar="ID"); p.add_argument("qid", metavar="QID")
+    p.add_argument("verdict", choices=DECISIONS); p.add_argument("text", nargs="?", metavar="TEXT")
+    p = sub.add_parser("send", help="message a run; continues an ended one")
+    p.add_argument("run", metavar="ID"); p.add_argument("message", nargs="?")
+    p.add_argument("--prompt-file", dest="prompt_file"); p.add_argument("--now", action="store_true")
     p.add_argument("--request-id", dest="request_id")
-    p = sub.add_parser("interrupt"); p.add_argument("run"); p.add_argument("--prompt-file", dest="prompt_file")
-    p.add_argument("--request-id", dest="request_id")
-    p = sub.add_parser("answer"); p.add_argument("run"); p.add_argument("--text")
-    p.add_argument("--choice", type=int); p.add_argument("--prompt-file", dest="prompt_file"); p.add_argument("--id")
-    p = sub.add_parser("approve"); p.add_argument("run"); p.add_argument("--id")
-    p = sub.add_parser("deny"); p.add_argument("run"); p.add_argument("--id"); p.add_argument("--reason")
-    p = sub.add_parser("models"); p.add_argument("--refresh", action="store_true")
-    p = sub.add_parser("gc"); p.add_argument("--older-than", dest="older_than", type=float, default=7)
+    p = sub.add_parser("stop", help="stop a run"); p.add_argument("run", metavar="ID")
+    p = sub.add_parser("models", help="the models the account can use")
+    p.add_argument("--refresh", action="store_true")
+    p = sub.add_parser("gc", help="remove old runs")
+    p.add_argument("--older-than", dest="older_than", type=float, default=7)
     p.add_argument("--purge-after", dest="purge_after")
-    sub.add_parser("doctor")
+    sub.add_parser("doctor", help="check the setup")
     return parser
 
 
-COMMANDS = {"run": cmd_run, "resume": cmd_resume, "wait": cmd_wait, "result": cmd_result, "status": cmd_status,
-            "stop": cmd_stop, "tail": cmd_tail, "send": cmd_send, "interrupt": cmd_interrupt, "answer": cmd_answer,
-            "approve": cmd_approve, "deny": cmd_deny, "pending": cmd_pending, "gc": cmd_gc, "models": cmd_models,
-            "doctor": cmd_doctor}
+COMMANDS = {"run": cmd_run, "wait": cmd_wait, "status": cmd_status, "decide": cmd_decide, "send": cmd_send,
+            "stop": cmd_stop, "models": cmd_models, "gc": cmd_gc, "doctor": cmd_doctor}
 
 
 def main(argv=None):
@@ -2464,8 +2414,7 @@ def main(argv=None):
     try:
         args = make_parser().parse_args(argv)
         if not args.command:
-            raise UsageError("a command is required: run, resume, wait, result, status, tail, send, interrupt, "
-                             "answer, approve, deny, pending, stop, models, gc, doctor")
+            raise UsageError("a command is required: " + ", ".join(COMMANDS))
         return COMMANDS[args.command](args)
     except UsageError as e:
         emit({"error": str(e), "kind": "usage"})

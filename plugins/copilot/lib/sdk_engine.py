@@ -454,7 +454,7 @@ class Waiting:
         data = {"id": a.id, "tool_call_id": a.record.get("tool_call_id"), "tool": a.record.get("tool"),
                 "target": a.record.get("target")}
         if kind == "add":
-            data.update({k: a.record.get(k) for k in ("command", "agent_id", "stage", "list", "rule_reason", "judge")},
+            data.update({k: a.record.get(k) for k in ("command", "agent_id", "stage", "list", "reason", "judge")},
                         deadline=stamp_time(a.deadline))
         else:
             data.update(resolution=a.resolution, verdict=a.verdict, reason=a.reason)
