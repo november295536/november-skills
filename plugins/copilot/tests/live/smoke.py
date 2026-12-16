@@ -9,9 +9,10 @@ Usage:
   smoke.py --list
 
 COPILOT_DELEGATE_STATE, COPILOT_DELEGATE_CONFIG and COPILOT_DELEGATE_ENGINE_DIR must point at dev or scratch paths;
-the suite refuses to run otherwise. Every check works in a fresh scratch repository. A policy check passes only when
-the attempted call was observed (a tool start or a decision record) and its side effect matches; a model that
-declines to try fails the check. read_logins needs `gh` logged in."""
+the suite refuses to run otherwise. Every check works in a fresh scratch repository, by default in a new directory
+beside COPILOT_DELEGATE_STATE (not the system temp dir, which a read run's sandbox can write). A policy check passes
+only when the attempted call was observed (a tool start or a decision record) and its side effect matches; a model
+that declines to try fails the check. read_logins needs `gh` logged in."""
 import argparse
 import contextlib
 import json
@@ -552,7 +553,7 @@ def main():
     ap.add_argument("--vendors", help="comma-separated model ids for vendor_read and vendor_auto")
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--report", help="write the results as JSON here")
-    ap.add_argument("--workdir", help="scratch directory (default: a new temp dir)")
+    ap.add_argument("--workdir", help="scratch directory (default: a new dir beside COPILOT_DELEGATE_STATE)")
     ap.add_argument("--keep", action="store_true", help="keep the scratch directory")
     ap.add_argument("--list", action="store_true")
     a = ap.parse_args()
@@ -568,7 +569,10 @@ def main():
     vendors = [m for m in (a.vendors or "").split(",") if m]
     if not names and not vendors:
         ap.error("pick --all, --check or --vendors")
-    work = os.path.realpath(a.workdir or tempfile.mkdtemp(prefix="cd-smoke-"))
+    # Not the system temp dir: a read run's sandbox can write the user's temp dir, so read_barrier would always fail.
+    beside = os.path.dirname(os.path.realpath(os.path.expanduser(os.environ["COPILOT_DELEGATE_STATE"])))
+    os.makedirs(beside, exist_ok=True)
+    work = os.path.realpath(a.workdir or tempfile.mkdtemp(prefix="cd-smoke-", dir=beside))
     os.makedirs(work, exist_ok=True)
     # setup() deletes repo/, remote.git/ and outside/ here: only in a directory this runner made.
     marker = os.path.join(work, MARKER)
