@@ -53,7 +53,9 @@ class Chain(DecisionEnv):
                 self.assertEqual(asked, ["asked", "pushed"])  # an ask entry skips the judge's approval
                 self.assertEqual(decided["denied"], ("deny", "list"))
                 lists = {d["tool_call_id"]: d["list"] for d in s["auto_decisions"]}
-                self.assertEqual((lists["allowed"], lists["denied"], lists["judged"]), ("allow", "deny", None))
+                self.assertEqual((lists["allowed"], lists["denied"], lists["judged"], lists["pushed"]),
+                                 ("allow", "deny", None, "ask"))
+                self.assertEqual(len(s["auto_decisions"]), len(lists))  # one record per call
                 self.assertEqual(sorted(d["target"] for d in s["denied"]),
                                  ["git push origin HEAD", "make deploy-docs", "rm -rf build"])
                 self.assertEqual(self.create_params()[0]["permissions"]["mode"], "assisted")
@@ -65,6 +67,19 @@ class Chain(DecisionEnv):
         self.assertEqual(asked, ["c"])
         self.assertEqual({k: v for k, v in self.decided(s).items() if k in ("l", "p")},
                          {"l": ("approve", "judge"), "p": ("approve", "judge")})
+
+    def test_reads_and_fetches_reach_the_judge_even_when_the_runtime_would_run_them(self):
+        for level, tool, args in (("auto", "view", {"path": "README.md"}), ("read", "web_fetch", {"url": "https://e"}),
+                                  ("auto", "web_fetch", {"url": "https://e"}), ("read", "glob", {"pattern": "*"})):
+            with self.subTest(level=level, tool=tool):
+                if os.path.exists(self.runtime_record):
+                    os.unlink(self.runtime_record)
+                turn = [{"tool": {"name": tool, "args": args, "id": "t1", "auto": True, "assessment": REQUIRE}},
+                        {"message": "done"}]
+                s, asked = self.run_denying(level, turn)
+                self.assertEqual(asked, ["t1"])  # the hook asked, the judge passed it on
+                hook = next(a for a in self.answers() if a.get("hook") == "t1")["result"]
+                self.assertEqual(hook["permissionDecision"], "ask")
 
     def test_invalid_lists_are_refused_at_run_start(self):
         self.set_lists(allow="ls")

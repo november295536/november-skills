@@ -13,7 +13,6 @@ import time
 LEVELS = ("read", "auto")
 READ_TOOLS = ("view", "grep", "rg", "glob", "web_fetch", "web_search")
 PATH_TOOLS = ("view", "grep", "rg", "glob")
-WEB_TOOLS = ("web_fetch", "web_search")
 WRITE_TOOLS = ("create", "edit", "apply_patch")
 SHELL_TOOLS = ("bash", "write_bash", "read_bash", "stop_bash", "list_bash")
 SHELL_SIDE_TOOLS = ("read_bash", "stop_bash", "list_bash")
@@ -52,9 +51,8 @@ def entry_pattern(entry):
 
 
 def check_permissions(value):
-    """The `permissions` setting as {deny, ask, allow} lists of strings; ValueError says what is wrong."""
-    if value is None:
-        return {k: [] for k in LISTS}
+    """The `permissions` setting as {deny, ask, allow} lists of strings; ValueError says what is wrong. Pass {} when
+    the setting is absent: an explicit null is an error."""
     if not isinstance(value, dict):
         raise ValueError("`permissions` must be an object with deny, ask and allow lists")
     unknown = sorted(set(value) - set(LISTS))
@@ -69,9 +67,15 @@ def check_permissions(value):
             if not isinstance(e, str) or not e.strip():
                 raise ValueError(f"`permissions.{name}` has an entry that is not a non-empty string: {e!r}")
             try:
+                words = shlex.split(e)
                 entry_pattern(e)
             except ValueError:
                 raise ValueError(f"`permissions.{name}` entry {e!r} does not split into shell words") from None
+            # lines are split before matching, so an entry spanning two commands could never match
+            split = split_line(e)
+            if "\\\n" in e or split is None or split[0] != [words]:
+                raise ValueError(f"`permissions.{name}` entry {e!r} must be one command, with no &&, ||, ;, |, & "
+                                 "or line break")
         out[name] = list(entries)
     return out
 
@@ -543,7 +547,7 @@ class Policy:
         self.level, self.home = level, home
         self.cwd = os.path.realpath(cwd)
         self.lists = {name: [(e, entry_pattern(e)) for e in entries]
-                      for name, entries in check_permissions(permissions).items()}
+                      for name, entries in check_permissions({} if permissions is None else permissions).items()}
         self.subagents, self.ask = subagents, ask
         self.sandbox = level == "read"
         # Off when the runtime refused permission mode assisted: what the lists leave then goes to the caller.
@@ -554,6 +558,7 @@ class Policy:
         self.clock = clock
         self.lock = threading.Lock()
         self.decisions, self.denied, self.warnings = [], [], []
+        self.recorded = {}   # tool_call_id → its record in decisions
         self.verdicts = {}   # (tool_call_id, class, target) → Decision
         self.asking = {}     # (tool_call_id, class, target) → future of the caller's Decision, while it is pending
         self.hook_verdicts = {}
@@ -638,12 +643,10 @@ class Policy:
             return self._hook_out(self.decide_shell(_get(args, "command", default="")), tool, args, inp)
         if tool == "write_bash":
             return self._hook_out(self._write_bash(args), tool, args, inp)
-        if tool in PATH_TOOLS and lvl == "read":  # at auto the runtime asks for the reads it needs a decision on
-            return self._hook_out(_judge(f"{tool} read"), tool, args, inp)
-        if tool in PATH_TOOLS or tool in WRITE_TOOLS or tool in SHELL_SIDE_TOOLS or tool in WEB_TOOLS or \
-                tool in AGENT_TOOLS or tool == "ask_user":
-            return None
-        return {"permissionDecision": "ask", "permissionDecisionReason": f"{tool} needs a decision"}
+        if tool in SHELL_SIDE_TOOLS or tool in AGENT_TOOLS or tool == "ask_user":
+            return None  # plumbing: a running shell's output, subagents (whose own calls come here), questions
+        # everything else reaches the judge: the runtime's own defaults would run some reads and fetches unasked
+        return self._hook_out(_judge(f"{tool} needs a decision"), tool, args, inp)
 
     # -- the permission handler
 
@@ -817,14 +820,22 @@ class Policy:
         await self.approvals.wait(a)
         stage = "caller" if a.resolution == "caller" else ("stop" if a.resolution in ("stop", "interrupt")
                                                            else "timeout")
-        return Decision(a.verdict, a.reason, stage, d.judge)
+        return Decision(a.verdict, a.reason, stage, d.judge, d.list)
 
     def _record(self, d, *, tool, target, tool_call_id, agent_id):
         rec = {"tool_call_id": tool_call_id, "tool": tool, "target": target, "stage": d.stage, "list": d.list,
                "verdict": "deny" if d.verdict == "deny" else "approve", "reason": d.reason, "judge": d.judge,
                "agent_id": agent_id}
         with self.lock:
+            # one record per call, its final verdict: a later refusal (a sandbox bypass) replaces an approval
+            prev = self.recorded.get(tool_call_id) if tool_call_id else None
+            if prev is not None and prev["verdict"] == rec["verdict"]:
+                return
+            if prev is not None:
+                self.decisions.remove(prev)
             self.decisions.append(rec)
+            if tool_call_id:
+                self.recorded[tool_call_id] = rec
             if d.verdict == "deny":
                 self.denied.append({"tool_call_id": tool_call_id, "tool": tool, "target": target,
                                     "reason": d.reason})

@@ -39,7 +39,7 @@ class SdkIsolate(SdkConversationEnv):
         self.assertEqual((code, s["state"]), (0, "done"), s)
         work = os.path.join(s["run_dir"], "work")
         self.assertEqual(s["cwd"], os.path.join(work, "sub"))
-        roots = self.meta(s)["policy_roots"]  # the rest of the clone is read without the judge at auto
+        roots = self.meta(s)["policy_roots"]  # the whole clone: a read run drops PATH entries in it
         self.assertIn(work, roots)
         self.assertNotIn(r, roots)
         self.assertEqual(self.create_params()[0]["workingDirectory"], s["cwd"])

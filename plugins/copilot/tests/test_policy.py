@@ -161,16 +161,23 @@ class Precedence(unittest.TestCase):
 
 class Validation(unittest.TestCase):
     def test_valid(self):
-        self.assertEqual(P.check_permissions(None), {"deny": [], "ask": [], "allow": []})
+        self.assertEqual(P.check_permissions({}), {"deny": [], "ask": [], "allow": []})
+        self.assertEqual(P.check_permissions({"deny": ["grep ';'", "ls 2>&1"]})["deny"], ["grep ';'", "ls 2>&1"])
+        self.assertEqual(pol(permissions=None).lists, {"deny": [], "ask": [], "allow": []})
         self.assertEqual(P.check_permissions({"ask": ["git push"]}), {"deny": [], "ask": ["git push"], "allow": []})
         self.assertEqual(P.check_permissions(LISTS), LISTS)
 
     def test_invalid(self):
-        for value, text in (([], "must be an object"), ("x", "must be an object"),
+        for value, text in ((None, "must be an object"), ([], "must be an object"), ("x", "must be an object"),
                             ({"allows": []}, "unknown key 'allows'"), ({"deny": "rm"}, "`permissions.deny` must be"),
                             ({"ask": [1]}, "not a non-empty string: 1"), ({"allow": [""]}, "non-empty string"),
                             ({"allow": ["  "]}, "non-empty string"), ({"allow": [None]}, "non-empty string"),
-                            ({"deny": ["git 'push"]}, "does not split")):
+                            ({"deny": ["git 'push"]}, "does not split"),
+                            ({"ask": ["git push && gh pr merge"]}, "must be one command"),
+                            ({"deny": ["rm -rf /;"]}, "must be one command"), ({"deny": ["a | b"]}, "one command"),
+                            ({"deny": ["a & b"]}, "one command"), ({"deny": ["sleep 1 &"]}, "one command"),
+                            ({"deny": ["a || b"]}, "one command"), ({"deny": ["a\nb"]}, "one command"),
+                            ({"allow": ["git \\\nstatus"]}, "one command")):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError) as e:
                     P.check_permissions(value)
@@ -206,17 +213,17 @@ class HookTable(unittest.TestCase):
         self.assertEqual(verdict_of(hook(pol("read"), "fetch_copilot_cli_documentation")), "deny")
         self.assertIsNone(hook(pol("read"), "read_bash", {}))
 
-    def test_path_tools_go_to_the_judge_at_read(self):
-        for tool in P.PATH_TOOLS:
-            with self.subTest(tool=tool):
-                self.assertEqual(verdict_of(hook(pol("read"), tool, {"path": "a.txt"})), "ask")
-                self.assertIsNone(hook(pol("auto"), tool, {"path": T.outside}))
+    def test_path_and_web_tools_go_to_the_judge(self):
+        for level in P.LEVELS:
+            for tool in (*P.PATH_TOOLS, "web_fetch", "web_search"):
+                with self.subTest(level=level, tool=tool):
+                    self.assertEqual(verdict_of(hook(pol(level), tool, {"path": "a.txt", "url": "https://e"})), "ask")
 
     def test_write_tools(self):
         for tool in P.WRITE_TOOLS:
             with self.subTest(tool=tool):
                 self.assertEqual(verdict_of(hook(pol("read"), tool, {"path": "x"})), "deny")
-                self.assertIsNone(hook(pol("auto"), tool, {"path": "x"}))
+                self.assertEqual(verdict_of(hook(pol("auto"), tool, {"path": "x"})), "ask")
 
     def test_bash_follows_the_lists(self):
         for level in P.LEVELS:
@@ -240,10 +247,10 @@ class HookTable(unittest.TestCase):
     def test_pass_through(self):
         for level in P.LEVELS:
             p = pol(level, ask=True)
-            for tool in ("read_bash", "stop_bash", "list_bash", "web_fetch", "web_search", "task", "read_agent",
-                         "write_agent", "list_agents", "ask_user"):
+            for tool in ("read_bash", "stop_bash", "list_bash", "task", "read_agent", "write_agent", "list_agents",
+                         "ask_user"):
                 with self.subTest(level=level, tool=tool):
-                    self.assertIsNone(hook(p, tool, {"url": "https://example.com"}))
+                    self.assertIsNone(hook(p, tool, {}))
 
     def test_anything_else_at_auto_asks(self):
         self.assertEqual(verdict_of(hook(pol("auto"), "fetch_copilot_cli_documentation")), "ask")
@@ -710,7 +717,19 @@ class DecisionLog(unittest.TestCase):
             p.approvals.resolve(pend["id"], "deny")
             return await task
         self.assertEqual(asyncio.run(run())["kind"], "reject")
-        self.assertEqual(p.decisions[-1]["stage"], "caller")
+        self.assertEqual((p.decisions[-1]["stage"], p.decisions[-1]["list"]), ("caller", "ask"))
+
+    def test_one_record_per_call(self):
+        recs = []
+        p = pol("read", permissions=LISTS, on_decision=recs.append)
+        self.assertIsNone(hook(p, "bash", {"command": "ls"}, toolCallId="t1"))
+        bypass = {"kind": "shell", "full_command_text": "ls", "tool_call_id": "t1", "request_sandbox_bypass": True}
+        self.assertEqual(perm(p, bypass), "reject")
+        self.assertEqual([(r["stage"], r["verdict"]) for r in p.decisions], [("fixed", "deny")])
+        # a second approval of the same call (its shell, then a read) adds nothing
+        self.assertIsNone(hook(p, "bash", {"command": "git status"}, toolCallId="t2"))
+        perm(p, {"kind": "read", "path": "a.txt", "tool_call_id": "t2"}, JUDGE_OK)
+        self.assertEqual([(r["tool_call_id"], r["stage"]) for r in p.decisions], [("t1", "fixed"), ("t2", "list")])
 
 
 class LevelTools(unittest.TestCase):
@@ -770,7 +789,7 @@ class VendorToolShapes(unittest.TestCase):
         # GPT's apply_patch sends the patch as raw text, not JSON. It must not trip the hook's fail-closed path; its
         # files are the target.
         patch = "*** Begin Patch\n*** Add File: new.py\n+x\n*** End Patch\n"
-        self.assertIsNone(hook(pol("auto"), "apply_patch", patch))
+        self.assertEqual(verdict_of(hook(pol("auto"), "apply_patch", patch)), "ask")
         self.assertEqual(hook(pol("read"), "apply_patch", patch)["permissionDecisionReason"],
                          "apply_patch is not offered at the read level")
         cls, target, _ = pol("auto")._classify({"kind": "hook", "tool_name": "apply_patch", "tool_args": patch})

@@ -977,6 +977,19 @@ class Config(Env):
         self.assertIsNone(out["permissions"])
         self.assertTrue(any(p.startswith(f"{cd.config_path()}: `permissions.allow`") for p in out["problems"]), out)
 
+    def test_invalid_permissions_fail_before_engine_setup(self):
+        # no engine is installed here: a check after setup would answer "setup needed" instead
+        for value in (None, [], {"ask": ["git push && gh pr merge"]}):
+            with self.subTest(value=value):
+                cfg = cd.read_config()
+                cfg["permissions"] = value
+                cd.write_json_atomic(cd.config_path(), cfg)
+                for argv in (["run", "--model", "m1", "--prompt-file", "-"], ["resume", "20990101-000000-abcdef"]):
+                    code, out = self.cli(*argv)
+                    self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), (argv, out))
+                    self.assertTrue(out["error"].startswith(f"{cd.config_path()}: `permissions"), out)
+                self.assertTrue(any("`permissions" in p for p in self.doctor()["problems"]))
+
     def test_invalid_config(self):
         with open(cd.config_path(), "w") as f:
             f.write("{")

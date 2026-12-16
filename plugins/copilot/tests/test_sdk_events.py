@@ -293,6 +293,14 @@ class SummaryRows(unittest.TestCase):
         self.assertEqual(a["denied"], [one, one, dict(one, reason="runtime words")])
         self.assertEqual(len(a["auto_decisions"]), 2)
 
+    def test_one_decision_per_call_its_last(self):
+        rec = lambda cid, stage, verdict: se.own_record(se.DECISION, {  # noqa: E731
+            "tool": "bash", "target": "ls", "stage": stage, "list": "allow" if stage == "list" else None,
+            "verdict": verdict, "reason": "r", "tool_call_id": cid}, now=0)
+        a = se.analyse_sdk([rec("c1", "list", "approve"), rec("c2", "judge", "approve"), rec("c1", "fixed", "deny")])
+        self.assertEqual([(d["tool_call_id"], d["stage"], d["verdict"]) for d in a["auto_decisions"]],
+                         [("c2", "judge", "approve"), ("c1", "fixed", "deny")])
+
     def test_subagent_idle_abort_and_error_do_not_change_the_run(self):
         evs = events("runtime_crash")
         evs += [{"type": "session.idle", "agentId": "sub", "data": {}},

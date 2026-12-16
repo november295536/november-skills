@@ -250,6 +250,24 @@ class RuntimeEnv(SdkEnv):
                     path = json.load(f)["PATH"].split(os.pathsep)
                 self.assertEqual(path, [os.path.join(cd.engine_setup.PLUGIN, "bin"), "/usr/bin", *kept, "/bin"])
 
+    def test_path_at_read_is_filtered_by_every_run_root(self):
+        # an --isolate run in a subdirectory: the clone root, not only the cwd, and the session state are roots
+        repo = self.repo()  # with a sub/ directory
+        real, seen = cd.build_runtime_env, []
+
+        def spy(home, tmpdir, run_id=None, roots=(), **kw):
+            seen.append(list(roots))
+            return real(home, tmpdir, run_id, roots, **kw)
+        for level in ("read", "auto"):
+            with self.subTest(level=level), mock.patch.object(cd, "build_runtime_env", spy):
+                run_dir = self.prepare_here("--tools", level, "--isolate", cwd=os.path.join(repo, "sub"))
+                meta = cd.read_json(os.path.join(run_dir, "run.json"))
+                want = [meta["copilot_cwd"], *meta["policy_roots"]] if level == "read" else []
+                self.assertEqual(seen[-1], want)
+                if level == "read":
+                    self.assertIn(os.path.join(run_dir, "work"), want)
+                    self.assertTrue(any("session-state" in r for r in want))
+
     def test_without_an_account_the_tokens_are_inherited(self):
         cd.write_json_atomic(cd.config_path(), {})
         env = self.models_env()

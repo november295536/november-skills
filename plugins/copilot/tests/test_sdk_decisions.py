@@ -422,8 +422,10 @@ class Approvals(DecisionEnv):
         self.finish(rid)
         self.assertEqual(self.outcomes(), {"t1": "ran", "t2": "denied"})
 
-    def test_a_write_request_shows_its_diff(self):  # AC-C12
-        typed = {"kind": "write", "fileName": "new.txt", "diff": "+hello\n" * 1000, "intention": "Create new.txt",
+    def test_a_write_call_shows_its_content(self):
+        # The hook asks for every write, so the caller sees the tool's arguments; the typed write request that
+        # follows reuses the verdict.
+        typed = {"kind": "write", "fileName": "new.txt", "diff": "+hello\n", "intention": "Create new.txt",
                  "canOfferSessionApproval": False}
         out = self.start("--tools", "auto", decision=60,
                          turn=[{"tool": {"name": "create", "args": {"path": "new.txt", "file_text": "hello"},
@@ -431,12 +433,13 @@ class Approvals(DecisionEnv):
         rid = out["run_id"]
         st = self.until_pending(rid, ["a1"])
         a = st["approvals"][0]
-        self.assertEqual((a["tool"], a["target"], a["detail"]["intention"]),
-                         ("write", os.path.join(os.path.realpath(self.tmp), "new.txt"), "Create new.txt"))
-        self.assertEqual(a["detail"]["diff"], typed["diff"][:4096])
-        self.assertEqual(a["judge"], None)  # no assessment: the caller decides (R4-04)
+        self.assertEqual((a["tool"], a["target"], a["detail"]["tool_args"]),
+                         ("create", os.path.join(os.path.realpath(self.tmp), "new.txt"),
+                          {"path": "new.txt", "file_text": "hello"}))
+        self.assertEqual(a["judge"], None)  # no assessment: the caller decides
         self.cli("deny", rid, "--id", "a1")
         self.finish(rid)
+        self.assertEqual(self.outcomes(), {"t1": "denied"})
 
 
 class QuestionAndApproval(DecisionEnv):

@@ -858,9 +858,10 @@ def read_brief(args):
 
 
 def cmd_run(args):
+    permissions = permissions_setting()  # a bad config fails before any other work
     opts = resolve_options(args)
     brief = read_brief(args)  # before any lock: stdin may be slow
-    sdk = sdk_engine_for_run()
+    sdk = sdk_engine_for_run(permissions)
     if isinstance(sdk, int):
         return sdk
     if opts["tools"] == "read":
@@ -880,6 +881,7 @@ def effective_read_paths(home=None):
 def cmd_resume(args):
     """A new run that continues a run's conversation with that run's options; only the timeout, the brief and a
     narrower level may differ."""
+    permissions = permissions_setting()
     if args.timeout is not None and args.timeout <= 0:
         raise UsageError("--timeout must be positive")
     brief = None if args.prompt_file is None else read_brief(args)  # before the lock: stdin may be slow
@@ -895,7 +897,7 @@ def cmd_resume(args):
         if args.timeout is not None:
             opts["timeout"] = args.timeout
         # Only once the record is known to be resumable: this may start the engine's setup.
-        sdk = sdk_engine_for_run()
+        sdk = sdk_engine_for_run(permissions)
         if isinstance(sdk, int):
             return sdk
         if opts["tools"] == "read":
@@ -905,8 +907,9 @@ def cmd_resume(args):
         os.close(held)
 
 
-def sdk_engine_for_run():
-    """The SDK engine's {eng, info, account}, or the exit code after printing that setup is needed."""
+def sdk_engine_for_run(permissions):
+    """The SDK engine's {eng, info, account, subagents, permissions}, or the exit code after printing that setup is
+    needed."""
     eng = engine_setup.current()
     try:
         info = engine_setup.require_engine(eng)
@@ -914,7 +917,7 @@ def sdk_engine_for_run():
         emit(e.args[0])
         return EXIT_INTERNAL
     return {"eng": eng, "info": info, "account": expected_account(), "subagents": subagents_setting(),
-            "permissions": permissions_setting()}
+            "permissions": permissions}
 
 
 def start_run(opts, brief, sdk, resume=None, held=None):
@@ -1064,8 +1067,9 @@ def prepare_run(opts, brief, run_id, run_dir, created, sdk, resume=None):
             readonly=[state_path, gitconfig, os.path.join(engine_setup.PLUGIN, "bin"), *([shell] if shell else []),
                       *read_paths, *grants],
             readwrite=[tmpdir])
+    policy_roots = [*add_dirs, tmpdir, state_path, *([snapshot_root] if isolate_source else [])]
     # at auto the project's own tools (.venv/bin, node_modules/.bin) stay on PATH
-    env = build_runtime_env(home, tmpdir, run_id, roots if level == "read" else (), git=gitconfig,
+    env = build_runtime_env(home, tmpdir, run_id, [cwd, *policy_roots] if level == "read" else (), git=gitconfig,
                             account=sdk["account"], shell=shell)
     env_file = os.path.join(run_dir, RUNTIME_ENV)
     fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1083,7 +1087,7 @@ def prepare_run(opts, brief, run_id, run_dir, created, sdk, resume=None):
             "account": sdk["account"], "subagents": sdk["subagents"], "permissions": sdk["permissions"],
             "runtime": runtime,
             "pin": {k: pin[k] for k in ("sdk", "cli", "protocol")},
-            "policy_roots": [*add_dirs, tmpdir, state_path, *([snapshot_root] if isolate_source else [])],
+            "policy_roots": policy_roots,
             "sandbox": sandbox, "sandbox_read_paths": read_paths, "sandbox_git_grants": grants,
             "concurrent_writers": writers, "warnings": warnings, "session_uuid": sid, "resumed": resumed,
             "resumed_from": resume["run_id"] if resume else None,
@@ -1987,7 +1991,7 @@ def subagents_setting():
 def permissions_setting():
     """The `permissions` setting: the user's deny, ask and allow lists (all empty by default)."""
     try:
-        return policy.check_permissions(read_config().get("permissions"))
+        return policy.check_permissions(read_config().get("permissions", {}))
     except ValueError as e:
         raise UsageError(f"{config_path()}: {e}") from None
 
@@ -2057,16 +2061,16 @@ def cmd_doctor(args):
     problems, warnings = [], []
     out = {"ok": False, "python": {"executable": sys.executable, "version": platform.python_version()},
            "plugin_version": plugin_version()}
+    try:  # before the engine check, which may start its setup
+        out["permissions"] = permissions_setting()
+    except UsageError as e:
+        out["permissions"] = None
+        problems.append(str(e))
     eng, versions, current_eng, usable = doctor_engine(problems)
     out["engine"] = eng
     out["sdk"], out["cli"] = versions or ({"pinned": None, "installed": None}, {"pinned": None, "path": None})
     account = expected_account()
     out["account"] = {"expected": account, "in_use": None}
-    try:
-        out["permissions"] = permissions_setting()
-    except UsageError as e:
-        out["permissions"] = None
-        problems.append(str(e))
     # Without an account the runtime inherits them and authenticates with one.
     out["env"] = {"refused_present": [v for v in TOKEN_VARS if v in os.environ] if account else []}
     try:
@@ -2289,7 +2293,7 @@ def sdk_request(run_dir, meta):
             "subagents": meta.get("subagents", True), "permissions": meta.get("permissions"),
             "add_dirs": meta["add_dirs"],
             "disabled_servers": BUILTIN_MCP_SERVERS,
-            "sandbox": meta["sandbox"], "roots": meta["policy_roots"], "deadline": meta["created"] + o["timeout"],
+            "sandbox": meta["sandbox"], "deadline": meta["created"] + o["timeout"],
             "prompt": meta["prompt"], "gate_timeout": sdk_call_timeout(), "resume": bool(meta.get("resumed")),
             "followup_prompt": FOLLOWUP_PROMPT, "followup_min": followup_min_seconds(), "ask": ASK,
             "ask_timeout": decision_timeout(), "approval_timeout": decision_timeout(), "schema": o.get("schema")}

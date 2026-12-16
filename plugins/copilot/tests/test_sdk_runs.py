@@ -198,7 +198,7 @@ class SdkRuns(SdkRunEnv):
             self.assertIn(e, recorded)
 
     def test_read_paths_and_git_grants_widen_only_the_sandbox(self):
-        # C12: a linked worktree's git dir, ~/.aws and an --add-dir reach readonlyPaths, never the rule roots.
+        # A linked worktree's git dir, ~/.aws and an --add-dir reach readonlyPaths; the first two are not run roots.
         repo = self.repo()
         wt = os.path.join(self.tmp, "wt")
         subprocess.run(["git", "-C", repo, "worktree", "add", "-q", wt], check=True, capture_output=True)
@@ -449,7 +449,7 @@ class Decisions(SdkRunEnv):
                "expected": dict(ACCOUNT), "pin": {k: PIN[k] for k in ("sdk", "cli", "protocol")},
                "events": os.path.join(call, "events.jsonl"), "progress": None, "session_id": str(uuid.uuid4()),
                "level": "read", "model": "m1", "effort": None, "subagents": False, "add_dirs": [],
-               "disabled_servers": [], "sandbox": None, "roots": [tmpdir],
+               "disabled_servers": [], "sandbox": None,
                "deadline": time.time() + 120, "prompt": "Do the task.", "gate_timeout": 10}
         start = time.monotonic()
         proc = subprocess.run([sdk_python(), "-I", os.path.join(HERE, "sdk_probe.py"), LIB, "supervise_hook"],
