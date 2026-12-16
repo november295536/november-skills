@@ -1,6 +1,6 @@
 ---
 name: delegate
-description: Hand a task to a GitHub Copilot model (GPT, Gemini, Grok, Claude) for a second opinion, a multi-vendor review or delegated implementation. The copilot:delegate agent runs and supervises it and returns a verified report; you can send it follow-ups.
+description: Hand a task to a GitHub Copilot model (GPT, Gemini, Grok, Claude) for a second opinion, a multi-vendor review or delegated implementation. The copilot:delegate agent runs it and returns a report; you can send it follow-ups.
 ---
 
 # delegate — run a task on a Copilot model
@@ -14,34 +14,27 @@ in the prompt.
 ```
 Agent({
   subagent_type: "copilot:delegate",
-  description: "Two-model review of the branch",
-  prompt: "Goal: review `git diff main...` in /repo for correctness bugs. Deliverable: one merged list, most severe
-           first, file:line + fix. Models: gpt-6.2-astra and gemini-4-neon. Level: read. Outward actions: none."
+  description: "Copilot review",
+  prompt: "<the task>. cwd: /repo. Level: read. Outward actions: none."
 })
 ```
 
-## Writing the request
+## What the agent takes from the request
 
-The agent sees only your prompt. State:
+- **cwd**: where it works (default: the current directory).
+- **Level**: `read` (sandboxed, changes no files) or `auto` (can edit, build and test). Without one, the agent picks.
+- **Models**: without them, the agent picks from the user's models.md.
+- **Outward actions**: each action outside this machine that the task covers (push, PR or comment, publish, deploy,
+  cloud changes, messages to others), with its target. Everything else is denied, and the report lists each denial.
 
-- **Goal** and **inputs**: paths, diff range, files to read, and the shape of the result you want.
-- **cwd**: the directory to work in (default: the current one).
-- **Level**, if you care: `read` (sandboxed, changes no files) or `auto` (can edit, build and test).
-- **Models**, if you care; otherwise the agent picks from the user's models.md.
-- **Outward actions**: each action outside this machine the task covers (push, PR or comment, publish, deploy,
-  cloud changes, messages to others), with its target. Everything else is denied; the report lists each denial.
-
-On an ambiguous request the agent takes the reasonable reading and states it; it never asks back. One agent per
-request; a multi-vendor review is one request, unrelated tasks get one agent each.
-
-A review takes 5–60 minutes, depending on the model. Wait for the agent's report; don't spawn a second agent for the
-same request.
+On an ambiguous request the agent takes the reasonable reading and states it; it never asks back. One agent can run
+several models for one request.
 
 ## The report
 
 ```
 status: done | partial | failed
-runs: <run_id> <model> <state> <premium_requests>        (every run; a follow-up can reopen it)
+runs: <run_id> <model> <state> <premium_requests>        (every run, so the main session can reopen it)
 result: <the answer or its summary; patch: diff_file + apply_cmd, or undo_cmd; or "no patch">
 details: <each run's summary.json path>
 denied: <run_id: tool: target: reason> (each); answers: <question → answer> (each)
@@ -52,16 +45,14 @@ notes: <assumptions, what is missing for partial or failed>
   point them to the README's Troubleshooting section. Don't spawn the agent again.
 - `partial`: the report says what is missing; send a follow-up to the same agent to finish it.
 
-An implementation works in your tree and gives `undo_cmd`. When your tree has uncommitted changes, it works in a
-clone and returns a patch (`diff_file`, `apply_cmd`). To apply it, send the agent "apply the patch" (it runs
-`apply_cmd` and returns the undo command), or run `apply_cmd` yourself. Run `undo_cmd`, or `apply_cmd` with
-`apply -R`, to reverse it. Several patches from follow-ups apply in the order given. Weigh the result as a second
-opinion before acting on it.
+An implementation in your tree gives `undo_cmd`; one in a clone returns a patch (`diff_file`, `apply_cmd`). To apply
+it, send the agent "apply the patch", or run `apply_cmd` yourself. `undo_cmd`, or `apply_cmd` with `apply -R`,
+reverses it. Several patches from follow-ups apply in the order given.
 
 ## Follow-ups
 
-Continue the same agent with `SendMessage({to: <agent id>, message: "..."})`: "dig deeper on #3", "also check X",
-"apply the patch". Use the agent id the spawn returned; don't spawn it with
+Continue the same agent with `SendMessage({to: <agent id>, message: "..."})`; "apply the patch" makes it run
+`apply_cmd`. Use the agent id the spawn returned; don't spawn it with
 `name:`.
 
 ## Permissions

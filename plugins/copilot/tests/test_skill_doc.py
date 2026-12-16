@@ -26,6 +26,11 @@ MODELS = os.path.join(PLUGIN, "skills", "delegate", "models.example.md")
 README = os.path.join(PLUGIN, "..", "..", "README.md")
 
 
+# What a summary's failure_reason can be: sdk_events.decide_state_sdk, its GATE_REASONS, and launch_failed.
+FAILURE_REASONS = ("timeout", "aborted", "no_answer", "copilot_error", "content_filtered", "schema_mismatch",
+                   "launch_failed", "supervisor_lost") + sdk_events.GATE_REASONS
+
+
 def text(path=SKILL):
     with open(path, encoding="utf-8") as f:
         return f.read()
@@ -97,12 +102,22 @@ class SkillDoc(unittest.TestCase):
                        "same ID", "tool calls: 41 allowed, 3 denied"):
             self.assertIn(needle, doc)
 
+    def test_every_failure_reason_has_a_row(self):
+        table = text().split("| failure_reason |", 1)[1].split("\n\n", 1)[0]
+        rows = set(re.findall(r"^\| `([a-z_]+)` \|", table, re.M))
+        self.assertEqual(rows, set(FAILURE_REASONS))
+        lib = os.path.join(PLUGIN, "lib")
+        source = "".join(open(os.path.join(lib, f), encoding="utf-8").read()
+                         for f in os.listdir(lib) if f.endswith(".py"))
+        for reason in FAILURE_REASONS:
+            self.assertIn(f'"{reason}"', source)
+
     def test_model_picks_are_a_separate_file(self):
         doc = text()
         self.assertNotIn("| Task |", doc)
         self.assertIn("~/.config/copilot-delegate/models.md", doc)
         self.assertIn("${CLAUDE_PLUGIN_ROOT}/skills/delegate/models.example.md", doc)
-        self.assertIn("Verify Gemini's line numbers and quotes", doc)
+        self.assertNotIn("Verify Gemini", doc)  # how to verify is the reader's own judgement
         with open(MODELS, encoding="utf-8") as f:
             picks = f.read()
         self.assertIn("`gpt-6.2-astra`", picks)
@@ -240,7 +255,7 @@ class AgentDoc(unittest.TestCase):
         for need in ("denied", "deadline", "runs", "kind", "undo_cmd", "apply_cmd"):
             self.assertIn(need, keys)  # the fixtures reach what the agent reads
         self.assertLessEqual({"no_answer", "invalid_request", "timeout", "done", "setup", "usage"}, values)
-        known = keys | values | set(cd.ACTIVE) | set(sdk_events.GATE_REASONS) | {"copilot_error"} | \
+        known = keys | values | set(cd.ACTIVE) | set(FAILURE_REASONS) | \
             set(policy.LEVELS) | set(policy.LISTS) | set(subparsers())
         words = [sp for sp in spans(body) if re.fullmatch(r"[a-z]+(_[a-z]+)*", sp)]
         pairs = [sp.split(": ") for sp in spans(body) if re.fullmatch(r"[a-z_]+: [a-z_]+", sp)]
