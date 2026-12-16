@@ -918,7 +918,7 @@ class Control:
         try:
             await asyncio.wait_for(self.session.abort(), ABORT_TIMEOUT)
         except asyncio.TimeoutError:
-            self.state["warnings"].append(f"session.abort did not answer within {ABORT_TIMEOUT:g} s")
+            raise RuntimeError(f"session.abort did not answer within {ABORT_TIMEOUT:g} s") from None
         self.drop_queue()  # only now: a failed abort leaves the run, and its queue, as they were
         if busy:
             # The aborted turn's idle, before the continuation's message: so the run-end rule never takes that

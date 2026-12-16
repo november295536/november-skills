@@ -144,6 +144,20 @@ class SdkControl(SdkRunEnv):
         self.assertEqual((code, s["state"], s["interrupted"], self.answer(s)), (0, "done", False, "queued answer"), s)
         self.assertEqual([c.get("dropped") for c in s["control"] if c["type"] == "send"], [False])
 
+    def test_an_abort_that_never_answers_fails_the_interrupt_and_keeps_the_queue(self):
+        self.save_scenario(hang="session.abort", turns=[[{"until": self.gate("g1")}, {"message": "the answer"}],
+                                                        [{"message": "queued answer"}]])
+        rid, rdir = self.start()
+        self.turn_started(rdir)
+        self.assertEqual(self.send(rid, "Then this.")[0], 0)
+        code, r = self.send(rid, "Do this instead.", "--now")
+        self.assertEqual((code, r["accepted"], r["kind"]), (1, False, "internal"), r)
+        self.assertIn("session.abort did not answer", r["error"])
+        self.open_gate("g1")
+        code, s = self.finish(rid)
+        self.assertEqual((code, s["state"], s["interrupted"], self.answer(s)), (0, "done", False, "queued answer"), s)
+        self.assertEqual([c.get("dropped") for c in s["control"] if c["type"] == "send"], [False])
+
     def test_a_continuation_that_fails_before_its_idle(self):
         error = {"event": {"type": "session.error", "data": {"errorType": "model", "message": "model failed"}}}
         self.save_scenario(turns=[[{"wait": 60}], [error, {"exit": 3}]])
