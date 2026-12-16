@@ -156,6 +156,12 @@ class Commands(SdkEnv):
                 self.assertEqual(w.call_args[0][1], seconds)
         self.assertLess(cd.WAIT_SECONDS, 600)
 
+    def test_the_message_may_follow_the_options(self):
+        for argv in (["send", "r1", "--now", "Go on."], ["send", "--now", "r1", "Go on."],
+                     ["send", "r1", "Go on.", "--now"]):
+            args = cd.parse_args(argv)
+            self.assertEqual((args.run, args.message, args.now), ("r1", "Go on.", True), argv)
+
     def test_usage_errors_exit_3(self):
         code, out = self.run_and_wait()
         self.assertEqual(code, 0, out)
@@ -166,6 +172,7 @@ class Commands(SdkEnv):
                      ["send", rid],
                      ["send", rid, " \n"],
                      ["send", rid, "Go on.", "--prompt-file", self.brief()],
+                     ["send", rid, "--now", "Go on.", "And more."],
                      ["send", rid, "--prompt-file", self.brief(" \n")],
                      ["send", rid, "--now", "--prompt-file", self.brief("")],
                      ["send", rid, "--prompt-file", self.brief(), "--mode", "enqueue"],

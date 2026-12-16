@@ -2403,6 +2403,19 @@ COMMANDS = {"run": cmd_run, "wait": cmd_wait, "status": cmd_status, "decide": cm
             "stop": cmd_stop, "models": cmd_models, "gc": cmd_gc, "doctor": cmd_doctor}
 
 
+def parse_args(argv):
+    parser = make_parser()
+    args, extra = parser.parse_known_args(argv)
+    # Before Python 3.12 an optional positional takes its empty match ahead of the options, so `send ID --now MSG`
+    # leaves MSG over.
+    if getattr(args, "command", None) == "send" and args.message is None and len(extra) == 1 \
+            and not extra[0].startswith("-"):
+        args.message, extra = extra[0], []
+    if extra:
+        parser.error("unrecognized arguments: " + " ".join(extra))
+    return args
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["_supervise"]:
@@ -2412,7 +2425,7 @@ def main(argv=None):
         supervise(argv[1], int(argv[2]))
         return EXIT_OK
     try:
-        args = make_parser().parse_args(argv)
+        args = parse_args(argv)
         if not args.command:
             raise UsageError("a command is required: " + ", ".join(COMMANDS))
         return COMMANDS[args.command](args)
