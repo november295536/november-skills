@@ -1,30 +1,30 @@
-"""Tool-call policy for the SDK engine (plan §4): shell parser, predicates, decision functions, the preToolUse hook,
-the permission handler and pending caller approvals. Stdlib only: never imports the SDK, so it is testable on the
-system Python and the engine's adapters translate SDK objects to and from the plain values used here."""
+"""Tool-call policy for the SDK engine: the user's permission lists, the preToolUse hook, the permission handler and
+pending caller decisions. Every call goes through one chain: the lists, then the runtime's judge, then the caller.
+Stdlib only: never imports the SDK, so it is testable on the system Python and the engine's adapters translate SDK
+objects to and from the plain values used here."""
 import asyncio
 import json
 import os
 import re
-import shutil
+import shlex
 import threading
 import time
 
-LEVELS = ("read", "auto", "all")
+LEVELS = ("read", "auto")
 READ_TOOLS = ("view", "grep", "rg", "glob", "web_fetch", "web_search")
 PATH_TOOLS = ("view", "grep", "rg", "glob")
-WEB_TOOLS = ("web_fetch", "web_search")
 WRITE_TOOLS = ("create", "edit", "apply_patch")
 SHELL_TOOLS = ("bash", "write_bash", "read_bash", "stop_bash", "list_bash")
 SHELL_SIDE_TOOLS = ("read_bash", "stop_bash", "list_bash")
 AGENT_TOOLS = ("task", "read_agent", "write_agent", "list_agents")
 PERMISSION_KINDS = ("shell", "write", "read", "url", "mcp", "memory", "custom-tool", "hook", "extension-management",
                     "extension-launch", "extension-env-access", "workflow")
+READ_KINDS = ("shell", "read", "url", "hook")  # the permission kinds a `read` run can need
 
+# The run's own control commands: a model must not decide its own pending calls.
 SELF_HEADS = ("copilot-delegate", "copilot_delegate.py", "copilot_delegate")
-SELF_VERBS = ("approve", "deny", "answer", "send", "interrupt", "stop")
-SELF_RULES = tuple(f"{h} {v}" for h in SELF_HEADS for v in SELF_VERBS)
+SELF_VERBS = ("decide", "send", "stop")
 
-DENY_FEEDBACK = "the command text matches deny rule {rule}; use the grep or view tools to search text"
 TIMEOUT_FEEDBACK = ("No approval from the caller within {n} s, so this call was denied. Do not retry it; continue "
                     "without it or explain in your final answer.")
 APPROVAL_MARGIN = 60  # an approval or a question never waits past the run deadline minus this
@@ -32,995 +32,146 @@ FALLBACK_ANSWER = ("No answer from the caller. Decide yourself, state the assump
                    "ask again.")
 MAX_QUESTIONS = 5  # after this many questions (or one timeout) later ones get FALLBACK_ANSWER at once
 
-# --- parser ---------------------------------------------------------------------------------------------------------
+# --- the user's permission lists -------------------------------------------------------------------------------------
 
-PLAIN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./:=,@%+^-")
-ALNUM = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
-SEPARATORS = (";", "&&", "||", "|", "&", "\n")
-REDIRECTIONS = ("<", ">", ">>", ">|", "<>", ">&", "<&", "&>", "<<<")
-# Longest first. Everything here that is neither a separator nor a recognised redirection is undecidable.
-OPERATORS = sorted(["&&", "||", ";;&", ";;", ";&", "|&", "&|", "&>>", "&>", ">>|", ">>", ">|", ">&", "<<<", "<<-",
-                    "<<", "<>", "<&", "<(", ">(", ";", "&", "|", "<", ">", "(", ")", "\n"], key=len, reverse=True)
-META = frozenset("|&;<>()\n")
-KEYWORDS = frozenset(["if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until", "do",
-                      "done", "in", "function", "coproc", "{", "}", "!", "[[", "]]", "eval", "source", "."])
-OPAQUE = frozenset(["time", "sh", "bash", "zsh", "dash", "env", "sudo", "nohup", "timeout", "nice", "command",
-                    "builtin", "exec", "stdbuf", "caffeinate", "arch", "xargs"])
-FIND_EXEC = frozenset(["-exec", "-execdir", "-ok", "-okdir"])
-CD_NAMES = frozenset(["cd", "pushd", "popd"])
-BASH_BUILTINS = frozenset(["cd", "pwd", "echo", "printf", "test", "[", "true", "type", "command"])
+LISTS = ("deny", "ask", "allow")
 
 
-class Undecidable(Exception):
-    pass
+def entry_pattern(entry):
+    """(leading words, prefix of the next word or None). A trailing `*` word matches any further words."""
+    words = shlex.split(entry)
+    if not words:
+        raise ValueError("no words")
+    last = words[-1]
+    if last == "*":
+        return words[:-1], None
+    if last.endswith("*"):
+        return words[:-1], last[:-1]
+    return words, None
 
 
-class Word:
-    """One shell word: `text` after quote removal and tilde expansion; `plain` per plan §4 item 5."""
-    __slots__ = ("text", "plain", "digits", "bare", "raw")
-
-    def __init__(self, text, plain, digits, bare, raw):
-        self.text, self.plain, self.digits, self.bare, self.raw = text, plain, digits, bare, raw
-
-    def __repr__(self):
-        return f"Word({self.text!r}{'' if self.plain else ', not plain'})"
-
-
-class Redir:
-    """`fd` is the explicit or default descriptor; `kind`: r, w, a, rw, both (&> and >&file), dup, close, here."""
-    __slots__ = ("fd", "op", "kind", "target", "word")
-
-    def __init__(self, fd, op, kind, target, word):
-        self.fd, self.op, self.kind, self.target, self.word = fd, op, kind, target, word
-
-    def __repr__(self):
-        return f"Redir({self.fd}{self.op}{self.target!r}, {self.kind})"
-
-
-class Segment:
-    def __init__(self, index):
-        self.index = index
-        self.words = []
-        self.redirs = []
-        self.sep = None        # separator after this segment
-        self.prev_sep = None   # separator before it (None for the first)
-        self.argv = []
-        self.name = ""
-        self.qualified = False
-        self.opaque = False
-        self.plain = True
-        self.sub = []          # subcommand words of a multi-word tool
-        self.args = []         # arguments after them (all of argv[1:] for other commands)
-        self.dirs = []         # git -C / terraform -chdir values, in order
-        self.base = None       # the shell's cwd for this segment, None when not known (after a break)
-        self.after_break = False
-        self.tracked_cd = False
-
-    @property
-    def inputs(self):
-        return [r.target for r in self.redirs if r.kind in ("r", "rw")]
-
-    @property
-    def outputs(self):
-        return [r.target for r in self.redirs if r.kind in ("w", "a", "rw", "both")]
-
-    @property
-    def norm(self):
-        """argv with skip-listed tool options removed: name, subcommand words, arguments."""
-        return [self.name, *self.sub, *self.args]
-
-    def __repr__(self):
-        return f"Segment({self.argv!r}, sep={self.sep!r}, redirs={self.redirs!r})"
+def check_permissions(value):
+    """The `permissions` setting as {deny, ask, allow} lists of strings; ValueError says what is wrong. Pass {} when
+    the setting is absent: an explicit null is an error."""
+    if not isinstance(value, dict):
+        raise ValueError("`permissions` must be an object with deny, ask and allow lists")
+    unknown = sorted(set(value) - set(LISTS))
+    if unknown:
+        raise ValueError(f"`permissions` has an unknown key {unknown[0]!r}; the keys are deny, ask and allow")
+    out = {}
+    for name in LISTS:
+        entries = value.get(name, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"`permissions.{name}` must be a list of strings")
+        for e in entries:
+            if not isinstance(e, str) or not e.strip():
+                raise ValueError(f"`permissions.{name}` has an entry that is not a non-empty string: {e!r}")
+            try:
+                words = shlex.split(e)
+                entry_pattern(e)
+            except ValueError:
+                raise ValueError(f"`permissions.{name}` entry {e!r} does not split into shell words") from None
+            # lines are split before matching, so an entry spanning two commands could never match
+            split = split_line(e)
+            if "\n" in e or split is None or split[0] != [words]:
+                raise ValueError(f"`permissions.{name}` entry {e!r} must be one command, with no &&, ||, ;, |, & "
+                                 "or line break")
+        out[name] = list(entries)
+    return out
 
 
-class Parse:
-    def __init__(self, text):
-        self.text = text
-        self.segments = []
-        self.undecidable = None
-        self.cd_untracked = False
-        self.tracked = False   # a tracked `cd P &&` prefix exists
-
-    @property
-    def decidable(self):
-        return self.undecidable is None
-
-
-def _make_word(parts, home):
-    raw = "".join(s if k == "u" else (f"'{s}'" if k == "s" else f'"{s}"') for k, s in parts)
-    text, plain = [], True
-    for idx, (kind, s) in enumerate(parts):
-        if any(ord(c) > 127 for c in s):
-            plain = False
-        if kind == "s":
-            text.append(s)
-        elif kind == "d":
-            if any(c in s for c in "$`!"):
-                plain = False
-            text.append(s)
-        else:
-            out = []
-            for j, c in enumerate(s):
-                if c == "~":
-                    if idx == 0 and j == 0 and ((len(s) == 1 and len(parts) == 1) or s[1:2] == "/"):
-                        out.append(home)
-                        continue
-                    prev = (("".join(text) + "".join(out))[-1:])
-                    if not prev or prev not in ALNUM:
-                        plain = False
-                elif c not in PLAIN_CHARS:
-                    plain = False
-                out.append(c)
-            text.append("".join(out))
-    bare = all(k == "u" for k, _ in parts)
-    digits = bare and len(parts) == 1 and parts[0][1].isdigit()
-    return Word("".join(text), plain, digits, bare, raw)
-
-
-def lex(command, home):
-    """Tokens: ("w", Word) and ("op", operator, adjacent-to-previous-word). Raises Undecidable."""
-    toks, parts, i, n = [], None, 0, len(command)
-
-    def end():
-        nonlocal parts
-        if parts is not None:
-            toks.append(("w", _make_word(parts, home)))
-            parts = None
-
+def split_line(text):
+    """(commands, each as its words; whether the line has a command substitution), or None when the line does not
+    split (an open quote, a trailing backslash). Splits on `&&`, `||`, `;`, `|`, `&` and newlines outside quotes."""
+    pieces, cur, quote, subst, i, n = [], [], None, False, 0, len(text)
     while i < n:
-        c = command[i]
-        if c in " \t":
-            end()
+        c, nxt = text[i], text[i + 1:i + 2]
+        if quote == "'":
+            cur.append(c)
+            quote = None if c == "'" else quote
             i += 1
             continue
-        if c in META:
-            adj = parts is not None
-            end()
-            op = next(o for o in OPERATORS if command.startswith(o, i))
-            toks.append(("op", op, adj))
-            i += len(op)
-            continue
-        if parts is None:
-            parts = []
         if c == "\\":
-            raise Undecidable("unquoted backslash")
-        if c == "'":
-            j = command.find("'", i + 1)
-            if j < 0:
-                raise Undecidable("unbalanced quote")
-            parts.append(("s", command[i + 1:j]))
-            i = j + 1
+            if nxt != "\n":  # a backslash-newline joins the lines
+                cur.append(text[i:i + 2])
+            i += 2
             continue
-        if c == '"':
-            j, buf = i + 1, []
-            while True:
-                if j >= n:
-                    raise Undecidable("unbalanced quote")
-                ch = command[j]
-                if ch == '"':
-                    break
-                if ch == "\\" and (j + 1 >= n or command[j + 1] in '$`"\\\n'):
-                    raise Undecidable("backslash escape inside double quotes")
-                buf.append(ch)
-                j += 1
-            parts.append(("d", "".join(buf)))
-            i = j + 1
+        if c == "`" or (c == "$" and nxt == "(") or (quote is None and c in "<>" and nxt == "("):
+            subst = True
+        if quote == '"':
+            cur.append(c)
+            quote = None if c == '"' else quote
+            i += 1
             continue
-        if parts and parts[-1][0] == "u":
-            parts[-1] = ("u", parts[-1][1] + c)
-        else:
-            parts.append(("u", c))
+        if c in "'\"":
+            quote = c
+        elif c in ";|&\n" and not (c in "|&" and cur and cur[-1] in "<>" and nxt != c) and \
+                not (c == "&" and nxt == ">"):  # `2>&1`, `>|` and `&>` are redirections
+            pieces.append("".join(cur))
+            cur = []
+            i += 2 if c in "&|" and nxt == c else 1
+            continue
+        cur.append(c)
         i += 1
-    end()
-    return toks
-
-
-# Multi-word tools: options allowed before or between the subcommand words (plan §4 item 7).
-_NPM_SKIP = {"--registry": "arg", "--cwd": "arg", "-w": "arg", "--workspace": "arg"}
-SKIP = {
-    "git": {"-C": "arg", "--no-pager": "flag", "-P": "flag"},
-    "gh": {"-R": "arg", "--repo": "arg"},
-    "aws": {"--profile": "arg", "--region": "arg", "--output": "arg", "--no-cli-pager": "flag", "--color": "arg",
-            "--query": "arg"},
-    "terraform": {"-chdir": "eq"},
-    "npm": _NPM_SKIP, "yarn": _NPM_SKIP, "pnpm": _NPM_SKIP,
-    "kubectl": {"-n": "arg", "--namespace": "arg", "--context": "arg"},
-}
-GH_TWO_WORDS = frozenset(["pr", "issue", "run", "release", "repo", "secret", "variable", "workflow", "auth", "gist",
-                          "label", "cache", "codespace", "extension", "gpg-key", "ssh-key", "org", "project",
-                          "ruleset", "attestation", "alias", "config", "search"])
-
-
-def _arity(name, sub):
-    first = sub[0] if sub else None
-    if name == "aws":
-        return 2
-    if name == "gh":
-        return 2 if first is None or first in GH_TWO_WORDS else 1
-    if name == "terraform":
-        return 2 if first in ("state", "workspace") else 1
-    if name == "yarn":
-        return 2 if first == "npm" else 1
-    if name == "kubectl":
-        return 2 if first in ("rollout", "config", "auth", "certificate") else 1
-    return 1
-
-
-def _skip_match(arg, skip):
-    """(option, value or None, takes the next word) for a skip-listed option, else None."""
-    for opt, kind in skip.items():
-        if kind == "flag" and arg == opt:
-            return opt, None, False
-        if kind == "arg":
-            if arg == opt:
-                return opt, None, True
-            if opt.startswith("--") and arg.startswith(opt + "="):
-                return opt, arg[len(opt) + 1:], False
-            if not opt.startswith("--") and len(opt) == 2 and arg.startswith(opt) and len(arg) > 2:
-                return opt, arg[2:], False
-        if kind == "eq" and arg.startswith(opt + "="):
-            return opt, arg[len(opt) + 1:], False
-    return None
-
-
-def _tool_head(seg):
-    """Splits a multi-word tool's argv into subcommand words and arguments; returns an undecidable reason or None."""
-    skip = SKIP[seg.name]
-    args, sub, i = seg.argv[1:], [], 0
-    while len(sub) < _arity(seg.name, sub) and i < len(args):
-        a = args[i]
-        if a.startswith("-") and a != "-":
-            m = _skip_match(a, skip)
-            if m is None:
-                return f"{seg.name} option {a} before its subcommand is not on the skip list"
-            opt, value, takes_next = m
-            if takes_next:
-                if i + 1 >= len(args):
-                    return f"{seg.name} option {a} without a value"
-                value = args[i + 1]
-            if opt in ("-C", "-chdir"):
-                seg.dirs.append(value)
-            i += 2 if takes_next else 1
-            continue
-        sub.append(a)
-        i += 1
-    seg.sub, seg.args = sub, args[i:]
-    return None
-
-
-def _redirection(op, fd, word, seg):
-    """Adds one redirection to `seg`; returns an undecidable reason or None."""
-    target = word.text
-    if op == "&>":
-        seg.redirs.append(Redir(1, op, "both", target, word))
+    if quote is not None:
         return None
-    if op in (">&", "<&"):
-        n = (1 if op == ">&" else 0) if fd is None else fd
-        if target == "-" or target.isdigit():
-            seg.redirs.append(Redir(n, op, "close" if target == "-" else "dup", target, word))
+    pieces.append("".join(cur))
+    cmds = []
+    for p in pieces:
+        try:
+            words = shlex.split(p)
+        except ValueError:
             return None
-        if re.fullmatch(r"[0-9]+-", target):
-            return "fd move"
-        if op == "<&":
-            return "ambiguous redirect (<& with a file)"
-        if fd not in (None, 1):
-            return "ambiguous redirect (N>& with a file)"
-        seg.redirs.append(Redir(1, op, "both", target, word))
-        return None
-    if op == "<<<":
-        seg.redirs.append(Redir(0 if fd is None else fd, op, "here", target, word))
-        return None
-    kind = {"<": "r", ">": "w", ">|": "w", ">>": "a", "<>": "rw"}[op]
-    default = 0 if op in ("<", "<>") else 1
-    seg.redirs.append(Redir(default if fd is None else fd, op, kind, target, word))
+        if words:
+            cmds.append(words)
+    return cmds, subst
+
+
+def entry_matches(pattern, words):
+    lead, prefix = pattern
+    if words[:len(lead)] != lead:
+        return False
+    if prefix is None:
+        return True
+    return len(words) > len(lead) and words[len(lead)].startswith(prefix)
+
+
+def _first_hit(entries, words):
+    return next((e for e, pattern in entries if entry_matches(pattern, words)), None)
+
+
+def _self_control(cmds):
+    for words in cmds:
+        head = words[0].rsplit("/", 1)[-1].casefold()  # a case-insensitive volume runs COPILOT-DELEGATE too
+        if head in SELF_HEADS and len(words) > 1 and words[1].casefold() in SELF_VERBS:
+            return f"{head} {words[1]}"
     return None
-
-
-def _segments(toks):
-    """Groups tokens into segments; returns (segments, undecidable reason or None)."""
-    segs, cur, prev, i = [], Segment(0), None, 0
-    tail_word = False  # the last token appended to cur.words (not a redirection target)
-    target_digits = False  # the last token was an all-digit redirection target
-
-    def close(sep):
-        nonlocal cur, prev
-        cur.sep, cur.prev_sep = sep, prev
-        segs.append(cur)
-        prev = sep
-        cur = Segment(len(segs))
-
-    while i < len(toks):
-        t = toks[i]
-        if t[0] == "w":
-            cur.words.append(t[1])
-            tail_word, target_digits = True, False
-            i += 1
-            continue
-        op, adj = t[1], t[2]
-        if op in SEPARATORS:
-            close(op)
-            tail_word = target_digits = False
-            i += 1
-            continue
-        if op not in REDIRECTIONS:
-            return segs, f"operator {op!r}"
-        if adj and target_digits:
-            return segs, "a numeric redirection target next to another redirection"
-        fd = None
-        if adj and op[0] in "<>" and tail_word and cur.words[-1].digits:
-            fd = int(cur.words.pop().text)
-        if i + 1 >= len(toks) or toks[i + 1][0] != "w":
-            return segs, "redirection without a target"
-        word = toks[i + 1][1]
-        why = _redirection(op, fd, word, cur)
-        if why:
-            return segs, why
-        tail_word, target_digits = False, word.digits
-        i += 2
-    if cur.words or cur.redirs:
-        close(None)
-    else:
-        cur.prev_sep = prev
-        segs.append(cur)  # trailing empty segment, checked below
-    out = []
-    for s in segs:
-        if s.words or s.redirs:
-            out.append(s)
-            continue
-        if s.prev_sep in (None, ";", "&", "\n") and s.sep in (None, "\n"):
-            continue  # a trailing `;`/`&`/newline, or a blank line
-        return out, "empty command"
-    for k, s in enumerate(out):
-        s.index = k
-        s.prev_sep = out[k - 1].sep if k else None
-    return out, None
-
-
-def parse_shell(command, home):
-    """Plan §4 shell parser. Anything not explicitly recognised makes the command undecidable."""
-    p = Parse(command)
-    try:
-        toks = lex(command, home)
-    except Undecidable as e:
-        p.undecidable = str(e)
-        return p
-    p.segments, why = _segments(toks)
-    if why:
-        p.undecidable = why
-        return p
-    if not p.segments:
-        p.undecidable = "empty command"
-        return p
-    for seg in p.segments:
-        why = _check_segment(seg)
-        if why and not p.undecidable:
-            p.undecidable = why
-    return p
-
-
-def _check_segment(seg):
-    if not seg.words:
-        return "redirection without a command"
-    seg.argv = [w.text for w in seg.words]
-    first = seg.words[0]
-    for k, w in enumerate(seg.words):
-        if not w.plain and not (w.bare and ((k == 0 and w.raw == "[") or
-                                            (k == len(seg.words) - 1 and w.raw == "]" and first.bare
-                                             and first.raw == "["))):
-            seg.plain = False
-    for r in seg.redirs:
-        if not r.word.plain or r.target.startswith(("/dev/tcp/", "/dev/udp/")):
-            seg.plain = False
-    a0 = seg.argv[0]
-    seg.name = a0.rsplit("/", 1)[-1]
-    seg.qualified = "/" in a0
-    seg.args = seg.argv[1:]
-    if not seg.plain:
-        return "a word that is not plain"
-    if "=" in a0:
-        return "an assignment before the command"
-    if a0 in KEYWORDS:
-        return f"shell keyword {a0!r}"
-    if a0.startswith("%"):
-        return "a job spec as the command (bash runs fg)"
-    if seg.name in SKIP:
-        why = _tool_head(seg)
-        if why:
-            return why
-    if seg.name in OPAQUE and not (seg.name == "command" and seg.argv[1:2] == ["-v"]):
-        seg.opaque = True
-    if seg.name == "find" and any(a in FIND_EXEC for a in seg.argv[1:]):
-        seg.opaque = True
-    return None
-
-
-# --- option scanning ------------------------------------------------------------------------------------------------
-
-# strconv.ParseBool literals (pflag booleans)
-PARSE_BOOL = frozenset("1 0 t f T F true false TRUE FALSE True False".split())
-FLAG, VALUE, FILE, OPTIONAL, TWO, TWO_FILE, STUCK = "flag", "value", "file", "optional", "two", "two-file", "stuck"
-_KINDS = {"": FLAG, "=": VALUE, "@": FILE, "?": OPTIONAL, "==": TWO, "=@": TWO_FILE, "=!": STUCK}
-
-
-class Flags:
-    """A flag allowlist: `-x` flag, `-x=` value, `-x@` file-valued, `-x?` optional attached value; the same suffixes
-    on `--long`, plus `--long==` (two values), `--long=@` (a value, then a file) and `--long=!` (a value only
-    as `--long=v`). `blocked` names are never
-    accepted, and an abbreviation is accepted only when it names one allowlisted option and no blocked one.
-    `pflag`: the tool reads `-x=v` as `-x v` (gh's pflag, rg's parser); getopt tools keep the `=`. `pbool`: a
-    boolean also takes `=<ParseBool literal>` (gh)."""
-
-    def __init__(self, spec, blocked="", abbrev=True, numeric=False, pflag=False, pbool=False):
-        self.short, self.long = {}, {}
-        for tok in spec.split():
-            m = re.fullmatch(r"(--?)([^=@?!]+)(==|=@|=!|=|@|\?)?", tok)
-            dash, name, suffix = m.group(1), m.group(2), m.group(3) or ""
-            table = self.long if dash == "--" else self.short
-            if table.get(name, _KINDS[suffix]) != _KINDS[suffix]:
-                raise ValueError(f"flag {dash}{name} defined twice with different kinds")
-            table[name] = _KINDS[suffix]
-        self.blocked_short = {t[1:] for t in blocked.split() if not t.startswith("--")}
-        self.blocked_long = {t[2:] for t in blocked.split() if t.startswith("--")}
-        self.abbrev, self.numeric, self.pflag, self.pbool = abbrev, numeric, pflag, pbool
-
-    def resolve_long(self, name):
-        if not name or name in self.blocked_long:
-            return None
-        if name in self.long:
-            return name
-        if not self.abbrev:
-            return None
-        cands = [n for n in self.long if n.startswith(name)]
-        if len(cands) != 1 or any(b.startswith(name) for b in self.blocked_long):
-            return None
-        return cands[0]
-
-    def scan(self, args):
-        return Scan(self, args)
-
-
-class Scan:
-    """Result of scanning arguments against a Flags allowlist."""
-
-    def __init__(self, flags, args):
-        self.ok, self.why = True, ""
-        self.operands, self.files, self.values, self.seen = [], [], [], []
-        self.pairs = []  # (flag as seen, value or None) in order
-        self._run(flags, list(args))
-
-    def fail(self, why):
-        if self.ok:
-            self.ok, self.why = False, why
-
-    def _run(self, flags, args):
-        i, n = 0, len(args)
-        while i < n:
-            a = args[i]
-            if a == "--":
-                self.operands += args[i + 1:]
-                return
-            if a == "-" or not a.startswith("-"):
-                self.operands.append(a)
-                i += 1
-                continue
-            if a.startswith("--"):
-                name, eq, val = a[2:].partition("=")
-                canon = flags.resolve_long(name)
-                if canon is None:
-                    return self.fail(f"flag --{name} is not on the allowlist")
-                kind = flags.long[canon]
-                self.seen.append("--" + canon)
-                if kind == FLAG:
-                    if eq and not (flags.pbool and val in PARSE_BOOL):
-                        return self.fail(f"flag --{canon} takes no value")
-                    self.pairs.append(("--" + canon, None))
-                elif kind == OPTIONAL:
-                    if eq:
-                        self.values.append(val)
-                    self.pairs.append(("--" + canon, val if eq else None))
-                elif kind == STUCK:
-                    if not eq:
-                        return self.fail(f"flag --{canon} takes its value only as --{canon}=…")
-                    self.values.append(val)
-                    self.pairs.append(("--" + canon, val))
-                elif kind in (VALUE, FILE):
-                    if not eq:
-                        if i + 1 >= n:
-                            return self.fail(f"flag --{canon} without a value")
-                        i += 1
-                        val = args[i]
-                        if val.startswith("-") and val != "-":
-                            # every allowlisted parser reads only a word starting with - as an option, so a value
-                            # never starting with - cannot be an option the table missed (wrong arity)
-                            return self.fail(f"flag --{canon} with a separate value that starts with -")
-                    (self.files if kind == FILE else self.values).append(val)
-                    self.pairs.append(("--" + canon, val))
-                else:
-                    if eq or i + 2 >= n:
-                        return self.fail(f"flag --{canon} needs two values")
-                    self.values.append(args[i + 1])
-                    (self.files if kind == TWO_FILE else self.values).append(args[i + 2])
-                    self.pairs.append(("--" + canon, (args[i + 1], args[i + 2])))
-                    i += 2
-                i += 1
-                continue
-            body = a[1:]
-            if flags.numeric and body.isdigit():
-                self.seen.append("-NUM")
-                i += 1
-                continue
-            j = 0
-            while j < len(body):
-                c = body[j]
-                if c in flags.blocked_short or c not in flags.short:
-                    return self.fail(f"flag -{c} is not on the allowlist")
-                kind = flags.short[c]
-                self.seen.append("-" + c)
-                rest = body[j + 1:]
-                if kind == FLAG:
-                    self.pairs.append(("-" + c, None))
-                    if flags.pbool and rest.startswith("=") and rest[1:] in PARSE_BOOL:
-                        break  # pflag: -i=false sets the boolean
-                    j += 1
-                    continue
-                if kind == OPTIONAL:
-                    if rest:
-                        self.values.append(rest)
-                    self.pairs.append(("-" + c, rest or None))
-                    break
-                if flags.pflag and rest.startswith("="):
-                    rest = rest[1:]  # pflag reads -X=GET as -X GET
-                elif not rest:
-                    if i + 1 >= n:
-                        return self.fail(f"flag -{c} without a value")
-                    i += 1
-                    rest = args[i]
-                    if rest.startswith("-") and rest != "-":
-                        return self.fail(f"flag -{c} with a separate value that starts with -")
-                (self.files if kind == FILE else self.values).append(rest)
-                self.pairs.append(("-" + c, rest))
-                break
-            i += 1
-
-
-# --- built-in rule tables -------------------------------------------------------------------------------------------
-
-F = Flags
-BASE_FLAGS = {
-    "pwd": F("-L -P"),
-    "ls": F("-1 -A -a -B -b -C -c -d -e -F -f -G -g -h -i -k -l -m -n -o -p -q -R -r -S -s -T -t -u -U -v -w -x "
-            "--all --almost-all --human-readable --si --color? --colour? --classify --directory --reverse --recursive "
-            "--size --sort= --time= --format= --group-directories-first --full-time --inode --numeric-uid-gid "
-            "--no-group --literal --quoting-style= --indicator-style= --width= --time-style= --hide= --ignore= "
-            "--block-size= --escape --file-type --hide-control-chars --show-control-chars",
-            "-L -H --dereference --dereference-command-line --dereference-command-line-symlink-to-dir"),
-    "cat": F("-b -e -l -n -s -t -u -v -A -E -T --number --number-nonblank --squeeze-blank --show-all --show-ends "
-             "--show-tabs --show-nonprinting"),
-    "head": F("-n= -c= -q -v --lines= --bytes= --quiet --silent --verbose", numeric=True),
-    "tail": F("-n= -c= -b= -r -q -v --lines= --bytes= --quiet --silent --verbose", "-f -F --follow --retry --pid",
-              numeric=True),
-    "wc": F("-c -l -m -w -L --bytes --chars --lines --words --max-line-length", "--files0-from"),
-    "nl": F("-b= -d= -f= -h= -i= -l= -n= -s= -v= -w= -p --body-numbering= --section-delimiter= --footer-numbering= "
-            "--header-numbering= --line-increment= --join-blank-lines= --number-format= --no-renumber "
-            "--number-separator= --starting-line-number= --number-width="),
-    "sort": F("-b -c -C -d -f -g -h -i -M -m -n -R -r -s -u -V -z -k= -t= -S= --ignore-leading-blanks --check? "
-              "--dictionary-order --ignore-case --general-numeric-sort --human-numeric-sort --ignore-nonprinting "
-              "--month-sort --numeric-sort --random-sort --reverse --version-sort --merge --key= --field-separator= "
-              "--unique --stable --zero-terminated --buffer-size= --parallel= --debug --sort=",
-              "-o -T --compress-program --files0-from --output --temporary-directory --random-source --batch-size"),
-    "uniq": F("-c -d -D? -u -i -f= -s= --count --repeated --all-repeated? --unique --ignore-case --skip-fields= "
-              "--skip-chars= --check-chars= --zero-terminated"),
-    "grep": F("-a -b -c -E -F -G -H -h -I -i -L -l -n -o -p -P -q -r -s -U -u -v -w -x -y -z -A= -B= -C= -D= -d= -e= "
-              "-f@ -m= --extended-regexp --fixed-strings --basic-regexp --perl-regexp --ignore-case --no-ignore-case "
-              "--invert-match --word-regexp --line-regexp --count --color? --colour? --files-with-matches "
-              "--files-without-match --max-count= --only-matching --quiet --silent --no-messages --byte-offset "
-              "--with-filename --no-filename --label= --line-number --line-buffered --null --null-data --text "
-              "--binary-files= --recursive --include= --exclude= --exclude-dir= --include-dir= --exclude-from@ "
-              "--after-context= --before-context= --context? --regexp= --file@ --directories= --devices=",
-              "-R -S -O -J -M -Z -X --dereference-recursive --decompress --bz2decompress --lzma --xz --mmap "
-              "--initab", numeric=True),
-    "rg": F("-A= -B= -C= -a -b -c -e= -E= -f@ -F -g= -H -i -I -j= -l -m= -M= -n -N -o -p -q -r= -s -S -t= -T= -u -U "
-            "-v -w -x -0 -. -d= --after-context= --before-context= --context= --context-separator= --text --binary "
-            "--byte-offset --case-sensitive --color= --colors= --column --count --count-matches --crlf --no-crlf "
-            "--engine= --encoding= --field-context-separator= --field-match-separator= --file@ --files "
-            "--files-with-matches --files-without-match --fixed-strings --glob= --glob-case-insensitive --heading "
-            "--no-heading --hidden --no-hidden --iglob= --ignore-case --ignore-file@ --ignore-file-case-insensitive "
-            "--include-zero --invert-match --json --no-json --line-buffered --block-buffered --line-number "
-            "--no-line-number --line-regexp --max-columns= --max-columns-preview --max-count= --max-depth= "
-            "--maxdepth= --max-filesize= --mmap --no-mmap --multiline --no-multiline --multiline-dotall --no-config "
-            "--no-ignore --no-ignore-dot --no-ignore-exclude --no-ignore-files --no-ignore-global --no-ignore-parent "
-            "--no-ignore-vcs --no-require-git --no-messages --no-unicode --null --null-data --one-file-system "
-            "--only-matching --passthru --path-separator= --pcre2 --no-pcre2 --pretty --quiet --regex-size-limit= "
-            "--dfa-size-limit= --regexp= --replace= --smart-case --sort= --sortr= --sort-files --stats --no-stats "
-            "--threads= --trim --no-trim --type= --type-not= --type-add= --type-clear= --type-list --unrestricted "
-            "--vimgrep --with-filename --no-filename --word-regexp --auto-hybrid-regex",
-            "-L -z --follow --pre --pre-glob --hostname-bin --hyperlink-format --search-zip",
-            abbrev=False, pflag=True),
-    "file": F("-b -E -h -I -i -k -N -n -0 -r -e= --brief --mime --mime-type --mime-encoding --no-dereference "
-              "--keep-going --raw --print0 --no-pad --no-buffer --exclude=",
-              "-L -z -Z -m -f -C -P -s --dereference --uncompress --uncompress-noreport --magic-file --files-from "
-              "--compile --parameter"),
-    "stat": F("-F -f= -L -l -n -q -r -s -t= -x -c= --format= --printf= --terse --dereference"),
-    "du": F("-A -a -B= -c -d= -g -H -h -I= -k -m -n -P -r -s -t= -x --all --apparent-size --block-size= --bytes "
-            "--total --max-depth= --human-readable --si --summarize --threshold= --exclude= --exclude-from@ "
-            "--one-file-system --inodes --null --count-links -l",
-            "-L -X --dereference --files0-from --dereference-args -D"),
-    "tree": F("-a -d -f -x -L= -P= -I= -q -N -Q -p -u -g -s -h -D -F -v -t -c -U -r -i -A -S -n -C -X -J --gitignore "
-              "--gitfile@ --ignore-case --matchdirs --metafirst --prune --info --noreport --charset= --filelimit= "
-              "--timefmt= --si --du --inodes --device --dirsfirst --filesfirst --sort=",
-              "-l -o -R -H -T --fromfile --fromtabfile --hyperlink"),
-    "diff": F("-a -b -B -c -C= -d -D= -e -f -H -i -I= -L= -n -N -P -p -q -s -S= -t -T -u -U= -w -W= -x= -X@ -y "
-              "--brief --report-identical-files --context? --unified? --ed --normal --rcs --side-by-side --width= "
-              "--left-column --suppress-common-lines --text --ignore-case --ignore-tab-expansion "
-              "--ignore-trailing-space --ignore-space-change --ignore-all-space --ignore-blank-lines "
-              "--ignore-matching-lines= --ignore-file-name-case --no-ignore-file-name-case --strip-trailing-cr "
-              "--expand-tabs --initial-tab --label= --new-file --unidirectional-new-file --show-c-function "
-              "--show-function-line= --minimal --speed-large-files --horizon-lines= --to-file@ --from-file@ "
-              "--exclude= --exclude-from@ --color? --suppress-blank-empty --tabsize= --line-format= "
-              "--old-line-format= --new-line-format= --unchanged-line-format= --old-group-format= "
-              "--new-group-format= --changed-group-format= --unchanged-group-format= --ifdef= --no-dereference "
-              "--palette=",
-              "-r -l --recursive --paginate --starting-file"),
-    "jq": F("-r -j -a -c -n -e -s -S -C -M -R --raw-output --raw-output0 --join-output --ascii-output "
-            "--compact-output --null-input --exit-status --slurp --sort-keys --color-output --monochrome-output "
-            "--raw-input --tab --indent= --unbuffered --stream --stream-errors --seq --arg== --argjson== "
-            "--slurpfile=@ --rawfile=@ --args --jsonargs",
-            "-f -L --from-file --library-path", abbrev=False),
-    "date": F("-j -n -R -u -r@ -v= -f@ -d= -I? --utc --universal --rfc-email --rfc-3339= --iso-8601? --date= "
-              "--reference@", "-s --set --file"),
-    "basename": F("-a -s= -z --multiple --suffix= --zero"),
-    "dirname": F("-z --zero"),
-    "realpath": F("-e -m -L -P -q -s -z --canonicalize-existing --canonicalize-missing --logical --physical "
-                  "--quiet --strip --no-symlinks --zero --relative-to@ --relative-base@"),
-    "which": F("-a -s"),
-    "cut": F("-b= -c= -d= -f= -n -s -w -z --complement --output-delimiter= --only-delimited --delimiter= --fields= "
-             "--characters= --bytes= --zero-terminated"),
-    "tr": F("-C -c -d -s -u --complement --delete --squeeze-repeats --truncate-set1"),
-    "comm": F("-1 -2 -3 -i -z --check-order --nocheck-order --output-delimiter= --total --zero-terminated"),
-    "column": F("-t -x -c= -s= -n -e -o= --table --fillrows --columns= --separator= --output-separator="),
-    "uname": F("-a -m -n -p -r -s -v -o -i --all --kernel-name --nodename --kernel-release --kernel-version "
-               "--machine --processor --hardware-platform --operating-system"),
-    "type": F("-a -f -p -P -t"),
-    "cd": F(""),
-}
-# Operand classes of the base set (plan §4 `sensitive`): every operand is a path unless declared text here.
-PRINTF_ASSIGN = re.compile(r"%[^A-Za-z%]*[hlLqjzt]*n")
-TEXT_ALL = frozenset(["echo", "printf", "true", "test", "[", "tr"])
-NO_OPERANDS = frozenset(["pwd", "uname"])
-FIND_GLOBAL = frozenset(["-H", "-P", "-E", "-X", "-d", "-s", "-x"])
-FIND_NOARG = frozenset(["-print", "-print0", "-prune", "-empty", "-depth", "-xdev", "-mount", "-true", "-false",
-                        "-not", "!", "-o", "-or", "-a", "-and", "-nouser", "-nogroup", "-ls", "-quit", "-readable",
-                        "-writable", "-executable", "(", ")", ","])
-FIND_TEXT = frozenset(["-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-lname", "-ilname",
-                       "-regex", "-iregex", "-type", "-xtype", "-maxdepth", "-mindepth", "-size", "-mtime", "-mmin",
-                       "-atime", "-amin", "-ctime", "-cmin", "-Btime", "-Bmin", "-perm", "-user", "-group", "-uid",
-                       "-gid", "-links", "-inum", "-fstype", "-flags", "-printf", "-newermt"])
-FIND_FILE = frozenset(["-newer", "-anewer", "-cnewer", "-samefile"])
-
-G = Flags
-_DIFF = ("-p -u -s --patch --no-patch -U? --unified? --raw --patch-with-raw --patch-with-stat --stat? "
-         "--compact-summary --numstat --shortstat --dirstat? --cumulative --summary --name-only --name-status "
-         "--submodule? --color? --no-color --color-moved? --no-color-moved --color-moved-ws= --no-color-moved-ws "
-         "--word-diff? --word-diff-regex= --color-words? --no-renames --rename-empty --no-rename-empty --check "
-         "--ws-error-highlight= --full-index --binary --abbrev? --no-abbrev -B? --break-rewrites? -M? --find-renames? "
-         "-C? --find-copies? --find-copies-harder -D --irreversible-delete -l= -S= -G= --find-object= --pickaxe-all "
-         "--pickaxe-regex -R --relative? --no-relative -a --text --ignore-cr-at-eol --ignore-space-at-eol -b "
-         "--ignore-space-change -w --ignore-all-space --ignore-blank-lines -I= --ignore-matching-lines= "
-         "--inter-hunk-context= -W --function-context --exit-code --quiet --no-ext-diff --no-textconv "
-         "--ignore-submodules? --src-prefix= --dst-prefix= --no-prefix --default-prefix --line-prefix= "
-         "--ita-invisible-in-index --ita-visible-in-index --diff-filter= --diff-algorithm= --minimal --patience "
-         "--histogram --anchored= --indent-heuristic --no-indent-heuristic --output-indicator-new= "
-         "--output-indicator-old= --output-indicator-context= -z")
-_GIT_BLOCKED = ("-O --ext-diff --textconv --output --no-index --show-signature --open-files-in-pager --paginate "
-                "--filters --exec --upload-pack --receive-pack")
-_REVS = ("--all --branches? --tags? --remotes? --glob= --exclude= --exclude-hidden= --not --since= --after= "
-         "--until= --before= --author= --committer= --grep= --grep-reflog= --all-match --invert-grep -i "
-         "--regexp-ignore-case --basic-regexp -E --extended-regexp -F --fixed-strings -P --perl-regexp -n= "
-         "--max-count= --skip= --merges --no-merges --min-parents= --max-parents= --no-min-parents --no-max-parents "
-         "--first-parent --exclude-first-parent-only --reflog --alternate-refs --single-worktree --ignore-missing "
-         "--bisect --cherry-mark --cherry-pick --left-only --right-only --cherry --walk-reflogs -g --merge --boundary "
-         "--simplify-by-decoration --show-pulls --full-history --dense --sparse --simplify-merges --ancestry-path? "
-         "--date-order --author-date-order --topo-order --reverse --no-walk? --do-walk --remove-empty "
-         "--since-as-filter= --parents --children --left-right")
-_LOG = ("--pretty? --format= --abbrev-commit --no-abbrev-commit --oneline --encoding= --expand-tabs? "
-        "--no-expand-tabs --notes? --no-notes --show-notes? --show-notes-by-default --standard-notes "
-        "--no-standard-notes --relative-date --date= --graph --show-linear-break? --decorate? --no-decorate "
-        "--decorate-refs= --decorate-refs-exclude= --clear-decorations --source --mailmap --no-mailmap --use-mailmap "
-        "--no-use-mailmap --full-diff --log-size -L= --follow --no-follow -m -c --cc --combined-all-paths "
-        "--diff-merges= --no-diff-merges --remerge-diff -t")
-
-
-def _respec(spec, drop=(), stuck=()):
-    """`spec` without the options named in `drop`, and with those in `stuck` taking their value only attached."""
-    out = []
-    for tok in spec.split():
-        name = re.sub(r"[=@?!]+$", "", tok)
-        if name in drop:
-            continue
-        out.append(name + "=!" if name in stuck else tok)
-    return " ".join(out)
-
-
-# git takes these only as --x=v; a separate word would be parsed as the next option
-_LOG_STUCK = ("--format", "--min-parents", "--max-parents")
-_LOG_ALL = _respec(_DIFF + " " + _REVS + " " + _LOG, stuck=_LOG_STUCK)
-# rev-list rejects these log options (git 2.50)
-_REV_LIST_DROP = ("--notes", "--show-notes", "--show-notes-by-default", "--decorate", "--no-decorate",
-                  "--decorate-refs", "--decorate-refs-exclude", "--clear-decorations", "--source", "--mailmap",
-                  "--no-mailmap", "--use-mailmap", "--no-use-mailmap", "--full-diff", "--cc", "--remerge-diff", "-c",
-                  "-t", "-L")
-GIT_FLAGS = {
-    "log": G(_LOG_ALL, _GIT_BLOCKED, numeric=True),
-    "show": G(_LOG_ALL, _GIT_BLOCKED, numeric=True),
-    "diff": G(_DIFF + " --cached --staged --merge-base", _GIT_BLOCKED),
-    "grep": G("-i --ignore-case -I -w --word-regexp -v --invert-match -h -H --full-name -E --extended-regexp -G "
-              "--basic-regexp -F --fixed-strings -P --perl-regexp -n --line-number --column -l --files-with-matches "
-              "--name-only -L --files-without-match -z --null -o --only-matching -c --count --color? --no-color "
-              "--break --heading -p --show-function -A= --after-context= -B= --before-context= -C= --context= -W "
-              "--function-context -m= --max-count= --threads= -f@ -e= --and --or --not --all-match -q --quiet "
-              "--cached --untracked --exclude-standard --no-exclude-standard --recurse-submodules --max-depth= -r "
-              "--recursive --no-recursive -a --text --no-textconv", _GIT_BLOCKED, numeric=True),
-    "blame": G("-b --root --show-stats --score-debug -f --show-name -n --show-number -p --porcelain "
-               "--line-porcelain -c -t -l -s -e --show-email -w --ignore-rev= --ignore-revs-file@ --color-lines "
-               "--color-by-age --minimal --progress --no-progress -L= -S@ --contents@ --reverse --first-parent "
-               "--encoding= --date= -M? -C? --abbrev? --since= --incremental", _GIT_BLOCKED),
-    "ls-tree": G("-d -r -t -l --long -z --name-only --name-status --object-only --full-name --full-tree --abbrev? "
-                 "--format=", _GIT_BLOCKED),
-    "ls-files": G("-c --cached -d --deleted -m --modified -o --others -i --ignored -s --stage -u --unmerged -k "
-                  "--killed -t -v -f -z --directory --no-empty-directory --eol --deduplicate -x= --exclude= -X@ "
-                  "--exclude-from@ --exclude-per-directory= --exclude-standard --error-unmatch --with-tree= "
-                  "--full-name --recurse-submodules --abbrev? --format= --debug --sparse --resolve-undo",
-                  _GIT_BLOCKED),
-    # rev-parse takes these values only attached (`--since=x`); a bare one is passed through as a revision flag
-    "rev-parse": G("--verify -q --quiet --sq --short? --abbrev-ref? --symbolic --symbolic-full-name --all "
-                   "--branches? --tags? --remotes? --glob=! --exclude=! --exclude-hidden=! --disambiguate=! "
-                   "--local-env-vars --path-format= --git-dir --git-common-dir --absolute-git-dir "
-                   "--is-inside-git-dir --is-inside-work-tree --is-bare-repository --is-shallow-repository "
-                   "--resolve-git-dir@ --git-path= --show-toplevel --show-superproject-working-tree "
-                   "--shared-index-path --show-object-format? --show-ref-format --show-cdup --show-prefix --since=! "
-                   "--after=! --until=! --before=! --revs-only --no-revs --flags --no-flags --default= --prefix= --not "
-                   "--end-of-options", _GIT_BLOCKED),
-    "cat-file": G("-t -s -e -p --batch? --batch-check? --batch-command? --batch-all-objects --buffer --unordered "
-                  "--follow-symlinks -Z --allow-unknown-type --use-mailmap --no-use-mailmap --mailmap --no-mailmap "
-                  "--path=", _GIT_BLOCKED),
-    "status": G("-s --short -b --branch --show-stash --porcelain? --long -v --verbose -u? --untracked-files? "
-                "--ignore-submodules? --ignored? -z --column? --no-column --ahead-behind --no-ahead-behind --renames "
-                "--no-renames --find-renames?", _GIT_BLOCKED),
-    # shortlog's -n and --committer differ from the revision options of the same name
-    "shortlog": G("-n --numbered -s --summary -e --email -c --committer? --format= --group= -w? " +
-                  " ".join(t for t in _REVS.split() if t not in ("-n=", "--committer=")),
-                  _GIT_BLOCKED),
-    "describe": G("--dirty? --broken? --all --tags --contains --abbrev? --candidates= --exact-match --debug --long "
-                  "--match= --exclude= --always --first-parent", _GIT_BLOCKED),
-    "merge-base": G("-a --all --octopus --independent --is-ancestor --fork-point", _GIT_BLOCKED),
-    "show-ref": G("--head --branches --tags -d --dereference -s --hash? --verify --abbrev? -q --quiet --exists",
-                  _GIT_BLOCKED),
-    "for-each-ref": G("--count= --sort= --format= --color? -s --shell -p --perl --python --tcl --points-at= "
-                      "--merged? --no-merged? --contains? --no-contains? --ignore-case --omit-empty --exclude= "
-                      "--include-root-refs --start-after=", _GIT_BLOCKED),
-    "name-rev": G("--tags --refs= --exclude= --all --no-undefined --always --name-only", _GIT_BLOCKED),
-    "rev-list": G(_respec(_REVS + " " + _LOG + " --count --objects --objects-edge --objects-edge-aggressive "
-                          "--unpacked --object-names --no-object-names --filter= --no-filter --filter-print-omitted "
-                          "--missing= --exclude-promisor-objects --header --timestamp --disk-usage? --quiet "
-                          "--bisect-vars --bisect-all --use-bitmap-index", drop=_REV_LIST_DROP,
-                          stuck=_LOG_STUCK + ("--filter", "--missing")), _GIT_BLOCKED, numeric=True),
-}
-# Placeholders that verify signatures run gpg.program (V4). git's pretty parser allows only non-letters (magic
-# byte, <(..), C(..)) between % and the letter, so %[^A-Za-z]*G is every %G placeholder named in argv; atoms may be
-# any case.
-SIGNATURE_FORMAT = re.compile(r"%[^A-Za-z]*G|(?i:signature)")
-# Named formats git builds in; any other name may be a pretty.<name> alias from config, a format never checked here.
-GIT_PRETTY_NAMES = frozenset("oneline short medium full fuller reference email mboxrd raw".split())
-GIT_GROUP_NAMES = frozenset(("author", "committer"))
-
-_GH_COMMON = "-R= --repo= --json= -q= --jq= -t= --template="
-
-
-def GHF(spec, blocked=""):
-    """gh parses with pflag: `-x=v` is `-x v`, booleans take `=<bool>`, no abbreviations."""
-    return Flags(spec, blocked, abbrev=False, pflag=True, pbool=True)
-
-
-GH_READS = {
-    ("pr", "view"): GHF(_GH_COMMON + " -c --comments", "-w --web"),
-    ("pr", "list"): GHF(_GH_COMMON + " -A= --author= -a= --assignee= -B= --base= -H= --head= -l= --label= -L= "
-                        "--limit= -s= --state= -S= --search= -d --draft --app=", "-w --web"),
-    ("pr", "diff"): GHF("-R= --repo= --color= --name-only --patch", "-w --web"),
-    ("pr", "checks"): GHF(_GH_COMMON + " --required", "-w --web --watch --fail-fast"),
-    ("pr", "status"): GHF(_GH_COMMON + " -c --conflict-status"),
-    ("issue", "view"): GHF(_GH_COMMON + " -c --comments", "-w --web"),
-    ("issue", "list"): GHF(_GH_COMMON + " -A= --author= -a= --assignee= -l= --label= -L= --limit= -s= --state= -S= "
-                           "--search= --mention= -m= --milestone= --app=", "-w --web"),
-    ("run", "view"): GHF(_GH_COMMON + " -j= --job= --log --log-failed --exit-status -v --verbose -a= --attempt=",
-                         "-w --web"),
-    ("run", "list"): GHF(_GH_COMMON + " -b= --branch= -c= --commit= --created= -e= --event= -L= --limit= -s= "
-                         "--status= -u= --user= -w= --workflow= -a --all"),
-    ("repo", "view"): GHF(_GH_COMMON + " -b= --branch=", "-w --web"),
-    ("auth", "status"): GHF("-h= --hostname= -a --active", "-t --show-token"),
-}
-GH_READS[("pr", "ls")] = GH_READS[("pr", "list")]
-GH_API = GHF("-X= --method= -f= --raw-field= -F= --field= -H= --header= --input@ --paginate --slurp -q= --jq= -t= "
-             "--template= -i --include --silent --verbose --cache= -p= --preview= --hostname=")
-# aws (plan §4 known_read, amended): allowlisted global options; parameters of describe-/get-/list- operations
-# accepted by name shape; positive tables for the operations the plan lists by name. "multi" takes every following
-# word up to the next option; "opt" takes the next word when it is not an option (argparse nargs="?").
-AWS_GLOBALS = {"--profile": VALUE, "--region": VALUE, "--output": VALUE, "--query": VALUE, "--no-cli-pager": FLAG,
-               "--color": VALUE, "--no-paginate": FLAG, "--page-size": VALUE, "--max-items": VALUE,
-               "--starting-token": VALUE, "--cli-read-timeout": VALUE, "--cli-connect-timeout": VALUE,
-               "--cli-binary-format": VALUE}
-AWS_BLOCKED = ("--endpoint-url", "--no-verify-ssl", "--ca-bundle", "--debug", "--no-sign-request", "--cli-auto-prompt",
-               "--cli-input-json", "--cli-input-yaml", "--generate-cli-skeleton", "--version")
-AWS_PARAM = re.compile(r"--[a-z0-9]+(-[a-z0-9]+)*")
-_S3_TRANSFER = {"--quiet": FLAG, "--only-show-errors": FLAG, "--no-progress": FLAG, "--recursive": FLAG,
-                "--dryrun": FLAG, "--include": VALUE, "--exclude": VALUE, "--acl": VALUE, "--follow-symlinks": FLAG,
-                "--no-follow-symlinks": FLAG, "--no-guess-mime-type": FLAG, "--sse": "opt", "--sse-c": "opt",
-                "--sse-c-key": VALUE, "--sse-kms-key-id": VALUE, "--sse-c-copy-source": "opt",
-                "--sse-c-copy-source-key": VALUE, "--storage-class": VALUE, "--grants": "multi",
-                "--website-redirect": VALUE, "--content-type": VALUE, "--cache-control": VALUE,
-                "--content-disposition": VALUE, "--content-encoding": VALUE, "--content-language": VALUE,
-                "--expires": VALUE, "--source-region": VALUE, "--metadata": VALUE, "--metadata-directive": VALUE,
-                "--expected-size": VALUE, "--request-payer": "opt", "--checksum-mode": VALUE,
-                "--checksum-algorithm": VALUE, "--delete": FLAG, "--exact-timestamps": FLAG, "--size-only": FLAG,
-                "--force-glacier-transfer": FLAG, "--ignore-glacier-warnings": FLAG, "--copy-props": VALUE,
-                "--no-overwrite": FLAG}
-AWS_TABLES = {
-    ("s3", "ls"): {"--recursive": FLAG, "--human-readable": FLAG, "--summarize": FLAG, "--request-payer": "opt",
-                   "--bucket-name-prefix": VALUE, "--bucket-region": VALUE},
-    ("s3", "cp"): _S3_TRANSFER, ("s3", "mv"): _S3_TRANSFER, ("s3", "sync"): _S3_TRANSFER,
-    ("sts", "get-caller-identity"): {},
-    ("logs", "filter-log-events"): {"--log-group-name": VALUE, "--log-group-identifier": VALUE,
-                                    "--log-stream-names": "multi", "--log-stream-name-prefix": VALUE,
-                                    "--start-time": VALUE, "--end-time": VALUE, "--filter-pattern": VALUE,
-                                    "--interleaved": FLAG, "--no-interleaved": FLAG, "--limit": VALUE},
-    ("logs", "get-log-events"): {"--log-group-name": VALUE, "--log-group-identifier": VALUE,
-                                 "--log-stream-name": VALUE, "--start-time": VALUE, "--end-time": VALUE,
-                                 "--next-token": VALUE, "--limit": VALUE, "--start-from-head": FLAG,
-                                 "--no-start-from-head": FLAG},
-}
-# The s3 cp options a read to stdout may carry.
-AWS_S3_CP_READ = frozenset(["--quiet", "--only-show-errors", "--no-progress", "--request-payer", "--expected-size",
-                            "--sse-c", "--sse-c-key", "--checksum-mode", "--source-region"])
-
-
-# Operands each named operation takes (pattern operations take none).
-AWS_ARITY = {("s3", "ls"): 1, ("s3", "cp"): 2}
-
-
-def _aws_param_file(args):
-    """aws loads a file for file://, fileb:// (after expanding ~ and $VAR) and shorthand key@=file://."""
-    return any("file://" in a.casefold() or "fileb://" in a.casefold() or "@=" in a for a in args)
-
-
-def aws_scan(sub, args):
-    """(ok, why, positionals, option names) for aws arguments after the operation."""
-    table = AWS_TABLES.get(tuple(sub[:2]))
-    pos, names, i, n = [], [], 0, len(args)
-    while i < n:
-        a = args[i]
-        if a == "--":
-            if table is None:
-                return False, "aws -- in a pattern operation", pos, names
-            return True, "", pos + list(args[i + 1:]), names
-        if not a.startswith("-") or a == "-":
-            if table is None:
-                return False, f"aws positional argument {a}", pos, names
-            pos.append(a)
-            i += 1
-            continue
-        name, eq, _ = a.partition("=")
-        if not name.startswith("--"):
-            return False, f"aws flag {a}", pos, names
-        if "with-decryption".startswith(name[2:]):
-            return False, "--with-decryption", pos, names
-        if name in AWS_GLOBALS:
-            kind = AWS_GLOBALS[name]
-        elif any(b.startswith(name) for b in AWS_BLOCKED) or name == "--":
-            return False, f"aws flag {name} is not on the allowlist", pos, names
-        elif table is not None:
-            kind = table.get(name)
-            if kind is None:
-                return False, f"aws flag {name} is not on the allowlist", pos, names
-        elif AWS_PARAM.fullmatch(name):
-            kind = "multi"
-        else:
-            return False, f"aws flag {name} is not a parameter name", pos, names
-        names.append(name)
-        i += 1
-        if kind == FLAG:
-            if eq:
-                return False, f"aws flag {name} takes no value", pos, names
-        elif eq:
-            pass
-        elif kind == VALUE:
-            if i >= n:
-                return False, f"aws flag {name} without a value", pos, names
-            i += 1
-        elif kind == "opt":
-            if i < n and not args[i].startswith("-"):
-                i += 1
-        else:
-            while i < n and not args[i].startswith("--"):
-                if args[i].startswith("-") and args[i] != "-" and table is None:
-                    return False, f"aws value {args[i]}", pos, names
-                i += 1
-    return True, "", pos, names
-
-
-AWS_WRITE_PREFIXES = ("create-", "delete-", "put-", "update-", "modify-", "terminate-", "stop-", "reboot-", "run-",
-                      "invoke-", "send-", "publish-", "attach-", "detach-", "associate-", "disassociate-", "enable-",
-                      "disable-", "tag-", "untag-", "register-", "deregister-", "restore-", "copy-", "import-",
-                      "set-", "add-", "remove-", "reset-", "cancel-", "rotate-", "revoke-", "authorize-")
-AWS_SECRET_WORDS = ("secret", "password", "token", "credential", "access-details")
-TF_READS = {
-    ("show",): {"-no-color": FLAG, "-json": FLAG},
-    ("validate",): {"-no-color": FLAG, "-json": FLAG},
-    ("version",): {"-json": FLAG},
-    ("state", "list"): {"-state": FILE, "-id": VALUE},
-    ("state", "show"): {"-state": FILE, "-no-color": FLAG},
-}
-GH_WRITES = {
-    "pr": {"create", "new", "comment", "merge", "edit", "close", "reopen", "review", "ready"},
-    "issue": {"create", "new", "comment", "edit", "close", "reopen", "delete"},
-    "run": {"rerun", "cancel", "delete"},
-    "release": {"create", "new", "delete", "edit", "upload"},
-    "repo": {"create", "new", "delete", "edit", "fork", "rename", "archive"},
-    "secret": {"set", "delete", "remove"},
-    "variable": {"set", "delete", "remove"},
-    "workflow": {"run", "enable", "disable"},
-}
-TF_WRITES = {("apply",), ("destroy",), ("import",), ("taint",), ("untaint",), ("state", "rm"), ("state", "mv"),
-             ("state", "push"), ("force-unlock",)}
-KUBECTL_WRITES = {"apply", "create", "delete", "patch", "replace", "edit", "scale", "set", "label", "annotate",
-                  "expose", "run", "exec", "cp", "drain", "cordon", "uncordon", "taint", "autoscale", "attach",
-                  "port-forward"}
-KUBECTL_ROLLOUT_WRITES = {"restart", "undo", "pause", "resume"}
-
-
-# --- raw-text matching ----------------------------------------------------------------------------------------------
-
-def _raw_words(text, newline_boundary):
-    t = text.replace("\\\n", " " if newline_boundary else "")
-    t = t.replace("'", "").replace('"', "").replace("\\", "").casefold()
-    return [w for w in re.split(r"[^a-z0-9_.-]+", t) if w]
-
-
-def rule_tokens(rule):
-    """`git push`, `gh:*`, `rm` → normalised tokens (the `:*` suffix dropped)."""
-    rule = rule.strip()
-    if rule.endswith(":*"):
-        rule = rule[:-2]
-    return _raw_words(rule, False)
-
-
-def _subsequence(words, tokens):
-    it = iter(words)
-    return bool(tokens) and all(any(w == t for w in it) for t in tokens)
-
-
-def raw_hit(command, tokens):
-    """Plan §4 `raw_hit`: the tokens appear in order in the normalised raw text, under either normalisation."""
-    return _subsequence(_raw_words(command, False), tokens) or _subsequence(_raw_words(command, True), tokens)
-
-
-def _parsed_hit(parse, tokens):
-    for seg in parse.segments:
-        if seg.argv and [w.casefold() for w in seg.norm[:len(tokens)]] == tokens:
-            return True
-    return False
 
 
 # --- decisions ------------------------------------------------------------------------------------------------------
 
-class Decision:
-    """`verdict`: deny, approve, judge or caller. `stage`: rule, judge, caller, timeout or stop."""
-    __slots__ = ("verdict", "reason", "stage", "judge", "reused")
+# Appended to the judge's system prompt (the runtime drops it on resume, so it is set again then).
+JUDGE_INSTRUCTIONS = ("Approve local work that the task asks for. Anything that acts outside this machine (pushing, "
+                      "publishing, deploying, writing to pull requests or issues, changing cloud or cluster "
+                      "resources, sending data to a web service), and anything you are unsure of, requires approval: "
+                      "the user decides.")
 
-    def __init__(self, verdict, reason="", stage="rule", judge=None):
+
+class Decision:
+    """`verdict`: deny, approve, judge or caller. `stage`: list, judge, caller, timeout, stop, or fixed (a refusal
+    of the level or the sandbox). `list`: the list that matched, for stage list."""
+    __slots__ = ("verdict", "reason", "stage", "judge", "reused", "list")
+
+    def __init__(self, verdict, reason="", stage="fixed", judge=None, list=None):  # noqa: A002 - the setting's name
         self.verdict, self.reason, self.stage, self.judge = verdict, reason, stage, judge
-        self.reused = False
+        self.reused, self.list = False, list
 
     def __repr__(self):
         return f"Decision({self.verdict}, {self.reason!r}, {self.stage})"
+
+
+def _judge(reason):
+    return Decision("judge", reason, "judge")
 
 
 def _get(obj, *names, default=None):
@@ -1039,7 +190,7 @@ def _value(x):
 
 
 def judge_verdict(invocation):
-    """Plan §4 `judge_verdict`: (approve|caller, judge record or None). Only completed + approve approves."""
+    """(approve|caller, judge record or None). Only completed + approve approves."""
     a = _get(invocation, "assisted_approval_assessment", "assistedApprovalAssessment")
     if a is None:
         return "caller", None
@@ -1079,12 +230,13 @@ class Approvals:
     gets the pending list after every add or resolution; `on_event(kind, approval)` ("add" or "resolve") is called
     after it, outside the lock, so the resolution is recorded before the caller's answer returns."""
 
-    def __init__(self, timeout=600, run_deadline=None, clock=time.time, on_change=None, on_event=None):
+    def __init__(self, timeout=600, run_deadline=None, clock=time.time, on_change=None, on_event=None, first=1):
         self.timeout, self.run_deadline, self.clock, self.on_change = timeout, run_deadline, clock, on_change
         self.on_event = on_event
         self.lock = threading.Lock()
         self.items = {}
         self.seq = 0
+        self.first = first  # ids go on across a conversation's turns, so a late decide cannot hit a new turn's call
 
     def _publish(self, events=()):
         if self.on_change:
@@ -1106,7 +258,7 @@ class Approvals:
             deadline = now + self.timeout
             if self.run_deadline is not None:
                 deadline = min(deadline, self.run_deadline - APPROVAL_MARGIN)
-            a = Approval(f"a{self.seq}", dict(record), deadline)
+            a = Approval(f"a{self.first + self.seq - 1}", dict(record), deadline)
             self.items[a.id] = a
             events = [("add", a)]
             if deadline <= now:
@@ -1143,15 +295,6 @@ class Approvals:
             raise err
         self._publish([("resolve", a)])
         return a
-
-    def deny_only(self, reason=None):
-        """`deny` without --id: the only pending approval."""
-        with self.lock:
-            open_ = [a for a in self.items.values() if a.resolution is None]
-        if len(open_) != 1:
-            raise ApprovalError("no pending approval" if not open_ else "several approvals are pending; pass --id",
-                                pending=[a.id for a in open_])
-        return self.resolve(open_[0].id, "deny", reason)
 
     def expire(self):
         """Resolves every approval whose deadline has passed as a timeout; returns them."""
@@ -1230,12 +373,13 @@ class Questions:
     FALLBACK_ANSWER and a warning; after one timeout or MAX_QUESTIONS questions later ones get it at once. Callbacks
     as in Approvals."""
 
-    def __init__(self, timeout=300, run_deadline=None, clock=time.time, on_change=None, on_event=None):
+    def __init__(self, timeout=300, run_deadline=None, clock=time.time, on_change=None, on_event=None, first=1):
         self.timeout, self.run_deadline, self.clock = timeout, run_deadline, clock
         self.on_change, self.on_event = on_change, on_event
         self.lock = threading.Lock()
         self.items = {}
         self.seq = 0
+        self.first = first  # as in Approvals
         self.timed_out = False
         self.warnings = []
         self.generation = 0  # bumped by end(): a handler that arrived before a stop or interrupt is answered at once
@@ -1260,7 +404,7 @@ class Questions:
             deadline = now + self.timeout
             if self.run_deadline is not None:
                 deadline = min(deadline, self.run_deadline - APPROVAL_MARGIN)
-            q = Question(f"q{self.seq}", text if isinstance(text, str) else str(text),
+            q = Question(f"q{self.first + self.seq - 1}", text if isinstance(text, str) else str(text),
                          [str(c) for c in choices or []], allow_freeform is not False, deadline)
             self.items[q.id] = q
             events = [("add", q)]
@@ -1359,17 +503,15 @@ class Questions:
         return q
 
 
-REUSE_CLASSES = ("shell", "read-path", "write-path")
+REUSE_CLASSES = ("shell", "read-path", "write-path", "url")
 
 
 # --- the level's tool options (plan §1 Policy mapping) ---
 
-def tools_option(level, subagents, allow_shell, ask=False):
-    """`tools` for create/resume: `read` lists what is offered; `auto`/`all` only exclude (plan §1 Policy mapping)."""
+def tools_option(level, subagents, ask=False):
+    """`tools` for create/resume: `read` lists what is offered; `auto` only excludes."""
     if level == "read":
-        tools = list(READ_TOOLS)
-        if allow_shell:
-            tools += SHELL_TOOLS
+        tools = [*READ_TOOLS, *SHELL_TOOLS]
         if subagents:
             tools += AGENT_TOOLS
         if ask:
@@ -1379,666 +521,87 @@ def tools_option(level, subagents, allow_shell, ask=False):
     return {"excluded_tools": excluded}
 
 
-def removed_tools(level, subagents, allow_shell, ask=False):
+def removed_tools(level, subagents, ask=False):
     """What the level removes, for `disabled_tools` when the runtime does not list them."""
     if level == "read":
-        return [*WRITE_TOOLS, *([] if allow_shell else SHELL_TOOLS),
-                *([] if subagents else AGENT_TOOLS), "skill", *([] if ask else ["ask_user"])]
-    return tools_option(level, subagents, allow_shell, ask)["excluded_tools"]
+        return [*WRITE_TOOLS, *([] if subagents else AGENT_TOOLS), "skill", *([] if ask else ["ask_user"])]
+    return tools_option(level, subagents, ask)["excluded_tools"]
 
 
 class Policy:
-    """One run's policy. `cwd` is the session's working_directory; `roots` are the other read roots (add_dirs, the
-    run's inputs/ and tmp/, the session's state directory); `path` is build_env's PATH; `home` its HOME."""
+    """One run's policy. `cwd` is the session's working directory and `home` its HOME, for the targets in the
+    decision log; `permissions` is the user's {deny, ask, allow} lists."""
 
-    def __init__(self, level, *, cwd, home, path, roots=(), allow_shell=(), deny_shell=(), subagents=True, ask=False,
-                 sandbox=False, approval_timeout=600, ask_timeout=300, run_deadline=None, clock=time.time,
-                 on_decision=None, on_waiting=None, on_approval=None, on_question=None):
+    def __init__(self, level, *, cwd, home, permissions=None, subagents=True, ask=True, approval_timeout=600,
+                 ask_timeout=600, run_deadline=None, clock=time.time, on_decision=None, on_waiting=None,
+                 on_approval=None, on_question=None, first_ids=None):
         if level not in LEVELS:
             raise ValueError(f"unknown tool level {level!r}")
-        self.level, self.home, self.path = level, home, path
+        self.level, self.home = level, home
         self.cwd = os.path.realpath(cwd)
-        self.roots = [self.cwd] + [os.path.realpath(r) for r in roots]
-        self.allow_shell = list(allow_shell)
-        self.allow_rules = [t for t in (r.split() for r in self.allow_shell) if t]
-        self.deny_shell = list(deny_shell)
+        self.lists = {name: [(e, entry_pattern(e)) for e in entries]
+                      for name, entries in check_permissions({} if permissions is None else permissions).items()}
         self.subagents, self.ask = subagents, ask
-        self.sandbox = sandbox or level == "read"
+        self.sandbox = level == "read"
+        # Off when the runtime refused permission mode assisted: what the lists leave then goes to the caller.
+        self.judge = True
         self.on_decision = on_decision
-        self.approvals = Approvals(approval_timeout, run_deadline, clock, on_waiting, on_approval)
-        self.questions = Questions(ask_timeout, run_deadline, clock, on_event=on_question)
+        first_ids = first_ids or {}
+        self.approvals = Approvals(approval_timeout, run_deadline, clock, on_waiting, on_approval,
+                                   first=first_ids.get("a", 1))
+        self.questions = Questions(ask_timeout, run_deadline, clock, on_event=on_question,
+                                   first=first_ids.get("q", 1))
         self.clock = clock
         self.lock = threading.Lock()
         self.decisions, self.denied, self.warnings = [], [], []
+        self.recorded = {}   # tool_call_id → its record in decisions
         self.verdicts = {}   # (tool_call_id, class, target) → Decision
         self.asking = {}     # (tool_call_id, class, target) → future of the caller's Decision, while it is pending
         self.hook_verdicts = {}
-        self._which = {}
-
-    # -- tool sets
 
     def level_tools(self):
-        tools = list(READ_TOOLS)
-        if self.allow_shell:
-            tools += SHELL_TOOLS
+        tools = [*READ_TOOLS, *SHELL_TOOLS]
         if self.subagents:
             tools += AGENT_TOOLS
         if self.ask:
             tools.append("ask_user")
         return tools
 
-    # -- paths
+    # -- the lists
 
-    def path_in_roots(self, path, base):
-        """Plan §4 `path_in_roots`: the literal, already expanded path, joined to `base` when relative."""
-        if not isinstance(path, str) or not path:
-            return False
-        if not os.path.isabs(path):
-            if base is None:
-                return False
-            path = os.path.join(base, path)
-        real = os.path.realpath(path)
-        return any(real == r or real.startswith(r.rstrip("/") + "/") for r in self.roots)
+    def decide_shell(self, text, allow=True):
+        """deny (a deny entry or a control command of this plugin), caller (an ask entry), approve (every command
+        matches an allow entry), otherwise the judge. A line that does not split matches nothing."""
+        split = split_line(text)
+        if split is None:
+            return _judge("the command line does not split into commands")
+        cmds, subst = split
+        own = _self_control(cmds)
+        if own:
+            return Decision("deny", f"{own} controls this run and is refused")
+        for name, verdict in (("deny", "deny"), ("ask", "caller")):
+            hit = next((h for words in cmds for h in [_first_hit(self.lists[name], words)] if h), None)
+            if hit is not None:
+                return Decision(verdict, f"matches the {name} entry {hit!r}", "list", list=name)
+        # a substitution runs commands no entry was checked against
+        hits = [_first_hit(self.lists["allow"], words) for words in cmds] if allow and not subst else []
+        if hits and all(hits):
+            entries = list(dict.fromkeys(hits))
+            what = f"entry {entries[0]!r}" if len(entries) == 1 else "entries " + ", ".join(map(repr, entries))
+            return Decision("approve", f"matches the allow {what}", "list", list="allow")
+        return _judge("no permissions entry matches")
 
-    def in_roots(self, word, base):
-        """Plan §4 `in_roots`: a plain shell word (tilde already expanded by the lexer)."""
-        return self.path_in_roots(word, base)
+    def _write_bash(self, args):
+        text, every = _bash_inputs(args)
+        if text is not None:
+            return self.decide_shell(text)
+        d = self.decide_shell(every, allow=False)  # no single input: the lists can only refuse or ask
+        return d if d.verdict != "judge" else _judge("write_bash without a single input")
 
-    def native_in_roots(self, path):
-        """A native tool's JSON path: a leading `~` or `~/` expands to HOME once; `~user` is outside."""
-        if not isinstance(path, str):
-            return False
-        if path == "~" or path.startswith("~/"):
-            path = self.home + path[1:]
-        elif path.startswith("~"):
-            return False
-        return self.path_in_roots(path, self.cwd)
-
-    def _which_real(self, name):
-        if name not in self._which:
-            w = shutil.which(name, path=self.path)
-            self._which[name] = os.path.realpath(w) if w else None
-        return self._which[name]
-
-    def _qualified_ok(self, seg):
-        if not seg.qualified:
-            return True
-        a0 = seg.argv[0]
-        w = self._which_real(seg.name)
-        return a0.startswith("/") and w is not None and os.path.realpath(a0) == w
-
-    def _exec_ok(self, seg):
-        """known_read's executable check (R2-04, R6-11, R9-02)."""
-        if not self._qualified_ok(seg):
-            return False
-        if not seg.qualified and seg.name in BASH_BUILTINS:
-            return True
-        w = self._which_real(seg.name)
-        return w is not None and not self.path_in_roots(w, None)
-
-    # -- parsing with base tracking
-
-    def parse(self, text):
-        p = parse_shell(text, self.home)
-        if p.decidable:
-            self._bases(p)
-        return p
-
-    def _bases(self, p):
-        base, k, segs = self.cwd, 0, p.segments
-        while k < len(segs):
-            s = segs[k]
-            if not (s.name == "cd" and not s.qualified and len(s.argv) == 2 and not s.redirs and s.sep == "&&"):
-                break
-            target = s.argv[1]
-            if not target or target.startswith("-") or ".." in target.split("/") or not self.in_roots(target, base):
-                break
-            s.base, s.tracked_cd = base, True
-            base = os.path.realpath(os.path.join(base, target))
-            k += 1
-        p.tracked = k > 0
-        broken = False
-        for s in segs[k:]:
-            if p.tracked and s.prev_sep in (";", "||", "&", "\n") and s.index > 0:
-                broken = True
-            s.after_break = broken
-            s.base = None if broken else base
-            if s.name in CD_NAMES:
-                p.cd_untracked = True
-
-    # -- per-segment analysis
-
-    @staticmethod
-    def _dir_paths(seg):
-        """git -C / terraform -chdir directories, each resolved against the ones before it, then the final base."""
-        out, base = [], seg.base
-        for d in seg.dirs:
-            out.append((d, base))
-            base = d if os.path.isabs(d) else (None if base is None else os.path.join(base, d))
-        return out, base
-
-    def _cmd_base(self, seg):
-        return self._dir_paths(seg)[1]
-
-    def builtin(self, seg):
-        """The built-in rule that governs this segment, or None: {rule, flags_ok, form_ok, why, paths, sensitive}."""
-        name = seg.name
-        if name == "git":
-            return self._git(seg)
-        if name == "gh":
-            return self._gh(seg)
-        if name == "aws":
-            return self._aws(seg)
-        if name == "terraform":
-            return self._terraform(seg)
-        if name == "tf-readonly":
-            return self._check("tf-readonly", paths=[(a, seg.base) for a in seg.args[1:]])
-        if name == "find":
-            return self._find(seg)
-        if name == "printf" and seg.args[:1] and seg.args[0].startswith("-") and seg.args[0] not in ("-", "--"):
-            # printf -v assigns any variable, including the GIT_CONFIG_* hardening and PATH
-            return self._check(name, flags_ok=False, why=f"printf option {seg.args[0]}")
-        if name == "printf" and any(PRINTF_ASSIGN.search(a.replace("%%", "")) for a in seg.args):
-            # %n assigns the argument variable; bash reuses the format, so every argument is checked
-            return self._check(name, flags_ok=False, why="printf %n assigns a variable")
-        if name == "tr":
-            scan = BASE_FLAGS["tr"].scan(seg.args)
-            return self._check(name, flags_ok=scan.ok, why=scan.why)
-        if name in TEXT_ALL:
-            return self._check(name)
-        if name == "command" and seg.argv[1:2] == ["-v"]:
-            return self._check("command -v", paths=[(a, seg.base) for a in seg.argv[2:]])
-        if name == "cd":
-            return self._check("cd", form_ok=seg.tracked_cd, why="cd outside the tracked prefix",
-                               paths=[(a, seg.base) for a in seg.args])
-        if name not in BASE_FLAGS:
-            return None
-        scan = BASE_FLAGS[name].scan(seg.args)
-        chk = self._check(name, flags_ok=scan.ok, why=scan.why)
-        base = seg.base
-        ops = list(scan.operands)
-        if name == "jq":
-            if ops:
-                flt = ops.pop(0)
-                if re.search(r"\b(import|include)\b", flt):
-                    chk["sensitive"] = "a jq filter that imports modules"
-        elif name in ("grep", "rg"):
-            patterned = not any(f in scan.seen for f in ("-e", "--regexp", "-f", "--file", "--files", "--type-list"))
-            if patterned and ops:
-                ops.pop(0)
-        elif name == "date":
-            if any(not o.startswith("+") for o in ops):
-                chk.update(form_ok=False, why="date with an operand other than +FORMAT")
-            ops = []
-        elif name in NO_OPERANDS:
-            if ops:
-                chk.update(form_ok=False, why=f"{name} takes no operands")
-        elif name == "uniq" and len(ops) > 1:
-            chk.update(form_ok=False, why="uniq with an output file")
-        chk["paths"] = [(o, base) for o in ops] + [(f, base) for f in scan.files] + \
-                       [(v, base) for v in scan.values if "/" in v]
-        if name == "diff":
-            for o, b in [(o, base) for o in ops] + [(f, base) for f in scan.files]:
-                full = o if os.path.isabs(o) or b is None else os.path.join(b, o)
-                if os.path.isdir(full):
-                    chk.update(form_ok=False, why="diff with a directory operand")
-        return chk
-
-    @staticmethod
-    def _check(rule, flags_ok=True, form_ok=True, why="", paths=(), sensitive=None):
-        return {"rule": rule, "flags_ok": flags_ok, "form_ok": form_ok, "why": why, "paths": list(paths),
-                "sensitive": sensitive}
-
-    def _find(self, seg):
-        args, i, paths, chk = seg.args, 0, [], self._check("find")
-        while i < len(args) and args[i] in FIND_GLOBAL:
-            i += 1
-        while i < len(args) and not (args[i].startswith("-") or args[i] in ("(", ")", "!", ",")):
-            paths.append((args[i], seg.base))
-            i += 1
-        while i < len(args):
-            a = args[i]
-            if a in FIND_NOARG:
-                i += 1
-            elif a in FIND_TEXT and i + 1 < len(args):
-                i += 2
-            elif a in FIND_FILE and i + 1 < len(args):
-                paths.append((args[i + 1], seg.base))
-                i += 2
-            else:
-                chk.update(flags_ok=False, why=f"find primary {a} is not on the allowlist")
-                break
-        chk["paths"] = paths
-        return chk
-
-    def _git(self, seg):
-        if not seg.sub or seg.sub[0] not in GIT_FLAGS:
-            return None
-        sub = seg.sub[0]
-        scan = GIT_FLAGS[sub].scan(seg.args)
-        chk = self._check(f"git {sub}", flags_ok=scan.ok, why=scan.why)
-        # every option value: any option that carries a format is covered without listing it
-        if scan.ok and any(SIGNATURE_FORMAT.search(v) for v in scan.values + scan.files):
-            chk.update(flags_ok=False, why="a format that verifies signatures (runs gpg)")
-        if scan.ok and sub != "for-each-ref" and any(_git_named_format(f, v) for f, v in scan.pairs):
-            chk.update(flags_ok=False, why="a named format that is not built in (a config alias)")
-        base = self._cmd_base(seg)
-        ops = list(scan.operands)
-        if sub == "grep" and ops and not any(f in scan.seen for f in ("-e", "-f")):
-            ops.pop(0)
-        chk["paths"] = self._dir_paths(seg)[0] + [(o, base) for o in ops] + [(f, base) for f in scan.files] + \
-            [(v, base) for v in scan.values if "/" in v]
-        return chk
-
-    @staticmethod
-    def _gh_api(args):
-        """One scan of `gh api` arguments as gh parses them: (scan, endpoint, method or None, [(flag, value)])."""
-        scan = GH_API.scan(args)
-        method, fields = None, []
-        for flag, val in scan.pairs:
-            if flag in ("-X", "--method"):
-                method = val.upper()
-            elif flag in ("-f", "--raw-field", "-F", "--field", "--input"):
-                fields.append(("-F" if flag == "--field" else "-f" if flag == "--raw-field" else flag, val))
-        endpoint = scan.operands[0] if scan.operands else None
-        return scan, endpoint, method, fields
-
-    @staticmethod
-    def _gh_api_raw_write(args):
-        """The broad side for a `gh api` the scan cannot read: any method other than GET or any field flag."""
-        for k, a in enumerate(args):
-            nxt = args[k + 1] if k + 1 < len(args) else ""
-            if a.startswith("--"):
-                name, eq, val = a[2:].partition("=")
-                if name in ("field", "raw-field", "input"):
-                    return True
-                if name == "method" and (val if eq else nxt).upper() != "GET":
-                    return True
-            elif a.startswith("-") and len(a) > 1:
-                body = a[1:]
-                head = body.partition("=")[0]  # after `=` comes a value (pflag), not more flags
-                if "f" in head or "F" in head:
-                    return True
-                x = head.find("X")
-                rest = body[x + 1:]
-                rest = rest[1:] if rest.startswith("=") else rest
-                if x >= 0 and (rest or nxt).upper() != "GET":
-                    return True
-        return False
-
-    def _gh(self, seg):
-        sub = tuple(seg.sub)
-        if sub[:1] == ("api",):
-            scan, endpoint, method, fields = self._gh_api(seg.args)
-            chk = self._check("gh api", flags_ok=scan.ok, why=scan.why)
-            at_files = [v.partition("=")[2][1:] for f, v in fields
-                        if f == "-F" and v.partition("=")[2].startswith("@")]
-            chk["paths"] = self._at_values(seg.args, seg.base) + [(f, seg.base) for f in scan.files] + \
-                [(f, seg.base) for f in at_files if f != "-"]
-            if any("=@" in a for a in seg.args):
-                # a @file value in any spelling the scan did not prove in-root
-                chk.update(form_ok=False, why="gh api with a =@ argument")
-            elif scan.ok:
-                if endpoint == "graphql":
-                    chk.update(form_ok=False, why="gh api graphql")
-                elif method is None and fields:
-                    chk.update(form_ok=False, why="gh api with fields and no GET method")
-                elif method is not None and method != "GET":
-                    chk.update(form_ok=False, why=f"gh api with method {method}")
-                elif any(f == "--input" for f, _ in fields) or at_files:
-                    chk.update(form_ok=False, why="gh api reading a file (--input or a @file field)")
-            return chk
-        flags = GH_READS.get(sub)
-        if flags is None:
-            return None
-        scan = flags.scan(seg.args)
-        chk = self._check("gh " + " ".join(sub), flags_ok=scan.ok, why=scan.why)
-        chk["paths"] = self._at_values(seg.args, seg.base) + [(f, seg.base) for f in scan.files]
-        return chk
-
-    @staticmethod
-    def _at_values(args, base):
-        """file://, fileb:// and @ values as paths (aws parameter files are refused outright, see _aws_param_file)."""
-        out = []
-        for a in args:
-            v = a.partition("=")[2] if a.startswith("-") and "=" in a else a
-            for prefix in ("fileb://", "file://", "@"):
-                if v.startswith(prefix):
-                    out.append((v[len(prefix):], base))
-                    break
-        return out
-
-    def _aws(self, seg):
-        if len(seg.sub) < 2:
-            return None
-        service, op = seg.sub[0], seg.sub[1]
-        named = (service, op) in (("s3", "ls"), ("s3", "cp"), ("sts", "get-caller-identity"),
-                                  ("logs", "filter-log-events"), ("logs", "get-log-events"))
-        if not (named or op.startswith(("describe-", "get-", "list-"))):
-            return None
-        ok, why, pos, names = aws_scan(seg.sub, seg.args)
-        chk = self._check(f"aws {service} {op}", flags_ok=ok, why=why)
-        if ok and (service, op) == ("s3", "cp"):
-            if not (len(pos) == 2 and pos[0].startswith("s3://") and pos[1] == "-") or \
-                    any(n not in AWS_S3_CP_READ and n not in AWS_GLOBALS for n in names):
-                chk.update(form_ok=False, why="aws s3 cp other than s3://… -")
-        elif ok and len(pos) > AWS_ARITY.get((service, op), 0):
-            chk.update(form_ok=False, why=f"aws {service} {op} with too many operands")
-        if (service, op) in (("s3api", "get-object"), ("s3api", "get-object-torrent")):
-            chk.update(form_ok=False, why="aws s3api get-object writes an outfile")
-        if _aws_param_file(seg.args):
-            chk.update(form_ok=False, why="aws parameter file")
-        chk["paths"] = self._at_values(seg.args, seg.base)
-        return chk
-
-    def _terraform(self, seg):
-        sub = tuple(seg.sub)
-        if sub[:1] == ("state",):
-            sub = sub[:2]
-        else:
-            sub = sub[:1]
-        allowed = TF_READS.get(sub)
-        if allowed is None:
-            return None
-        chk = self._check("terraform " + " ".join(sub))
-        ops, files, k, args = [], [], 0, seg.args
-        while k < len(args):
-            a = args[k]
-            if a.startswith("-"):
-                name, eq, val = a.lstrip("-").partition("=")
-                kind = allowed.get("-" + name)
-                if kind is None:
-                    chk.update(flags_ok=False, why=f"terraform flag {a} is not on the allowlist")
-                    break
-                if kind == FLAG and eq:
-                    chk.update(flags_ok=False, why=f"terraform flag {a} takes no value")
-                if kind != FLAG and not eq:
-                    if k + 1 >= len(args):
-                        chk.update(flags_ok=False, why=f"terraform flag {a} without a value")
-                        break
-                    k += 1
-                    val = args[k]
-                if kind == FILE:
-                    files.append(val)
-            else:
-                ops.append(a)
-            k += 1
-        dirs, base = self._dir_paths(seg)
-        paths = dirs + [(f, base) for f in files]
-        if sub == ("show",):
-            paths += [(o, base) for o in ops]
-            if len(ops) > 1:
-                chk.update(form_ok=False, why="terraform show with more than one operand")
-        elif sub in (("validate",), ("version",)) and ops:
-            chk.update(form_ok=False, why=f"terraform {sub[0]} with operands")
-        chk["paths"] = paths
-        return chk
-
-    def _allow_match(self, seg):
-        norm = seg.norm
-        return any(norm[:len(r)] == r for r in self.allow_rules)
-
-    # -- predicates (plan §4)
-
-    def known_read(self, seg):
-        if not seg.plain or seg.opaque or not self._exec_ok(seg):
-            return False
-        chk = self.builtin(seg)
-        if chk is not None:
-            return chk["flags_ok"] and chk["form_ok"]
-        return self._allow_match(seg)
-
-    def allow_hit(self, seg):
-        if not seg.plain or seg.opaque or not self._qualified_ok(seg) or not self._allow_match(seg):
-            return False
-        chk = self.builtin(seg)
-        return chk is None or chk["flags_ok"]
-
-    @staticmethod
-    def plain_outputs(seg):
-        return all(t == "/dev/null" for t in seg.outputs)
-
-    @staticmethod
-    def _secret_op(seg):
-        """Name-based secret reads (plan §4 `sensitive`, first bullet); best effort over large APIs."""
-        name, sub, args = seg.name, seg.sub, seg.args
-        # aws takes unique prefixes, so --with-d is --with-decryption
-        if name == "aws" and any(a.startswith("--") and len(a) > 2 and
-                                 "with-decryption".startswith(a[2:].partition("=")[0]) for a in seg.argv):
-            return "--with-decryption"
-        if name == "aws" and _aws_param_file(seg.argv):
-            return "aws parameter file"
-        if name == "aws" and len(sub) >= 2 and (sub[0] == "secretsmanager" or
-                                                any(w in sub[1].casefold() for w in AWS_SECRET_WORDS)):
-            return f"aws {sub[0]} {sub[1]} returns secrets"
-        if name == "terraform":
-            if sub[:1] == ["output"] or sub[:2] == ["state", "pull"]:
-                return f"terraform {' '.join(sub[:2] if sub[:1] == ['state'] else sub[:1])} returns secrets"
-            if sub[:1] == ["show"] and any(a.lstrip("-").split("=")[0] == "json" for a in args):
-                return "terraform show -json returns secrets"
-        if name == "kubectl" and sub[:1] in (["get"], ["describe"]) and any(
-                item.casefold().startswith("secret") or item.casefold() == "all"
-                for a in args for item in re.split(r"[,/=]", a)):
-            return "kubectl secret read"
-        # the other way to select a Secret: a manifest names its kind (pflag: no abbreviations, so letters suffice)
-        if name == "kubectl" and sub[:1] in (["get"], ["describe"]) and any(
-                a.partition("=")[0] in ("--filename", "--kustomize", "--recursive") or
-                set(_kubectl_cluster(a)) & set("fkR") for a in args):
-            return "kubectl manifest selector"
-        if name == "kubectl":
-            why = _kubectl_raw_or_printer(args)
-            if why:
-                return why
-        if name == "gh" and sub[:2] == ["auth", "status"] and any(
-                a in ("-t", "--show-token") or a.startswith("--show-token=") or
-                (re.fullmatch(r"-[at]+", a) and "t" in a) for a in args):
-            return "gh auth status --show-token"
-        return None
-
-    def _class_paths(self, seg):
-        """The segment's path operands by command class (plan §4 `sensitive`), with their bases."""
-        chk = self.builtin(seg)
-        if chk is not None:
-            return chk["paths"]
-        dirs, base = self._dir_paths(seg)
-        if seg.name in ("gh", "aws", "kubectl", "terraform"):
-            return dirs + self._at_values(seg.args, seg.base)
-        if seg.name == "git":
-            return dirs + [(a, base) for a in seg.args if not a.startswith("-")] + \
-                [(a.partition("=")[2], base) for a in seg.args if a.startswith("-") and "/" in a.partition("=")[2]]
-        return []
-
-    def sensitive(self, seg):
-        """A reason when the segment reads secrets or a path outside the roots, else None."""
-        why = self._secret_op(seg)
-        if why:
-            return why
-        for t in seg.inputs:
-            if not self.in_roots(t, seg.base):
-                return f"input redirection from {t} outside the read roots"
-        chk = self.builtin(seg)
-        if chk is not None and chk["sensitive"]:
-            return chk["sensitive"]
-        for text, base in self._class_paths(seg):
-            if not self.in_roots(text, base):
-                return f"path {text} outside the read roots"
-        return None
-
-    def remote_write(self, seg):
-        """A known mutation (plan §4 `remote_write`), or None."""
-        name, sub, args = seg.name, seg.sub, seg.args
-        if name == "git" and sub[:1] == ["push"]:
-            return "git push"
-        if name == "gh" and len(sub) >= 2 and sub[1] in GH_WRITES.get(sub[0], ()):
-            return f"gh {sub[0]} {sub[1]}"
-        if name == "gh" and sub[:1] == ["api"]:
-            scan, endpoint, method, fields = self._gh_api(args)
-            if not scan.ok:
-                if self._gh_api_raw_write(args):
-                    return "gh api with a write method or fields"
-            elif endpoint != "graphql" and ((method is not None and method != "GET") or (fields and method is None)):
-                return "gh api with a write method or fields"
-        if name == "aws" and len(sub) >= 2:
-            service, op = sub[0], sub[1]
-            if op.casefold().startswith(AWS_WRITE_PREFIXES):
-                return f"aws {service} {op}"
-            if service == "s3":
-                if op in ("rm", "rb", "mb"):
-                    return f"aws s3 {op}"
-                if op in ("cp", "sync", "mv"):
-                    ok, _, pos, _ = aws_scan(sub, args)
-                    if not ok:
-                        # broad side: any s3:// word after another operand, or two of them (mv: any)
-                        pos = [a for a in args if not a.startswith("-") or a == "-"]
-                        s3 = [k for k, a in enumerate(pos) if a.startswith("s3://")]
-                        if s3 and (op == "mv" or len(s3) > 1 or s3[-1] > 0):
-                            return f"aws s3 {op}"
-                    elif op == "mv" and any(p.startswith("s3://") for p in pos):
-                        return "aws s3 mv"
-                    elif op in ("cp", "sync") and any(p.startswith("s3://") for p in pos[1:]):
-                        return f"aws s3 {op} to s3"
-        if name == "terraform":
-            key = tuple(sub[:2]) if sub[:1] == ["state"] else tuple(sub[:1])
-            if key in TF_WRITES:
-                return "terraform " + " ".join(key)
-        if name in ("npm", "pnpm") and sub[:1] == ["publish"]:
-            return f"{name} publish"
-        if name == "yarn" and (sub[:1] == ["publish"] or sub[:2] == ["npm", "publish"]):
-            return "yarn publish"
-        if name == "kubectl":
-            if sub[:1] and sub[0] in KUBECTL_WRITES:
-                return f"kubectl {sub[0]}"
-            if sub[:1] == ["rollout"] and len(sub) > 1 and sub[1] in KUBECTL_ROLLOUT_WRITES:
-                return f"kubectl rollout {sub[1]}"
-        return None
-
-    def deny_hit(self, text, p=None, rules=None):
-        """The matching `--deny-shell` rule (parsed or raw match), or None."""
-        p = p if p is not None else self.parse(text)
-        for rule in (self.deny_shell if rules is None else rules):
-            tokens = rule_tokens(rule)
-            if tokens and (_parsed_hit(p, tokens) or raw_hit(text, tokens)):
-                return rule
-        return None
-
-    def self_control(self, text, p=None):
-        return self.deny_hit(text, p, SELF_RULES)
-
-    def _relative_after_break(self, seg):
-        targets = seg.inputs + seg.outputs + [t for t, _ in self._class_paths(seg)]
-        return any(not os.path.isabs(t) and t != "/dev/null" for t in targets)
-
-    # -- decision functions (plan §4)
-
-    def _deny_checks(self, text, p, self_check):
-        rule = self.deny_hit(text, p)
-        if rule is None and self_check:
-            rule = self.self_control(text, p)
-        if rule is not None:
-            return Decision("deny", DENY_FEEDBACK.format(rule=rule))
-        return None
-
-    def decide_shell_read(self, text):
-        if not self.allow_shell:
-            return Decision("deny", "shell is not offered at this level")
-        p = self.parse(text)
-        d = self._deny_checks(text, p, True)
-        if d:
-            return d
-        if not p.decidable:
-            return Decision("caller", f"undecidable: {p.undecidable}")
-        for seg in p.segments:
-            why = self.remote_write(seg)
-            if why:
-                return Decision("deny", f"{why} is a remote write; leave it to the caller")
-        if p.cd_untracked:
-            return Decision("caller", "a cd, pushd or popd outside the tracked cd prefix")
-        for seg in p.segments:
-            if seg.after_break and self._relative_after_break(seg):
-                return Decision("caller", "a relative path after the tracked cd prefix was broken")
-        for seg in p.segments:
-            if seg.opaque:
-                return Decision("caller", f"{seg.name} runs another command")
-            why = self.sensitive(seg)
-            if why:
-                return Decision("caller", why)
-        for seg in p.segments:
-            if not self.known_read(seg):
-                return Decision("caller", f"{' '.join(seg.norm[:3])} is not a known read")
-        return Decision("approve", "known read")
-
-    def decide_shell_auto(self, text):
-        p = self.parse(text)
-        d = self._deny_checks(text, p, True)
-        if d:
-            return d
-        if p.decidable and p.cd_untracked:
-            return Decision("judge", "a cd, pushd or popd outside the tracked cd prefix")
-        if p.decidable and all(self.allow_hit(s) and self.plain_outputs(s) for s in p.segments):
-            return Decision("approve", "matches --allow-shell")
-        return Decision("judge", f"undecidable: {p.undecidable}" if not p.decidable else "not decided by the rules")
-
-    def decide_shell_all(self, text):
-        p = self.parse(text)
-        d = self._deny_checks(text, p, False)
-        return d or Decision("approve", "all")
-
-    def decide_shell(self, text, level=None):
-        level = level or self.level
-        return {"read": self.decide_shell_read, "auto": self.decide_shell_auto, "all": self.decide_shell_all}[level](
-            text)
-
-    def decide_bash_input(self, level, text, every=None):
-        """`text` is the input, or None when the arguments carry no single input; `every` is all their string
-        values, which the deny checks also cover."""
-        for extra in ([every] if every and every != text else []):
-            d = self._deny_checks(extra, self.parse(extra), level != "all")
-            if d:
-                return d
-        if text is None:
-            return {"read": Decision("caller", "write_bash without a single input"),
-                    "auto": Decision("judge", "write_bash without a single input"),
-                    "all": Decision("deny", "policy error: write_bash without a single input")}[level]
-        if level == "read":
-            return self.decide_shell_read(text)
-        p = self.parse(text)
-        d = self._deny_checks(text, p, level == "auto")
-        if d:
-            return d
-        return Decision("judge", "input to a running shell") if level == "auto" else Decision("approve", "all")
-
-    def _write_bash(self, level, args):
-        return self.decide_bash_input(level, *_bash_inputs(args))
-
-    def decide_path_read(self, args, tool=None):
-        """In-root check of a path tool's arguments (plan §4, amended): `view` and typed reads need a string path;
-        a glob pattern must fit the glob grammar, and its static prefixes are checked under every search directory."""
-        paths = []
-        for key in ("path", "paths"):
-            v = _get(args, key)
-            if v is None:
-                continue
-            if isinstance(v, str):
-                paths.append(v)
-            elif isinstance(v, (list, tuple)) and all(isinstance(x, str) for x in v):
-                paths += list(v)
-            else:
-                return Decision("caller", f"unreadable {key} argument")
-        if tool in ("view", "read") and not isinstance(_get(args, "path"), str):
-            return Decision("caller", f"{tool} without a path")
-        for path in paths:
-            if not self.native_in_roots(path):
-                return Decision("caller", f"path {path} outside the read roots")
-        if tool == "glob":
-            why, statics = _glob_statics(_get(args, "pattern"))
-            if why:
-                return Decision("caller", why)
-            for static in statics:
-                for base in paths or ["."]:
-                    target = static if static.startswith("/") else base.rstrip("/") + "/" + static
-                    if not self.native_in_roots(target):
-                        return Decision("caller", f"glob pattern reaches {target} outside the read roots")
-        return Decision("approve", "in-root read")
+    def _deny_again(self, text):
+        """The deny list again for a reused verdict: deny entries never pass."""
+        d = self.decide_shell(text, allow=False) if text is not None else None
+        return d if d is not None and d.verdict == "deny" else None
 
     # -- the preToolUse hook
 
@@ -2072,26 +635,19 @@ class Policy:
             return self._hook_out(Decision("deny", f"{tool} is not available in this run"), tool, args, inp)
         if lvl == "read" and tool not in self.level_tools():
             return self._hook_out(Decision("deny", f"{tool} is not offered at the read level"), tool, args, inp)
-        if tool in PATH_TOOLS:
-            return self._hook_out(self.decide_path_read(args, tool), tool, args, inp) if lvl == "read" else None
-        if tool in WRITE_TOOLS:
-            return None
         if tool == "bash":
             return self._hook_out(self.decide_shell(_get(args, "command", default="")), tool, args, inp)
         if tool == "write_bash":
-            return self._hook_out(self._write_bash(lvl, args), tool, args, inp)
-        if tool in SHELL_SIDE_TOOLS or tool in WEB_TOOLS or tool in AGENT_TOOLS or tool == "ask_user":
-            return None
-        if lvl == "read":
-            return self._hook_out(Decision("deny", f"{tool} is not offered at the read level"), tool, args, inp)
-        if lvl == "auto":
-            return {"permissionDecision": "ask", "permissionDecisionReason": f"{tool} needs a decision"}
-        return None
+            return self._hook_out(self._write_bash(args), tool, args, inp)
+        if tool in SHELL_SIDE_TOOLS or tool in AGENT_TOOLS or tool == "ask_user":
+            return None  # plumbing: a running shell's output, subagents (whose own calls come here), questions
+        # everything else reaches the judge: the runtime's own defaults would run some reads and fetches unasked
+        return self._hook_out(_judge(f"{tool} needs a decision"), tool, args, inp)
 
     # -- the permission handler
 
     def _classify(self, request):
-        """(operation class, normalised target, tool) of a permission request (plan §4 verdict reuse)."""
+        """(operation class, normalised target, tool) of a permission request, for verdict reuse."""
         kind = _get(request, "kind")
         kind = _value(kind)
         if kind == "shell":
@@ -2107,6 +663,8 @@ class Policy:
                 return "read-path", self._real_paths(_paths_of(args)), tool
             if tool in WRITE_TOOLS:
                 return "write-path", self._real_paths(_write_paths(tool, args)), tool
+            if tool == "web_fetch":  # the typed url request that follows reuses the verdict
+                return "url", _get(args, "url") or "", tool
             return f"tool:{tool}", json.dumps(args, sort_keys=True, default=str), tool
         if kind == "write":
             names = [_get(request, "file_name", "fileName")]
@@ -2146,11 +704,10 @@ class Policy:
         return None
 
     def decide_permission(self, request, invocation=None):
-        """The handler's verdict before any caller wait: deny, approve or caller (a judge result already mapped by
-        judge_verdict). A verdict reused for the same tool call has `reused` set."""
+        """The handler's verdict before any caller wait: deny, approve or caller (the judge's result already mapped
+        by judge_verdict). A verdict reused for the same tool call has `reused` set."""
         invocation = invocation or {}
         cls, target, tool = self._classify(request)
-        text = self._shell_text(request)
         tcid = _get(request, "tool_call_id", "toolCallId")
         if self._bypass(request):
             d = Decision("deny", "a sandbox-bypass request is refused while the sandbox is on")
@@ -2158,14 +715,16 @@ class Policy:
             return d
         prev = self.verdicts.get((tcid, cls, target)) if tcid and cls in REUSE_CLASSES and target else None
         if prev is not None:
-            again = self._deny_checks(text, self.parse(text), self.level != "all") if text is not None else None
+            again = self._deny_again(self._shell_text(request))
             if again:
                 return again
-            d = Decision(prev.verdict, prev.reason, prev.stage, prev.judge)
+            d = Decision(prev.verdict, prev.reason, prev.stage, prev.judge, prev.list)
             d.reused = True
             return d
         d = self._decide_kind(request)
         self._check_mismatch(tcid, cls, target, d)
+        if d.verdict == "judge" and not self.judge:
+            return Decision("caller", f"{d.reason} (the judge is off)", "judge")
         if d.verdict == "judge":
             v, judge = judge_verdict(invocation)
             explanation = judge and (judge.get("rationale") or judge.get("reason") or judge.get("message"))
@@ -2177,8 +736,7 @@ class Policy:
 
     def _check_mismatch(self, tcid, cls, target, d):
         """The hook and the handler disagree on the same call and operation class (another class is another
-        question: one bash call can bring a shell and a read request; another target of the same class is a real
-        mismatch, M7)."""
+        question: one bash call can bring a shell and a read request)."""
         if tcid and self.hook_verdicts.get(tcid, (None, None))[1] == cls:
             hook = self.hook_verdicts[tcid][0]
             if (hook == "deny") != (d.verdict == "deny") or (hook == "approve") != (d.verdict == "approve"):
@@ -2186,7 +744,7 @@ class Policy:
 
     def _decide_kind(self, request):
         kind = _value(_get(request, "kind"))
-        lvl = self.level
+        read = self.level == "read"
         if kind == "shell":
             return self.decide_shell(_get(request, "full_command_text", "fullCommandText") or "")
         if kind == "hook":
@@ -2195,29 +753,19 @@ class Policy:
             if tool == "bash":
                 return self.decide_shell(_get(args, "command") or "")
             if tool == "write_bash":
-                return self._write_bash(lvl, args)
-            if tool in PATH_TOOLS:
-                return self.decide_path_read(args, tool) if lvl == "read" else \
-                    Decision("judge" if lvl == "auto" else "approve", "path tool")
-            if lvl == "read":
+                return self._write_bash(args)
+            if read and tool not in self.level_tools():
                 return Decision("deny", f"{tool} is not offered at the read level")
-            return Decision("judge" if lvl == "auto" else "approve", f"{tool}")
-        if kind == "read":
-            if lvl == "read":
-                return self.decide_path_read({"path": _get(request, "path")}, "read")
-            return Decision("judge" if lvl == "auto" else "approve", "read request")
-        if kind == "url":
-            return Decision("approve", "web access (documented caveat at read)") if lvl != "auto" else \
-                Decision("judge", "url request")
+            return _judge(f"{tool}")
         if kind in PERMISSION_KINDS:
-            if lvl == "read":
+            if read and kind not in READ_KINDS:
                 return Decision("deny", f"{kind} requests are refused at the read level")
-            return Decision("judge" if lvl == "auto" else "approve", f"{kind} request")
+            return _judge(f"{kind} request")
         return Decision("deny", f"unknown permission kind {kind!r}")
 
     async def on_permission(self, request, invocation=None):
-        """Plan §4 permission handler: {"kind": "approve-once"} or {"kind": "reject", "feedback"}; any exception
-        rejects. A caller decision waits for approve/deny or the approval timeout."""
+        """{"kind": "approve-once"} or {"kind": "reject", "feedback"}; any exception rejects. A caller decision
+        waits for approve/deny or the approval timeout."""
         try:
             d = self.decide_permission(request, invocation)
             cls, target, tool = self._classify(request)
@@ -2234,18 +782,23 @@ class Policy:
                 self._record(d, tool=tool, target=target, tool_call_id=tcid, agent_id=agent)
         except Exception as e:  # noqa: BLE001 - a handler failure must refuse
             d = Decision("deny", f"policy error: {e.__class__.__name__}")
-            self._record(d, tool=str(_value(_get(request, "kind"))), target="", tool_call_id=None, agent_id=None)
+            try:  # the id makes the denial count against that call; the request may be what broke the handler
+                kind, tcid = _value(_get(request, "kind")), _get(request, "tool_call_id", "toolCallId")
+            except Exception:  # noqa: BLE001
+                kind, tcid = None, None
+            self._record(d, tool=str(kind), target="", tool_call_id=tcid if isinstance(tcid, str) else None,
+                         agent_id=None)
         if d.verdict == "approve":
             return {"kind": "approve-once"}
         return {"kind": "reject", "feedback": d.reason}
 
     async def _caller_once(self, request, d, cls, tool, target, tcid, agent):
         """One approval per call, class and target: a matching request that comes while the first waits gets its
-        verdict (AC-C11)."""
+        verdict."""
         key = (tcid, cls, target) if tcid and cls in REUSE_CLASSES and target else None
         if key in self.asking:
             prev = await asyncio.shield(self.asking[key])
-            again = Decision(prev.verdict, prev.reason, prev.stage, prev.judge)
+            again = Decision(prev.verdict, prev.reason, prev.stage, prev.judge, prev.list)
             again.reused = True
             return again
         fut = asyncio.get_running_loop().create_future() if key else None
@@ -2264,22 +817,29 @@ class Policy:
 
     async def _ask_caller(self, request, d, tool, target, tcid, agent):
         record = {"tool_call_id": tcid, "tool": tool, "target": target, "command": self._shell_text(request),
-                  "detail": _detail(request), "agent_id": agent, "stage": d.stage,
-                  "rule_reason": d.reason, "judge": d.judge, "created": self.clock()}
+                  "detail": _detail(request), "agent_id": agent, "stage": d.stage, "list": d.list,
+                  "reason": d.reason, "judge": d.judge, "created": self.clock()}
         a = self.approvals.add(record)
         await self.approvals.wait(a)
         stage = "caller" if a.resolution == "caller" else ("stop" if a.resolution in ("stop", "interrupt")
                                                            else "timeout")
-        return Decision(a.verdict, a.reason, stage, d.judge)
+        return Decision(a.verdict, a.reason, stage, d.judge, d.list)
 
     def _record(self, d, *, tool, target, tool_call_id, agent_id):
-        if self.level == "all" and d.verdict != "deny":
-            return
-        rec = {"tool_call_id": tool_call_id, "tool": tool, "target": target, "stage": d.stage,
+        rec = {"tool_call_id": tool_call_id, "tool": tool, "target": target, "stage": d.stage, "list": d.list,
                "verdict": "deny" if d.verdict == "deny" else "approve", "reason": d.reason, "judge": d.judge,
                "agent_id": agent_id}
         with self.lock:
+            # one record per call, its final verdict: a later refusal (a sandbox bypass) replaces an approval, and
+            # a refusal is final
+            prev = self.recorded.get(tool_call_id) if tool_call_id else None
+            if prev is not None and (prev["verdict"] == "deny" or prev["verdict"] == rec["verdict"]):
+                return
+            if prev is not None:
+                self.decisions.remove(prev)
             self.decisions.append(rec)
+            if tool_call_id:
+                self.recorded[tool_call_id] = rec
             if d.verdict == "deny":
                 self.denied.append({"tool_call_id": tool_call_id, "tool": tool, "target": target,
                                     "reason": d.reason})
@@ -2339,176 +899,6 @@ def _bash_input(args):
     return "" if text is None else text
 
 
-GLOB_META = re.compile(r"[*?\[{]")
-
-
-# Printer formats that read no file; *-file formats and --template may name one.
-KUBECTL_OUTPUTS = frozenset(("json", "yaml", "wide", "name"))
-KUBECTL_INLINE_OUTPUTS = ("custom-columns=", "jsonpath=", "jsonpath-as-json=", "go-template=", "template=")
-# Short flags that take a value: the rest of a cluster after one is its value, not more flags.
-KUBECTL_SHORT_VALUES = frozenset("nlLsfkc")
-
-
-def _kubectl_cluster(a):
-    """The flag letters of a short cluster: up to `=` or through the first flag that takes a value (its value is the
-    rest). An unknown value flag only adds letters, which can only ask the caller."""
-    if not a.startswith("-") or a.startswith("--"):
-        return ""
-    out = ""
-    for c in a[1:]:
-        if c == "=":
-            break
-        out += c
-        if c == "o" or c in KUBECTL_SHORT_VALUES:
-            break
-    return out
-
-
-def _kubectl_raw_or_printer(args):
-    """--raw (the apiserver decodes the URI, so its spelling proves nothing), --template, or an -o/--output value
-    outside the allowlist. pflag has no abbreviations; in a short cluster, -o takes the rest or the next word."""
-    for k, a in enumerate(args):
-        nxt = args[k + 1] if k + 1 < len(args) else None
-        name, eq, val = a.partition("=")
-        if name in ("--raw", "--flatten"):
-            return f"kubectl {name}"  # --flatten prints the kubeconfig's credentials, like config view --raw
-        if name == "--template":
-            return "kubectl --template"
-        if a.startswith("--"):
-            if name != "--output":
-                continue
-            out = val if eq else nxt
-        elif _kubectl_cluster(a).endswith("o"):
-            rest = a[len(_kubectl_cluster(a)) + 1:]
-            out = rest[1:] if rest.startswith("=") else (rest or nxt)
-        else:
-            continue
-        if out is None or not (out in KUBECTL_OUTPUTS or out.startswith(KUBECTL_INLINE_OUTPUTS)):
-            return f"kubectl output format {out}"
-    return None
-
-
-def _git_named_format(flag, value):
-    """A --pretty/--format/--group value that names a format other than a builtin."""
-    if flag not in ("--pretty", "--format", "--group") or value is None:
-        return False
-    if flag != "--group":
-        # empty and format:/tformat: values are user formats, never a name lookup
-        return bool(value) and not re.match(r"t?format:", value) and "%" not in value and \
-            value not in GIT_PRETTY_NAMES
-    if value in GIT_GROUP_NAMES or value.startswith("trailer:"):
-        return False
-    rest = value[len("format:"):] if value.startswith("format:") else value
-    return "%" not in rest and rest not in GIT_PRETTY_NAMES
-
-
-# The glob grammar (plan §4, amended). Model: the glob engine never yields `.` or `..` from a wildcard or class
-# (it walks entries, or protects a leading dot), so after the first wildcard only an explicit dot can traverse.
-_GLOB_SAFE = r"\w@+,%=-"
-_GLOB_ALPHABET = re.compile(r"[\w@+,%=. /*?\[\]{}-]+")
-# a class is non-negated; `-` only first, last or between two alphanumerics, so no range reaches `.` or `/`
-_GLOB_CLASS = r"\[(?![!^\]])-?(?:[^\W_]-[^\W_]|[\w@+,%=])+-?\]"
-_GLOB_TOKEN = re.compile(rf"\*|\?|{_GLOB_CLASS}|[{_GLOB_SAFE}]|\.")
-_GLOB_LITERAL = re.compile(rf"[{_GLOB_SAFE}]")
-GLOB_MAX_EXPANSIONS = 64
-GLOB_MAX_LENGTH, GLOB_MAX_DEPTH = 4096, 16  # bounds the recursion of _glob_expand
-
-
-def _brace_depth(p):
-    depth = deepest = 0
-    for c in p:
-        depth += (c == "{") - (c == "}")
-        deepest = max(deepest, depth)
-    return deepest
-
-
-def _glob_expand(p):
-    """Brace expansion with nesting; None when braces are unbalanced, hold a range (`..`), have fewer than two
-    alternatives, or expand past GLOB_MAX_EXPANSIONS."""
-    out, i = [""], 0
-    while i < len(p):
-        c = p[i]
-        if c == "}":
-            return None
-        if c != "{":
-            out = [o + c for o in out]
-            i += 1
-            continue
-        depth, j = 0, i
-        while j < len(p):
-            depth += (p[j] == "{") - (p[j] == "}")
-            if depth == 0:
-                break
-            j += 1
-        if j == len(p):
-            return None
-        if p.find("..", i + 1, j) >= 0:
-            return None
-        alts, d, start = [], 0, i + 1
-        for k in range(i + 1, j):
-            ch = p[k]
-            if ch == "," and d == 0:
-                if len(alts) + 1 >= GLOB_MAX_EXPANSIONS:
-                    return None  # a 65th alternative: stop before collecting the rest
-                alts.append(p[start:k])
-                start = k + 1
-                continue
-            d += (ch == "{") - (ch == "}")
-        alts.append(p[start:j])
-        if len(alts) < 2:
-            return None
-        exp = []
-        for a in alts:
-            e = _glob_expand(a)
-            if e is None or len(exp) + len(e) > GLOB_MAX_EXPANSIONS:
-                return None
-            exp += e
-        if len(out) * len(exp) > GLOB_MAX_EXPANSIONS:
-            return None
-        out = [o + e for o in out for e in exp]
-        i = j + 1
-    return out
-
-
-def _glob_component_ok(c):
-    """A component after the first wildcard: `**`, or safe literals, `*`, `?`, dot-free non-negated classes and `.`,
-    where a leading `.` must be followed by a safe literal (`.github`, `.e*`; not `.`, `..`, `.*`, `.?`)."""
-    if c == "**":
-        return True
-    k, toks = 0, []
-    while k < len(c):
-        m = _GLOB_TOKEN.match(c, k)
-        if not m:
-            return False
-        toks.append(m.group())
-        k = m.end()
-    if not toks:
-        return False
-    if toks[0] == ".":
-        return len(toks) > 1 and _GLOB_LITERAL.fullmatch(toks[1]) is not None
-    return True
-
-
-def _glob_statics(pattern):
-    """(a reason to ask the caller, or None; the static prefixes of every brace expansion)."""
-    if not isinstance(pattern, str) or not pattern or not _GLOB_ALPHABET.fullmatch(pattern):
-        return "glob pattern outside the safe grammar", []
-    if len(pattern) > GLOB_MAX_LENGTH or _brace_depth(pattern) > GLOB_MAX_DEPTH:
-        return "glob pattern too long or too deeply nested", []
-    pats = _glob_expand(pattern)
-    if pats is None:
-        return "glob brace group outside the safe grammar", []
-    statics = []
-    for p in pats:
-        comps = p.split("/")
-        first = next((k for k, c in enumerate(comps) if GLOB_META.search(c)), len(comps))
-        for c in comps[first:]:
-            if not _glob_component_ok(c):
-                return f"glob component {c!r} outside the safe grammar", []
-        statics.append("/".join(comps[:first]) or ("/" if p.startswith("/") else "."))
-    return None, statics
-
-
 def _paths_of(args):
     out = []
     for key in ("path", "paths"):
@@ -2542,7 +932,20 @@ def _target_text(tool, args):
     return json.dumps(args, sort_keys=True, default=str)
 
 
+DETAIL_CAP = 4096  # characters of one string the caller is shown
+
+
+def _capped(x):
+    if isinstance(x, str):
+        return x if len(x) <= DETAIL_CAP else x[:DETAIL_CAP] + f"… [truncated: {len(x)} characters]"
+    if isinstance(x, dict):
+        return {k: _capped(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_capped(v) for v in x]
+    return x
+
+
 def _detail(request):
     diff = _get(request, "diff")
-    return {"intention": _get(request, "intention"), "diff": diff[:4096] if isinstance(diff, str) else None,
-            "url": _get(request, "url"), "tool_args": _get(request, "tool_args", "toolArgs")}
+    return {"intention": _get(request, "intention"), "diff": diff[:DETAIL_CAP] if isinstance(diff, str) else None,
+            "url": _get(request, "url"), "tool_args": _capped(_get(request, "tool_args", "toolArgs"))}

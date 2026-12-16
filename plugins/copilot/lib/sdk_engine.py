@@ -42,13 +42,13 @@ ENV_FILE = "runtime-env.json"
 
 
 class GateFailed(Exception):
-    def __init__(self, reason, message):
+    def __init__(self, reason, message, auth=None):
         super().__init__(message)
-        self.reason = reason
+        self.reason, self.auth = reason, auth
 
 
 def check_env(env):
-    """No token variable may reach the runtime: each replaces Copilot's stored login."""
+    """With `account` set no token variable may reach the runtime: each replaces Copilot's stored login."""
     final = set(env) | set(SDK_ADDED)
     leaked = [name for name in TOKEN_VARS if name in final]
     if leaked:
@@ -62,7 +62,8 @@ def make_client(req, env_file=None):
         raise GateFailed("engine_mismatch", f"the pinned Copilot runtime {runtime} is missing or not executable; "
                                             "run copilot-delegate-setup --wait")
     env = dict(req["env"])
-    check_env(env)
+    if req.get("expected"):
+        check_env(env)
     env_file = env_file or write_env_file(req, env)
     conn = RuntimeConnection.for_spawned_stdio(
         path=sys.executable, args=["-I", SHIM, req["pid_file"], req["stderr_log"], env_file, runtime], env=env,
@@ -90,10 +91,13 @@ def same_host(a, b):
 
 
 def check_account(auth, expected):
+    """Copilot must be logged in; when the config sets an account, as that user."""
     got = {"is_authenticated": auth.is_authenticated, "auth_type": auth.auth_type, "host": auth.host,
            "login": auth.login}
     if auth.is_authenticated is not True:
         problem = "Copilot is not logged in"
+    elif expected is None:
+        return got
     elif auth.auth_type != "user":
         problem = f"Copilot authenticates as {auth.auth_type!r}, not as a user login"
     elif not auth.login:
@@ -103,8 +107,10 @@ def check_account(auth, expected):
                    f"{expected['login']} on {expected['host']}")
     else:
         return got
-    raise GateFailed("account_mismatch", f"{problem}; run `copilot login` as the expected account or change it with "
-                                         "`copilot-delegate doctor --set-account LOGIN`")
+    if expected is None:
+        raise GateFailed("account_mismatch", f"{problem}; run `copilot login`", got)
+    raise GateFailed("account_mismatch", f"{problem}; run `copilot login` as the expected account or change "
+                                         "`account` in the copilot-delegate config", got)
 
 
 def model_entry(m):
@@ -213,7 +219,8 @@ async def operate(command, req):
 
         return await asyncio.wait_for(work(), work_budget)
     except GateFailed as e:
-        return {"ok": False, "failure_reason": e.reason, "error": str(e), "stage": stage[0]}
+        return {"ok": False, "failure_reason": e.reason, "error": str(e), "stage": stage[0],
+                **({"auth": e.auth} if e.auth else {})}
     except asyncio.TimeoutError:
         return {"ok": False, "failure_reason": "timeout", "stage": stage[0],
                 "error": f"the Copilot runtime did not answer within {work_budget:g} s (at {stage[0]})"}
@@ -231,18 +238,19 @@ async def operate(command, req):
 
 # --- runs (plan §3 Run lifecycle) -------------------------------------------------------------------------------
 
-MODES = {"read": "manual", "auto": "assisted", "all": "manual"}
+# Both levels: the judge (assisted) decides what the permission lists leave; `read` adds the sandbox.
+MODE = "assisted"
 GATE_TIMEOUT = 60
-SAMPLE_TIMEOUT = 10
-ABORT_TIMEOUT = 5
-STOP_TIMEOUT = 10
+SAMPLE_TIMEOUT = control.scaled(10)
+ABORT_TIMEOUT = control.scaled(5)
+STOP_TIMEOUT = control.scaled(control.STOP_SECONDS)
 # Our preToolUse answer is bounded whatever the policy does: the SDK turns a raising hook into "no decision".
 HOOK_BOUND = 30
 MONITOR_INTERVAL = 0.5
 # Both wordings seen from 1.0.122: an effort the model lacks, and a model without effort levels.
 UNSUPPORTED_EFFORT = re.compile(r"Reasoning effort \S+ is not supported|does not support reasoning effort", re.I)
 # How long a stop, interrupt or timeout waits for the handlers it resolved to send their answers to the runtime.
-DRAIN_TIMEOUT = 2
+DRAIN_TIMEOUT = control.scaled(2)
 WAITING = "waiting.json"
 
 
@@ -252,33 +260,22 @@ def session_options(req, on_request, on_pre_tool_use, resume=False, on_user_inpu
     level = req["level"]
     permissions = {"on_request": on_request}
     if not resume:
-        permissions["mode"] = MODES[level]
+        permissions["mode"] = MODE
     if req.get("sandbox"):
         permissions["sandbox"] = SandboxConfig.from_dict(req["sandbox"])
     inference = {}
     if req.get("effort"):
         inference["reasoning_effort"] = req["effort"]
-    if req.get("long_context"):
-        inference["context_tier"] = "long_context"
     opts = {"model": req["model"], "working_directory": req["cwd"], "permissions": permissions,
             "hooks": {"handlers": {"on_pre_tool_use": on_pre_tool_use}, "enable_repository_hooks": False,
                       "enable_host_hooks": False},
-            "tools": policy_mod.tools_option(level, req["subagents"], req["allow_shell"], req.get("ask", False)),
+            "tools": policy_mod.tools_option(level, req["subagents"], req.get("ask", False)),
             "filesystem": {"additional_directories": list(req["add_dirs"])},
             "git": {"coauthor_enabled": False}, "mcp": {"disabled_servers": list(req["disabled_servers"])},
             "skills": {"enabled": False}, "extensions": {"enabled": False}, "enable_config_discovery": False,
             "events": {"streaming": True}}
     if inference:
         opts["inference"] = inference
-    instructions = {}
-    if not req.get("instructions", True):
-        instructions["skip_custom_instructions"] = True
-    if req.get("instructions_dirs"):
-        instructions["directories"] = list(req["instructions_dirs"])
-    if instructions:
-        opts["instructions"] = instructions
-    if req.get("system_append"):
-        opts["system_message"] = {"mode": "append", "content": req["system_append"]}
     if req.get("ask"):
         opts["interaction"] = {"on_user_input_request": on_user_input}
     return opts
@@ -457,7 +454,7 @@ class Waiting:
         data = {"id": a.id, "tool_call_id": a.record.get("tool_call_id"), "tool": a.record.get("tool"),
                 "target": a.record.get("target")}
         if kind == "add":
-            data.update({k: a.record.get(k) for k in ("command", "agent_id", "stage", "rule_reason", "judge")},
+            data.update({k: a.record.get(k) for k in ("command", "agent_id", "stage", "list", "reason", "judge")},
                         deadline=stamp_time(a.deadline))
         else:
             data.update(resolution=a.resolution, verdict=a.verdict, reason=a.reason)
@@ -626,17 +623,16 @@ async def run_session(client, req, started, rec, state, host):
         answer = await asyncio.wait_for(client.rpc.sandbox.get_host_support(), gt)
         state["host_support"] = answer.to_dict()
         try:
-            sandbox_config.check_host_support(state["host_support"], req.get("deny_paths"))
+            sandbox_config.check_host_support(state["host_support"])
         except sandbox_config.Unsupported as e:
             raise GateFailed("sandbox_unsupported", str(e)) from None
     waiting = state["waiting"] = Waiting(req.get("run_dir"), rec)
-    pol = policy_mod.Policy(req["level"], cwd=req["cwd"], home=req["env"]["HOME"], path=req["env"]["PATH"],
-                            roots=req["roots"], allow_shell=req["allow_shell"], deny_shell=req["deny_shell"],
-                            subagents=req["subagents"], ask=bool(req.get("ask")), sandbox=bool(req.get("sandbox")),
-                            approval_timeout=req.get("approval_timeout", 600), ask_timeout=req.get("ask_timeout", 300),
+    pol = policy_mod.Policy(req["level"], cwd=req["cwd"], home=req["env"]["HOME"],
+                            permissions=req.get("permissions"), subagents=req["subagents"], ask=bool(req.get("ask")),
+                            approval_timeout=req.get("approval_timeout", 600), ask_timeout=req.get("ask_timeout", 600),
                             run_deadline=req["deadline"], on_decision=record_decision(rec),
                             on_waiting=waiting.publish, on_approval=waiting.on_approval,
-                            on_question=waiting.on_question)
+                            on_question=waiting.on_question, first_ids=req.get("first_ids"))
     waiting.pol = pol
     state["policy"] = pol
     inflight = state["inflight"] = Inflight()
@@ -664,13 +660,16 @@ async def run_session(client, req, started, rec, state, host):
                                             f"{session.session_id}, not {req['session_id']}")
     if req.get("resume"):
         stage[0] = "mode"
-        await asyncio.wait_for(resume_mode(session, req["level"], state["warnings"], rec), gt)
+        pol.judge = await asyncio.wait_for(resume_mode(session, state["warnings"], rec), gt)
     else:
         result = session.permission_mode_result
         rec.own(sdk_events.MODE, {"on": "create", "mode": mode_value(getattr(result, "mode", None)),
                                   "success": getattr(result, "success", None)})
-        check_mode(req["level"], mode_value(getattr(result, "mode", None)), getattr(result, "success", None),
-                   state["warnings"])
+        pol.judge = check_mode(mode_value(getattr(result, "mode", None)), getattr(result, "success", None),
+                               state["warnings"])
+    if pol.judge:
+        stage[0] = "judge"
+        await instruct_judge(session, state["warnings"], gt)
     await sample(session, rec, "baseline", gt)
     ctl = state["control"] = Control(req.get("run_dir"), rec, session, state, gt, req.get("schema"))
     stage[0] = "send"
@@ -690,16 +689,12 @@ async def run_session(client, req, started, rec, state, host):
 async def converse(ctl, session, rec, stage, req, host):
     """The run's turns after the first send, until the run-end rule holds: the session is idle, every message sent
     is confirmed and the FIFO is empty; then the next enqueued message, else the follow-up when one is wanted, else
-    the end. An interrupt without a message ends it at once."""
-    followed = not req.get("followup")
+    the end."""
+    followed = False
     while True:
         stage[0] = "turn"
         await ctl.settled()
-        if ctl.ending:
-            return
         await sample(session, rec, "idle")
-        if ctl.ending:
-            return
         if not ctl.quiet():
             continue
         if ctl.fifo:
@@ -725,7 +720,7 @@ async def followup(ctl, session, rec, stage, req, host):
     whose check found no need (an answer, or changed files) ends as its turn left it."""
     stage[0] = "followup check"
     verdict = await asyncio.to_thread(host.followup_check)
-    if ctl.ending or ctl.fifo or not ctl.quiet():
+    if ctl.fifo or not ctl.quiet():
         return None
     if verdict is None:
         return False
@@ -734,7 +729,7 @@ async def followup(ctl, session, rec, stage, req, host):
         await sample(session, rec, "followup")
         # The check and the sample take time: decide again right before the (billable) send.
         halt_check(req, host)
-        if ctl.ending or ctl.fifo or not ctl.quiet():
+        if ctl.fifo or not ctl.quiet():
             return None  # an interrupt or a message came during the sample: it goes first
         if req["deadline"] - time.time() < req["followup_min"]:
             verdict = "insufficient time"
@@ -757,19 +752,17 @@ def halt_check(req, host):
 
 class Control:
     """The supervisor's side of the control channel (plan §1): the inbox poll, the FIFO of enqueued messages,
-    interrupts, and the run-end rule. V5 (phase 8, live): every message sent, steering included, is confirmed by a
-    main-agent user.message carrying the messageId session.send returned; an immediate message sent while the
-    session is idle runs as a turn of its own (delivery "idle"), and pending_messages.modified names no message."""
+    interrupts that continue with a message, and the run-end rule. V5 (phase 8, live): every message sent is confirmed
+    by a main-agent user.message carrying the messageId session.send returned."""
 
     def __init__(self, run_dir, rec, session, state, gt, schema=None):
         self.run_dir, self.rec, self.session, self.state, self.gt = run_dir, rec, session, state, gt
-        self.schema = schema  # --schema: sent with every message but an immediate one (the SDK forbids it there)
+        self.schema = schema  # --schema: sent with every message
         self.fifo = collections.deque()  # (request_id, prompt) of accepted enqueue messages
         self.unconfirmed = {}  # message id -> request id: sent, not yet seen as a user.message
         self.sending = 0  # session.send calls in flight
         self.acting = False  # a request is being handled
         self.admitting = True
-        self.ending = False  # an interrupt without a message ends the run
         if run_dir:
             control.prepare(run_dir)
 
@@ -780,29 +773,27 @@ class Control:
         return not (self.rec.busy or self.sending or self.acting or self.unconfirmed)
 
     async def settled(self):
-        """Until the run-end rule holds, or an interrupt ends the run (its turn may never go idle)."""
+        """Until the run-end rule holds."""
         while True:
             self.rec.changed.clear()
-            if self.ending or self.quiet():
+            if self.quiet():
                 return
             await self.rec.changed.wait()
 
     def finish(self):
         """Stop admitting requests if the run may end now. Synchronous, so no request is acted on between the check
         and the close."""
-        if self.fifo or self.ending or not self.quiet():
+        if self.fifo or not self.quiet():
             return False
         self.admitting = False
         return True
 
-    async def send(self, prompt, kind, rid=None, mode=None):
+    async def send(self, prompt, kind, rid=None):
         """Our record first (a lost supervisor's run then owes this message a result), then session.send."""
         self.rec.own(sdk_events.SEND, {"kind": kind, "request_id": rid})
         self.state["sent"] = True
         self.sending += 1
-        kw = {"mode": mode} if mode else {}
-        if self.schema is not None and mode != "immediate":
-            kw["response_schema"] = self.schema
+        kw = {} if self.schema is None else {"response_schema": self.schema}
         try:
             mid = await asyncio.wait_for(self.session.send(prompt, **kw), self.gt)
         finally:
@@ -847,16 +838,16 @@ class Control:
             return False
         t, qid = request.get("type"), request.get("id")
         if t in ("answer", "approve", "deny"):
-            if not (qid is None or isinstance(qid, str)) or (t == "approve" and qid is None):
+            if not isinstance(qid, str):
                 return False
             if t == "answer":
                 text, choice = request.get("text"), request.get("choice")
                 return (text is None) != (choice is None) and (
                     isinstance(text, str) or isinstance(choice, int) and not isinstance(choice, bool))
             return request.get("reason") is None or isinstance(request.get("reason"), str)
-        if t == "send":
-            return request.get("mode") in ("immediate", "enqueue") and isinstance(prompt, str) and prompt.strip()
-        return t == "interrupt" and (prompt is None or isinstance(prompt, str) and prompt.strip())
+        if t == "send" and request.get("mode") != "enqueue":
+            return False
+        return t in ("send", "interrupt") and isinstance(prompt, str) and bool(prompt.strip())
 
     async def handle(self, path, request):
         if not self.valid(request):
@@ -894,12 +885,7 @@ class Control:
             if t == "answer":
                 q = pol.questions.answer(request.get("id"), request.get("text"), request.get("choice"))
                 return {"accepted": True, "question_id": q.id}
-            if t == "approve":
-                a = pol.approvals.resolve(request["id"], "approve", request.get("reason"))
-            elif request.get("id") is None:
-                a = pol.approvals.deny_only(request.get("reason"))
-            else:
-                a = pol.approvals.resolve(request["id"], "deny", request.get("reason"))
+            a = pol.approvals.resolve(request["id"], t, request.get("reason"))
             return {"accepted": True, "approval_id": a.id, "verdict": a.verdict}
         except (policy_mod.ApprovalError, policy_mod.QuestionError) as e:
             return dict(e.payload, accepted=False, reason="refused")
@@ -918,53 +904,35 @@ class Control:
             await inflight.drain()
 
     async def on_send(self, request):
-        if request["mode"] == "enqueue":
-            self.fifo.append((request["request_id"], request["prompt"]))
-            self.record(request, accepted=True)
-            self.publish_queue()
-            return {"accepted": True, "mode": "enqueue", "message_id": None, "queued": len(self.fifo)}
-        try:
-            mid = await self.send(request["prompt"], "immediate", request["request_id"], mode="immediate")
-        except Exception:
-            self.record(request, accepted=False)  # its SEND record then owes nothing (analyse_sdk)
-            raise
-        self.record(request, accepted=True, message_id=mid)
-        return {"accepted": True, "mode": "immediate", "message_id": mid, "queued": len(self.fifo)}
+        self.fifo.append((request["request_id"], request["prompt"]))
+        self.record(request, accepted=True)
+        self.publish_queue()
+        return {"accepted": True, "mode": "enqueue", "message_id": None, "queued": len(self.fifo)}
 
     async def on_interrupt(self, request):
-        """session.abort(); with a message the run continues with it, else it ends aborted / interrupted (X4). The
-        interrupt is recorded once the aborted turn has ended, so its record follows every message of that turn."""
-        prompt = request.get("prompt")
-        if not prompt:
-            self.admitting = False
-        self.drop_queue()
+        """session.abort(), then the run continues with the message. The interrupt is recorded once the aborted turn
+        has ended, so its record follows every message of that turn."""
         await self.resolve_pending("interrupt")
         busy, idles = self.rec.busy or self.sending or bool(self.unconfirmed), self.rec.idles
         await sample(self.session, self.rec, "abort")
         try:
             await asyncio.wait_for(self.session.abort(), ABORT_TIMEOUT)
         except asyncio.TimeoutError:
-            self.state["warnings"].append(f"session.abort did not answer within {ABORT_TIMEOUT} s")
-        except Exception:
-            self.admitting = True  # the run goes on: later requests are still acted on
-            raise
+            raise RuntimeError(f"session.abort did not answer within {ABORT_TIMEOUT:g} s") from None
         if busy:
             # The aborted turn's idle, before the continuation's message: so the run-end rule never takes that
             # idle for the end of the continuation.
             end = time.monotonic() + ABORT_TIMEOUT
             while self.rec.idles == idles and time.monotonic() < end:
                 await asyncio.sleep(0.05)
+        self.drop_queue()  # only after a successful abort: a failed one leaves the run, and its queue, as they were
         for mid, rid in list(self.unconfirmed.items()):
             if mid not in self.rec.confirmed and rid is not None:
-                self.rec.own(sdk_events.CONTROL, {"request_id": rid, "type": "send", "mode": "immediate",
-                                                  "dropped": True})
+                self.rec.own(sdk_events.CONTROL, {"request_id": rid, "type": "send", "dropped": True})
         self.unconfirmed.clear()
-        self.record(request, accepted=True, continues=bool(prompt))
-        if prompt:
-            await self.send(prompt, "interrupt", request["request_id"])
-        else:
-            self.ending = True
-        return {"interrupted": True, "continues": bool(prompt)}
+        self.record(request, accepted=True, continues=True)
+        await self.send(request["prompt"], "interrupt", request["request_id"])
+        return {"interrupted": True, "continues": True}
 
     def close(self):
         """Run end (plan §1, R5-13): (1) stop admitting, (2) answer every request left and write all receipts, (3)
@@ -979,23 +947,34 @@ def mode_value(mode):
     return getattr(mode, "value", mode)
 
 
-def check_mode(level, got, success, warnings):
-    """The mode the runtime applied (plan §1 Migration): `read` and `all` need manual; at `auto`, allow-all fails
-    the run and any other mode than assisted only warns (every call then goes to the caller)."""
-    want = MODES[level]
-    if level == "auto":
-        if got == "allow-all":
-            raise GateFailed("engine_mismatch", "the runtime left the session in permission mode allow-all")
-        if got != want or success is False:
-            warnings.append(f"the runtime did not apply permission mode {want} (it reports {got}): every undecided "
-                            "call goes to the caller")
-        return
-    if got != want or success is not True:
-        raise GateFailed("engine_mismatch", f"the runtime did not apply permission mode {want} (it reports {got}, "
-                                            f"success {success})")
+def check_mode(got, success, warnings):
+    """Whether the judge is on: allow-all fails the run; any other mode than assisted warns, and what the lists
+    leave then goes straight to the caller."""
+    if got == "allow-all":
+        raise GateFailed("engine_mismatch", "the runtime left the session in permission mode allow-all")
+    if got != MODE or success is False:
+        warnings.append(f"the runtime did not apply permission mode {MODE} (it reports {got}): the judge is off, so "
+                        "every call the lists do not decide goes to the caller")
+        return False
+    return True
 
 
-async def resume_mode(session, level, warnings, rec):
+async def instruct_judge(session, warnings, timeout):
+    """Tell the judge to pass outward actions and anything it is unsure of to the caller (best effort)."""
+    from copilot.rpc import PermissionsConfigureParams
+    try:
+        ok = (await asyncio.wait_for(session.rpc.permissions.configure(
+            PermissionsConfigureParams(assisted_approval_instructions=policy_mod.JUDGE_INSTRUCTIONS)), timeout)).success
+    except Exception as e:  # noqa: BLE001 - the run goes on without the instructions
+        ok, why = False, type(e).__name__
+    else:
+        why = "it reports no success"
+    if not ok:
+        warnings.append(f"the judge's instructions could not be set ({why}): it may approve outward actions")
+    return ok
+
+
+async def resume_mode(session, warnings, rec):
     """A resumed history may restore allow-all or assisted: clear that, set the level's mode, and check both results
     and the mode the runtime then reports."""
     from copilot.rpc import PermissionsSetModeRequest
@@ -1007,14 +986,15 @@ async def resume_mode(session, level, warnings, rec):
         if not record["cleared"]:
             raise GateFailed("engine_mismatch", "the runtime did not clear the permissions the resumed history "
                                                 "restored")
-        result = await perms.set_mode(PermissionsSetModeRequest(mode=PermissionMode(MODES[level])))
+        result = await perms.set_mode(PermissionsSetModeRequest(mode=PermissionMode(MODE)))
         record.update(mode=mode_value(result.mode), success=result.success)
-        check_mode(level, record["mode"], result.success, warnings)
+        judge = check_mode(record["mode"], result.success, warnings)
         record["reported"] = mode_value((await perms.get_mode()).mode)
         before = len(warnings)
-        check_mode(level, record["reported"], True, warnings)
+        judge = check_mode(record["reported"], True, warnings) and judge
         if len(warnings) > before and warnings[-1] in warnings[:before]:  # the same fallback, already warned
             warnings.pop()
+        return judge
     finally:
         rec.own(sdk_events.MODE, record)
 
@@ -1068,6 +1048,15 @@ async def resolve_pending(state, halted):
         state["policy"].approvals.end(why, "run stopped")
 
 
+async def stop_settles(host):
+    """Whether a stop is wanted, given 0.5 s: a TERM sent to the runtime and to us may reach us second."""
+    for _ in range(10):
+        if host.stop_wanted():
+            return True
+        await asyncio.sleep(0.05)
+    return host.stop_wanted()
+
+
 async def supervise(req, host):
     """One run's session. `req`: everything the run needs (built by copilot_delegate.supervise_sdk). `host`: the
     supervisor's callbacks (runtime_started(pid), stop_wanted(), alive(pid), poll(), and followup_check(): "send",
@@ -1104,6 +1093,10 @@ async def supervise(req, host):
             except BaseException:  # noqa: BLE001
                 pass
             if halted == "runtime_exited":
+                await stop_settles(host)
+            if halted == "runtime_exited" and host.stop_wanted():
+                halted = "stop"  # a stop that took the runtime down first is still a stop
+            elif halted == "runtime_exited":
                 gate_error(rec, None, f"the Copilot runtime exited (at {state['stage'][0]})")
         else:
             watch.cancel()
@@ -1111,6 +1104,11 @@ async def supervise(req, host):
                 body.result()
             except Halt as h:
                 halted = h.why
+                await resolve_pending(state, halted)
+            except Exception:  # noqa: BLE001 - re-raised unless a stop explains it
+                if not await stop_settles(host):
+                    raise
+                halted = "stop"
                 await resolve_pending(state, halted)
     except GateFailed as e:
         gate_error(rec, e.reason, str(e))

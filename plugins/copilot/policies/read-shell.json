@@ -1,6 +1,0 @@
-{
-  "tools": "read",
-  "allow_shell": [
-    "tf-readonly"
-  ]
-}

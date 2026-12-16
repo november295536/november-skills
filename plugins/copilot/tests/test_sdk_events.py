@@ -30,7 +30,7 @@ def analysed(name, **kw):
 
 
 def state(name, files_changed=None, **kw):
-    opts = {k: kw.pop(k) for k in ("tools", "removed_tools") if k in kw}
+    opts = {k: kw.pop(k) for k in ("removed_tools",) if k in kw}
     return se.decide_state_sdk(analysed(name, **opts), files_changed, **kw)
 
 
@@ -87,6 +87,29 @@ class Fixtures(unittest.TestCase):
                 self.assertTrue(se.recorded(e["type"]))
 
 
+class ToolCallCounts(unittest.TestCase):
+    """Each call once, by its final verdict."""
+
+    def test_the_denied_fixture(self):
+        # ls -R: an id-less list denial, then the denied completion of the same call
+        self.assertEqual(analysed("denied")["calls"], {"allowed": 2, "denied": 4})
+
+    def test_a_denied_completion_without_a_start_is_a_call(self):
+        ev = [{"type": "tool.execution_start", "data": {"toolCallId": "c1", "toolName": "bash",
+                                                         "arguments": {"command": "ls"}}},
+              {"type": "tool.execution_complete", "data": {"toolCallId": "c1", "success": True}},
+              {"type": "tool.execution_complete", "data": {"toolCallId": "c2", "success": False,
+                                                            "error": {"code": "denied", "message": "nope"}}}]
+        self.assertEqual(se.analyse_sdk(ev)["calls"], {"allowed": 1, "denied": 1})
+
+    def test_an_id_less_record_is_not_counted_but_kept(self):
+        ev = [{"type": se.DECISION, "data": {"tool": "bash", "target": "rm x", "verdict": "deny",
+                                             "tool_call_id": None}}]
+        a = se.analyse_sdk(ev)
+        self.assertEqual(a["calls"], {"allowed": 0, "denied": 0})
+        self.assertEqual([d["target"] for d in a["auto_decisions"]], ["rm x"])
+
+
 class Module(unittest.TestCase):
     def test_stdlib_only_and_no_sdk_import(self):
         with open(LIB) as f:
@@ -101,11 +124,7 @@ class Module(unittest.TestCase):
         self.assertNotIn("copilot_delegate", names)
         self.assertLessEqual(names, set(sys.stdlib_module_names))
 
-    def test_shared_constants_match_the_cli_engine(self):
-        self.assertEqual(se.CONTENT_FILTER, cd.CONTENT_FILTER)
-        for args in ({"command": "ls"}, {"path": "a"}, {"url": "u"}, {"pattern": "p"}, {"prompt": "x" * 400}, {},
-                     None, "s", {"command": "", "path": "b"}):
-            self.assertEqual(se.tool_target(args), cd.tool_target(args))
+    def test_the_patch_pattern_matches_the_policys(self):
         self.assertEqual(se.PATCH_FILE.pattern, cd.policy.PATCH_FILE.pattern)
 
     def test_progress_targets_name_patch_files_and_search_paths(self):
@@ -210,29 +229,24 @@ class SummaryRows(unittest.TestCase):
         self.assertEqual(a["commands"], [{"command": "make test", "exit": None, "ran": None}])
 
     def test_denied_and_auto_decisions(self):
-        a = analysed("denied", tools="read")
+        a = analysed("denied")
         self.assertEqual(a["denied"], [
-            {"tool": "bash", "target": "git push", "reason": "denied by --deny-shell git push"},
+            {"tool": "bash", "target": "git push", "reason": "matches the deny entry 'git push'"},
             {"tool": "bash", "target": "rm -rf build", "reason": mk.lorem(4, 3)},
             {"tool": "bash", "target": "cat .env", "reason": "no approval from the caller within 600 s"},
-            {"tool": "bash", "target": "ls -R", "reason": "undecided at read"},
-            {"tool": "bash", "target": "ls -R", "reason": "undecided at read"},  # its completion: id-less stays
+            {"tool": "bash", "target": "ls -R", "reason": "matches the deny entry 'ls -R'"},
+            # its completion: id-less stays
+            {"tool": "bash", "target": "ls -R", "reason": "matches the deny entry 'ls -R'"},
         ])
         self.assertEqual([(d["stage"], d["verdict"], d["target"]) for d in a["auto_decisions"]], [
-            ("rule", "deny", "git push"), ("caller", "approve", "/etc/hosts"), ("timeout", "deny", "cat .env"),
-            ("rule", "deny", "ls -R"), ("judge", "approve", "curl https://example.com")])
+            ("list", "deny", "git push"), ("caller", "approve", "/etc/hosts"), ("timeout", "deny", "cat .env"),
+            ("list", "deny", "ls -R"), ("judge", "approve", "curl https://example.com")])
         self.assertEqual(set(a["auto_decisions"][0]),
-                         {"tool_call_id", "tool", "target", "stage", "verdict", "reason", "judge"})
+                         {"tool_call_id", "tool", "target", "stage", "list", "verdict", "reason", "judge"})
         self.assertEqual(a["auto_decisions"][4]["judge"]["recommendation"], "approve")
         self.assertIsNone(a["auto_decisions"][3]["tool_call_id"])
         self.assertEqual(a["commands"][-1], {"command": "curl https://example.com", "exit": 0, "ran": True})
-        self.assertEqual(state("denied", tools="read"), ("done", None))
-
-    def test_auto_decisions_only_at_read_and_auto(self):
-        self.assertEqual(len(analysed("denied", tools="auto")["auto_decisions"]), 5)
-        a = analysed("denied", tools="all")
-        self.assertEqual(a["auto_decisions"], [])
-        self.assertEqual(len(a["denied"]), 5)
+        self.assertEqual(state("denied"), ("done", None))
 
     def test_subagents_keyed_by_tool_call(self):
         a = analysed("subagents")
@@ -284,7 +298,7 @@ class SummaryRows(unittest.TestCase):
 
     def test_denied_dedup_by_tool_call_id_in_either_order(self):
         dec = lambda cid, reason: se.own_record(se.DECISION, {  # noqa: E731
-            "tool": "bash", "target": "git push", "stage": "rule", "verdict": "deny", "reason": reason,
+            "tool": "bash", "target": "git push", "stage": "list", "list": "deny", "verdict": "deny", "reason": reason,
             "tool_call_id": cid}, now=0)
         done = lambda cid: {"type": "tool.execution_complete", "data": {  # noqa: E731
             "toolCallId": cid, "success": False, "error": {"code": "denied", "message": "runtime words"}}}
@@ -301,6 +315,17 @@ class SummaryRows(unittest.TestCase):
         a = se.analyse_sdk([dec(None, "ours"), dec(None, "ours"), start, done("c1")])
         self.assertEqual(a["denied"], [one, one, dict(one, reason="runtime words")])
         self.assertEqual(len(a["auto_decisions"]), 2)
+
+    def test_one_decision_per_call_its_last(self):
+        rec = lambda cid, stage, verdict: se.own_record(se.DECISION, {  # noqa: E731
+            "tool": "bash", "target": "ls", "stage": stage, "list": "allow" if stage == "list" else None,
+            "verdict": verdict, "reason": "r", "tool_call_id": cid}, now=0)
+        a = se.analyse_sdk([rec("c1", "list", "approve"), rec("c2", "judge", "approve"), rec("c1", "fixed", "deny")])
+        self.assertEqual([(d["tool_call_id"], d["stage"], d["verdict"]) for d in a["auto_decisions"]],
+                         [("c2", "judge", "approve"), ("c1", "fixed", "deny")])
+        # a refusal is final: a later approval of the same call does not replace it
+        a = se.analyse_sdk([rec("c1", "fixed", "deny"), rec("c1", "caller", "approve")])
+        self.assertEqual([(d["stage"], d["verdict"]) for d in a["auto_decisions"]], [("fixed", "deny")])
 
     def test_subagent_idle_abort_and_error_do_not_change_the_run(self):
         evs = events("runtime_crash")
@@ -597,39 +622,6 @@ class SummaryRows(unittest.TestCase):
         self.assertEqual(a["questions"], [{"id": "q1", "text": mk.lorem(5), "choices": ["dolor", "sit"],
                                            "answer": "dolor", "answered_by": "caller"}])
         self.assertEqual(state("questions"), ("done", None))
-
-
-class CliParity(unittest.TestCase):
-    """AC-A4: the same recorded events give the same summary facts under both analysers. A CLI fixture becomes an
-    SDK stream by dropping the CLI's `result` and raw lines and adding our send record and the closing idle."""
-
-    def as_sdk(self, name):
-        out, sent = [], False
-        for e in cd.parse_events(fixture(name)):
-            if e.get("type") in ("result", "raw_output"):
-                continue
-            if e.get("type") == "user.message" and not e.get("agentId") and not sent:
-                out.append(se.own_record(se.SEND, {"kind": "initial"}, now=0))
-                sent = True
-            out.append(e)
-        aborted = any(e.get("type") == "assistant.idle" and (e.get("data") or {}).get("aborted") for e in out)
-        out.append({"type": "session.idle", "data": {"aborted": True} if aborted else {}})
-        return out
-
-    def test_same_facts(self):
-        names = ("normal.jsonl", "subagents.jsonl", "denied.jsonl", "deny_rule.jsonl", "disabled_tools.jsonl",
-                 "empty_answer.jsonl", "long_answer.jsonl", "content_filtered.jsonl", "aborted_with_result.jsonl")
-        for name in names:
-            old = cd.analyse(cd.parse_events(fixture(name)))
-            new = se.analyse_sdk(self.as_sdk(name))
-            with self.subTest(name):
-                self.assertEqual(new["answer"], old["answer"])
-                self.assertEqual(new["messages"], [c for _, c in old["messages"]])
-                for key in ("tool_calls", "commands", "denied", "disabled_tools", "aborted", "models"):
-                    self.assertEqual(new[key], old[key], key)
-                self.assertEqual(new["subagents"], list(old["subagents"].values()))
-                self.assertEqual(se.decide_state_sdk(new, None)[0], cd.decide_state(
-                    old, None, 0, "", False, False, False)[0])
 
 
 class Tail(unittest.TestCase):

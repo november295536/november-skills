@@ -15,7 +15,8 @@ import time
 # Kept equal to copilot_delegate's (a test checks): this module must not import the CLI module.
 CONTENT_FILTER = "The model returned no content because the response was blocked by content filtering"
 
-DECISION = "copilot_delegate.decision"      # {tool, target, stage, verdict, reason, judge, agent_id, tool_call_id}
+# {tool, target, stage, list, verdict, reason, judge, agent_id, tool_call_id}
+DECISION = "copilot_delegate.decision"
 USAGE = "copilot_delegate.usage"            # {stage: baseline|idle|followup|abort|end, value: number|null, error}
 SEND = "copilot_delegate.send"              # written before every session.send: {kind, request_id}
 FOLLOWUP = "copilot_delegate.followup"      # {reason[, skipped]}: before the follow-up is sent, or why it was not
@@ -140,6 +141,17 @@ def premium(samples, sent, free):
     return value, f"premium_requests unknown: {why}"
 
 
+# assistant.usage fields summed over every model call, subagents included; input counts the cached part too
+USAGE_KEYS = {"inputTokens": "input_tokens", "cacheReadTokens": "cached_tokens",
+              "cacheWriteTokens": "cache_write_tokens", "outputTokens": "output_tokens"}
+
+
+def _call(calls, call_id, denied):
+    """Each tool call once, by id; denied once any record of it is a denial. Id-less records are not counted."""
+    if call_id:
+        calls[call_id] = calls.get(call_id, False) or denied
+
+
 def _deny(denied, by_id, call_id, tool, target, reason, ours):
     """One `denied` entry per non-empty tool call id, whichever of decision and completion comes first; our
     decision's wording wins. Id-less entries are never merged."""
@@ -153,15 +165,14 @@ def _deny(denied, by_id, call_id, tool, target, reason, ours):
         by_id[call_id].update(entry)
 
 
-def analyse_sdk(events, tools=None, removed_tools=()):
-    """Facts from an SDK-engine event stream. `tools`: the run's level (`auto_decisions` is kept at `read` and
-    `auto` only); `removed_tools`: what the level removed, reported as `disabled_tools` when the runtime does not
-    list them itself."""
+def analyse_sdk(events, removed_tools=()):
+    """Facts from an SDK-engine event stream. `removed_tools`: what the run's level removed, reported as
+    `disabled_tools` when the runtime does not list them itself."""
     a = {"has_result": False, "aborted": False, "interrupted": False, "interrupt_ends": False, "messages": [],
          "answer": "", "models": [], "tool_calls": 0, "commands": [], "denied": [], "auto_decisions": [],
          "subagents": {}, "disabled_tools": None, "errors": [], "invalid_request": False, "gate_failure": None,
          "content_filtered": False, "premium_total": None, "followup": None, "followup_skipped": None,
-         "questions": [], "control": [],
+         "questions": [], "control": [], "usage": dict.fromkeys(USAGE_KEYS.values(), 0), "calls": {},
          "turns": 0, "sent": False, "warnings": []}
     starts, denied_ids = {}, {}  # denied_ids: tool_call_id -> entry
     queued, settled = {}, set()  # queued: request_id -> mode, owed a result; settled: ids sent or dropped
@@ -206,7 +217,13 @@ def analyse_sdk(events, tools=None, removed_tools=()):
             a["messages"].append((i, d.get("content") or ""))
             if d.get("model") and d["model"] not in a["models"]:
                 a["models"].append(d["model"])
-        elif t == "assistant.usage" and main:
+        elif t == "assistant.usage":
+            for key, name in USAGE_KEYS.items():
+                n = d.get(key)
+                if isinstance(n, int) and not isinstance(n, bool):
+                    a["usage"][name] += n
+            if not main:
+                continue
             if d.get("model") and d["model"] not in a["models"]:
                 a["models"].append(d["model"])
             usage_flags.append((i, bool(d.get("contentFilterTriggered"))))
@@ -220,6 +237,7 @@ def analyse_sdk(events, tools=None, removed_tools=()):
         elif t == "tool.execution_start":
             starts[d.get("toolCallId")] = d
             a["tool_calls"] += 1
+            _call(a["calls"], d.get("toolCallId"), False)
             if main:
                 last_tool = i
         elif t == "tool.execution_complete":
@@ -229,13 +247,22 @@ def analyse_sdk(events, tools=None, removed_tools=()):
             name, target = s.get("toolName"), tool_target(s.get("arguments"))
             err = d.get("error") if isinstance(d.get("error"), dict) else {}
             if not d.get("success") and err.get("code") == "denied":
+                _call(a["calls"], d.get("toolCallId"), True)
                 _deny(a["denied"], denied_ids, d.get("toolCallId"), name, target, err.get("message"), False)
             if name == "bash":
                 code = (d.get("shellExecution") or {}).get("exitCode")
                 a["commands"].append({"command": target, "exit": code, "ran": bool(d.get("success"))})
         elif t == DECISION:
-            entry = {k: d.get(k) for k in ("tool_call_id", "tool", "target", "stage", "verdict", "reason", "judge")}
-            a["auto_decisions"].append(entry)
+            _call(a["calls"], d.get("tool_call_id"), d.get("verdict") == "deny")
+            entry = {k: d.get(k) for k in ("tool_call_id", "tool", "target", "stage", "list", "verdict", "reason",
+                                           "judge")}
+            # one entry per call: a later record of the same call is its final verdict, but a refusal is final
+            same = [x for x in a["auto_decisions"] if entry["tool_call_id"] and x["tool_call_id"] ==
+                    entry["tool_call_id"]]
+            if not any(x["verdict"] == "deny" for x in same):
+                for x in same:
+                    a["auto_decisions"].remove(x)
+                a["auto_decisions"].append(entry)
             if d.get("verdict") == "deny":
                 _deny(a["denied"], denied_ids, d.get("tool_call_id"), d.get("tool"), d.get("target"), d.get("reason"),
                       True)
@@ -308,10 +335,10 @@ def analyse_sdk(events, tools=None, removed_tools=()):
     a["final_message"] = answer[-1] if answer else ""  # what --schema checks: the turn's last answer message
     a["messages"] = [c for _, c in a["messages"]]
     a["subagents"] = list(a["subagents"].values())
+    verdicts = list(a["calls"].values())
+    a["calls"] = {"allowed": verdicts.count(False), "denied": verdicts.count(True)}
     if a["disabled_tools"] is None:
         a["disabled_tools"] = list(removed_tools)
-    if tools == "all":
-        a["auto_decisions"] = []
     # An unknown model fails before any model call (G7), so an unmeasured run cost nothing.
     free = a["invalid_request"] and not usage_flags
     a["premium_total"], why = premium(samples, a["sent"], free)

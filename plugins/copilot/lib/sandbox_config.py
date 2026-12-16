@@ -19,7 +19,7 @@ GIT_HARDENING = (("safe.bareRepository", "explicit"), ("core.fsmonitor", "false"
 GITCONFIG_KEYS = ("user.name", "user.email", "core.quotepath", "core.autocrlf", "diff.renames", "color.ui")
 GITCONFIG_PREFIXES = ("log.",)
 GITCONFIG_EXCLUDED = ("log.showsignature",)
-# Capabilities every sandboxed run needs (plus denied_paths with --deny-path).
+# Capabilities every sandboxed run needs.
 REQUIRED_CAPABILITIES = ("shell", "network")
 # A required capability missing from get_host_support() refuses the run (R8-05, decided): fail closed. The pinned
 # 1.0.122 runtime lists every capability on macOS.
@@ -168,22 +168,16 @@ def git_grants(directories, roots, home, env=None):
     return [g for g in grants if not any(g != o and g.startswith(o.rstrip("/") + "/") for o in grants)], warnings
 
 
-def read_config(*, cwd, add_dirs, readonly, readwrite, denied):
+def read_config(*, cwd, add_dirs, readonly, readwrite):
     """The `read` sandbox (R2-02, AC-C14), every flag explicit; the seatbelt block only on darwin."""
     cfg = {"enabled": True, "allowBypass": False, "allowDevToolAccess": False, "addCurrentWorkingDirectory": False,
            "allowTempStorage": False,
            "userPolicy": {"filesystem": {"readonlyPaths": _unique([cwd, *add_dirs, *readonly]),
-                                         "readwritePaths": _unique(readwrite), "deniedPaths": list(denied)},
+                                         "readwritePaths": _unique(readwrite), "deniedPaths": []},
                           "network": {"allowOutbound": True}}}
     if sys.platform == "darwin":
         cfg["userPolicy"]["seatbelt"] = {"keychainAccess": True}
     return cfg
-
-
-def opt_in_config(denied):
-    """`--sandbox` at `all` (and later `auto`): the fields build_settings writes for the CLI engine, plus --deny-path."""
-    return {"enabled": True, "allowBypass": False, "allowDevToolAccess": False,
-            "userPolicy": {"filesystem": {"deniedPaths": list(denied)}}}
 
 
 def _unique(paths):
@@ -194,11 +188,7 @@ def _unique(paths):
     return out
 
 
-def required_capabilities(deny_paths):
-    return REQUIRED_CAPABILITIES + (("denied_paths",) if deny_paths else ())
-
-
-def check_host_support(answer, deny_paths):
+def check_host_support(answer):
     """Raises Unsupported unless `answer` ({supported, capabilities: [{name, supported, reason}]}, wire names) allows
     a sandboxed run (UD-6, R7-11, R8-05). Unknown capability names are ignored."""
     if not isinstance(answer, dict) or answer.get("supported") is not True:
@@ -206,7 +196,7 @@ def check_host_support(answer, deny_paths):
         raise Unsupported(f"the Copilot runtime cannot run its sandbox on this host{f' ({why})' if why else ''}; a "
                           "sandboxed run never starts unsandboxed")
     caps = {c.get("name"): c for c in answer.get("capabilities") or [] if isinstance(c, dict)}
-    for name in required_capabilities(deny_paths):
+    for name in REQUIRED_CAPABILITIES:
         cap = caps.get(name)
         if cap is None:
             if ABSENT_CAPABILITY_REFUSES:

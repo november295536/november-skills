@@ -54,20 +54,20 @@ out["raw_tap"] = {"handle_notification": callable(getattr(CopilotClient, "_handl
 # session_options against both signatures (plan §3).
 sys.path.insert(0, sys.argv[2])
 import sdk_engine
-req = {"level": "read", "model": "m", "cwd": "/", "effort": "high", "long_context": True, "subagents": True,
-       "allow_shell": [], "add_dirs": [], "disabled_servers": [], "instructions": False,
-       "instructions_dirs": ["/i"], "system_append": "x", "sandbox": {"enabled": True}}
+req = {"level": "read", "model": "m", "cwd": "/", "effort": "high", "subagents": True, "add_dirs": [],
+       "disabled_servers": [], "sandbox": {"enabled": True}}
 nothing = lambda *_: None
 create = sdk_engine.session_options(req, nothing, nothing)
 resume = sdk_engine.session_options(req, nothing, nothing, resume=True)
 # The resume path's mode calls (plan §1 Migration).
-from copilot.rpc import PermissionsSetModeRequest
+from copilot.rpc import PermissionsConfigureParams, PermissionsSetModeRequest
 from copilot.session_events import PermissionMode
 from copilot._generated.rpc import PermissionsApi
 out["mode_api"] = {"methods": {m: inspect.iscoroutinefunction(getattr(PermissionsApi, m, None))
-                               for m in ("clear_resume_escalation", "set_mode", "get_mode")},
+                               for m in ("clear_resume_escalation", "set_mode", "get_mode", "configure")},
                    "modes": sorted(m.value for m in PermissionMode),
                    "set_request": PermissionsSetModeRequest(mode=PermissionMode("manual")).to_dict(),
+                   "configure_request": PermissionsConfigureParams(assisted_approval_instructions="x").to_dict(),
                    "continue_pending_work": "continue_pending_work" in inspect.signature(
                        CopilotClient.resume_session).parameters}
 # The control channel (phase 8, V5): send's delivery mode, abort, and the user.message fields that confirm a message.
@@ -85,15 +85,7 @@ out["options"] = {"create": sorted(create), "resume": sorted(resume),
                   "create_params": sorted(inspect.signature(CopilotClient.create_session).parameters),
                   "resume_params": sorted(inspect.signature(CopilotClient.resume_session).parameters),
                   "resume_permissions": sorted(resume["permissions"])}
-# Phase 10: the context options as the SDK types name them.
-from copilot.client import CreateSessionInstructionOptions, SessionInstructionOptions
-from copilot.session import SystemMessageAppendConfig
-out["context"] = {"create": create["instructions"], "resume": resume["instructions"],
-                  "system": [create["system_message"], resume["system_message"]],
-                  "instruction_keys": sorted(set(CreateSessionInstructionOptions.__annotations__)
-                                             & set(SessionInstructionOptions.__annotations__)),
-                  "append_keys": sorted(SystemMessageAppendConfig.__annotations__)}
-# Phase 9: --ask registers the user-input handler under the interaction options (V12).
+# Phase 9: questions register the user-input handler under the interaction options (V12).
 from copilot.client import SessionInteractionOptions
 asked = sdk_engine.session_options(dict(req, ask=True), nothing, nothing, on_user_input=nothing)
 out["interaction"] = {"keys": sorted(asked["interaction"]),
@@ -108,7 +100,7 @@ FAKE_METHODS = ["connect", "ping", "status.get", "auth.getStatus", "models.list"
                 "session.send", "session.abort", "session.detach",
                 "session.permissions.handlePendingPermissionRequest", "session.resume",
                 "session.permissions.clearResumeEscalation", "session.permissions.setMode",
-                "session.permissions.getMode",
+                "session.permissions.getMode", "session.permissions.configure",
                 # what the fake sends: a server request and the event notification
                 "hooks.invoke", "session.event"]
 
@@ -172,7 +164,9 @@ class Contract(unittest.TestCase):
 
     def test_the_resume_mode_calls(self):
         m = self.got["mode_api"]
-        self.assertEqual(m["methods"], dict.fromkeys(("clear_resume_escalation", "set_mode", "get_mode"), True))
+        self.assertEqual(m["methods"], dict.fromkeys(("clear_resume_escalation", "set_mode", "get_mode", "configure"),
+                                                     True))
+        self.assertEqual(m["configure_request"], {"assistedApprovalInstructions": "x"})
         self.assertEqual(m["modes"], ["allow-all", "assisted", "manual"])
         self.assertEqual(m["set_request"], {"mode": "manual"})
         self.assertTrue(m["continue_pending_work"])
@@ -182,17 +176,8 @@ class Contract(unittest.TestCase):
         self.assertLessEqual(set(o["create"]), set(o["create_params"]))
         self.assertLessEqual(set(o["resume"]), set(o["resume_params"]))
         self.assertNotIn("mode", o["resume_permissions"])
-        self.assertIn("instructions", o["create"])
         self.assertIn("inference", o["create"])
-        self.assertIn("system_message", o["resume"])
-
-    def test_context_options_use_the_sdk_names(self):
-        c = self.got["context"]
-        want = {"skip_custom_instructions": True, "directories": ["/i"]}
-        self.assertEqual((c["create"], c["resume"]), (want, want))
-        self.assertLessEqual(set(want), set(c["instruction_keys"]))
-        self.assertEqual(c["system"], [{"mode": "append", "content": "x"}] * 2)
-        self.assertEqual(c["append_keys"], ["content", "mode"])
+        self.assertIn("tools", o["resume"])
 
     def test_ask_sets_the_user_input_handler(self):
         i = self.got["interaction"]

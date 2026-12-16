@@ -58,6 +58,15 @@ class FollowupHalt(unittest.TestCase):
                                                                      {"reason": "no_answer"}], ["turn", "followup"]])
 
 
+    def test_a_stop_and_the_deadline_together_abort_and_record_no_followup(self):
+        # The stop wins over the timeout, whether both are seen after the check or arrive during the sample.
+        cases = [{"verdict": "send", "late": True, "stop": True},
+                 {"verdict": "insufficient time", "late": True, "stop": True},
+                 {"verdict": "send", "late": False, "stop": False, "both_during_sample": True}]
+        out = probe("followup_halt", {"cases": cases})
+        self.assertEqual([o["halt"] for o in out], ["stop"] * 3)
+        self.assertEqual([o["calls"] for o in out], [[], [], [["sample", "followup"]]])
+
     def test_control_state_is_checked_again_after_each_sample(self):
         out = probe("converse_races", {})
         # A stop seen after the idle sample: the queued message is not sent (the queue is dropped at close).
@@ -67,7 +76,7 @@ class FollowupHalt(unittest.TestCase):
         self.assertIsNone(e["halt"])
         self.assertIn(["sample", "followup"], e["calls"])
         self.assertEqual([c for c in e["calls"] if c[0] in ("send", "own")], [["send", "enqueue"]])
-        # An interrupt during the follow-up's sample ends the run: nothing is sent or recorded.
+        # An interrupt during the follow-up's sample: the follow-up is neither sent nor recorded.
         i = out["interrupt_during_followup"]
         self.assertEqual((i["halt"], i["calls"]), (None, [["sample", "idle"], ["sample", "followup"]]))
 
@@ -131,29 +140,31 @@ class SessionOptions(SdkEnv):
         tmpdir = tempfile.mkdtemp(dir=self.tmp)
         home = os.path.join(self.tmp, f"home-{level}")
         os.makedirs(home, exist_ok=True)
-        return {"runtime": self.runtime, "env": cd.build_runtime_env([], home, tmpdir), "home": home,
+        return {"runtime": self.runtime, "env": cd.build_runtime_env(home, tmpdir), "home": home,
                 "cwd": tmpdir, "pid_file": os.path.join(tmpdir, "runtime.pid"),
                 "stderr_log": os.path.join(tmpdir, "stderr.log"), "session_id": str(uuid.uuid4()), "level": level,
-                "model": "m1", "effort": None, "long_context": False, "subagents": True, "allow_shell": [],
-                "add_dirs": [], "instructions": True, "disabled_servers": [], "sandbox": None}
+                "model": "m1", "effort": None, "subagents": True, "add_dirs": [], "disabled_servers": [],
+                "sandbox": None}
 
     def test_mode_and_result_at_each_level(self):
-        for level, mode in (("read", "manual"), ("auto", "assisted"), ("all", "manual")):
+        for level in ("read", "auto"):
             out = probe("options", {"req": self.request(level)})
-            self.assertEqual(out, {"mode": mode, "success": True}, level)
+            self.assertEqual(out, {"mode": "assisted", "success": True}, level)
         modes = [e["params"]["permissions"]["mode"] for e in self.runtime_calls()
                  if e.get("method") == "session.create"]
-        self.assertEqual(modes, ["manual", "assisted", "manual"])
+        self.assertEqual(modes, ["assisted", "assisted"])
 
-    def test_a_mode_the_runtime_did_not_apply_fails_the_run(self):
+    def test_allow_all_fails_the_run_and_another_mode_only_turns_the_judge_off(self):
         self.install_engine()
-        self.save_scenario(mode_result={"success": False, "mode": "manual", "reason": "managed_policy"})
-        code, s = self.cli("run", "--engine", "sdk", "--model", "m1", "--tools", "all", "--prompt-file",
-                           self.brief(), "--cwd", self.tmp, "--wait", "180")
-        self.quiet(s)
+        self.save_scenario(mode_result={"success": True, "mode": "allow-all"})
+        code, s = self.run_and_wait("--tools", "read")
         self.assertEqual((code, s["failure_reason"], s["premium_requests"]), (cd.EXIT_RUN_FAILED, "engine_mismatch",
                                                                             0), s)
         self.assertNotIn("session.send", self.methods())
+        self.save_scenario(mode_result={"success": False, "mode": "manual", "reason": "managed_policy"})
+        code, s = self.run_and_wait("--tools", "read")
+        self.assertEqual((code, s["state"]), (cd.EXIT_OK, "done"), s)
+        self.assertTrue(any("the judge is off" in w for w in s["warnings"]), s["warnings"])
 
 
 if __name__ == "__main__":

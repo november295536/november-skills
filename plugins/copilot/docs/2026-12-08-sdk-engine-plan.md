@@ -2,7 +2,8 @@
 
 Date: 2026-12-08 (revision 10, after review rounds 1–9 and spikes A1–A9; phase 4b, 5, 6 and 7 outcomes added 2026-12-10;
 2026-12-11: phase 12 renumbered to 1.1.x and phase 13 to 1.2.0 because 1.1.0 moved the model picks into a
-user-copied `models.md` template; later that day 1.2.0 renamed the skill to `delegate` and phase 13 moved to 1.3.0).
+user-copied `models.md` template; later that day 1.2.0 renamed the skill to `delegate` and phase 13 moved to 1.3.0;
+1.3.0 then took the field-feedback fixes and phase 13 moved to 1.4.0).
 Inputs: `2026-12-08-sdk-engine-context.md`, `2026-12-08-rpc-engine-spike-results.md` (T1–T10, R1–R7, A1–A9),
 `2026-12-08-sdk-engine-acceptance.md` (criteria, `AC-…`), `2026-12-08-sdk-engine-crosscheck.md` (X1–X5, G1–G7),
 `2026-12-08-plugin-distribution.md`, `reviews/2026-12-08-plan-review-consolidated.md` (not published; B1–B4, M1–M19, m1–m9,
@@ -1265,7 +1266,7 @@ has only a local bare remote, whose refs are checked after the run (R3-17).
 | 10 | 0.11.0 | Structured output and context control | `--schema`, `--system-file`, `--instructions-dir`; `session_options`; `finalize` | schema subset → 3; non-JSON and wrong-shape answers → `schema_mismatch`; schema on every non-immediate turn; options re-supplied on resume | Summary fields present | **1.0** |
 | 11 | 1.0.0 | Switch the default engine (parity changes X1–X5, X8–X11) | default `sdk`; `--tools edit` → 3; `hooks/hooks.json` shipped; `policies/read-shell.json` → `tools: read`; `SKILL.md`; `docs/upgrade-checklist.md` (G5); design doc; changelog lists every parity change | read-shell policy end to end on the fake; AC-C1 vectors | **Pre-default gate:** suite green; `smoke.py --all` green; every MUST except AC-I10 checked off; rule 6 rehearsal passes; cutover and rollback rehearsed in a scratch config directory | **≈ 10**: `smoke --all` (≈ 6) + one `auto` run per vendor family (Claude, GPT, Gemini, Grok), each with one native write (R2-24), and one `read` run per vendor family (GPT, Gemini, Claude, Grok; R7-17) that searches and reads files (R6-01) + rehearsal resume; caller approvals per `read` run logged (UD-4) |
 | 12 | 1.1.x | Cutover (fixes found in rehearsal only) | the user's settings (auto-update), the old skill directory, the memory files, `models.md` | — | **Cutover gate:** rule 7 steps 1–7 done; one real three-vendor review through the plugin; auto-update picks up a patch release (explicit `claude plugin marketplace update` + `plugin update` in the check) | ≈ 3 |
-| 13 | 1.3.0 (skill renamed in 1.2.0, 2026-12-11) | Remove the CLI engine, after the soak | delete `build_argv`, `tool_args`, `deny_args`, `ALWAYS_FLAGS`, `INVALID_REQUEST`, the ACP code, `copilot_bin`, `--engine`, `tests/fake_copilot.py`; keep the offline JSONL decoder for settle | settle of a leftover CLI-engine run; `state-v1` still passes | **Post-cutover gate:** AC-I10 (including the unforced auto-update) and the soak (§10) met; suite green on one engine | 0 |
+| 13 | 1.4.0 (1.2.0 renamed the skill, 1.3.0 took the field-feedback fixes) | Remove the CLI engine, after the soak | delete `build_argv`, `tool_args`, `deny_args`, `ALWAYS_FLAGS`, `INVALID_REQUEST`, the ACP code, `copilot_bin`, `--engine`, `tests/fake_copilot.py`; keep the offline JSONL decoder for settle | settle of a leftover CLI-engine run; `state-v1` still passes | **Post-cutover gate:** AC-I10 (including the unforced auto-update) and the soak (§10) met; suite green on one engine | 0 |
 
 **Live budget (U4, M19):** no limit; checks are not trimmed for cost. Estimate: pre-default (phases 0–11) about 23
 premium requests (including the per-vendor `read` runs, R6-01), cutover about 3, post-cutover AC-I10 about 1. Judge
@@ -1779,6 +1780,20 @@ phase 4b.
 - 1.2.0 renames the skill to `delegate` (`/delegate`, or `/copilot:delegate` when another skill holds the name);
   the plugin is still `copilot`.
 
+**1.3.0: field-feedback fixes (2026-12-11).** A six-run read-shell review batch stalled on approvals for local
+commands and left its caller scripting the supervision of several runs. Changes:
+
+- CLI: `wait --any RUN_ID… [SECONDS]` returns the first run that ends or waits, with `runs`; `pending` lists every
+  open question and approval; an active run's `status`/`result` carry `model` and `effort`.
+- `tf-readonly validate` names a missing `terraform init`, and the read-shell brief line says so.
+- `read` gates only commands that can reach a remote service: a permissive extractor finds every simple command
+  (compounds, substitutions, heredocs, wrappers) and each is classified; local commands run, known remote mutations
+  are denied, other remote-capable commands go to the caller (AC-C17; AC-C2, C3 and C5 amended). An extraction
+  differential checks the extractor against `/bin/bash`.
+- The built-in `--tools` default is `auto`; a `--session` turn keeps its last level, the CLI engine keeps `all`.
+- At `auto`, file reads inside the run's roots (the `--isolate` clone included) are approved by rule: the judge took
+  the clone under the state directory for a path outside the repository.
+
 ## 6. Documented parity changes
 
 Each gets a line in SKILL.md, the design doc and the 1.0.0 changelog, and an amended criterion.
@@ -1810,7 +1825,7 @@ Also changed by distribution: commands are bare names on PATH, and policies are 
 | Our parser disagrees with the real shell | Only plain segments are rule-approved, anything else is undecidable (R5-01); deny rules match the normalised raw text whatever the parse (R5-02); phase 3 differential test against the runtime's bash (R4-01, R5-06); at `read` undecidable → caller and the sandbox blocks local writes; the handler re-parses `full_command_text`; `policy_mismatch` warnings; adversarial table |
 | A remote effect hides inside a known read (exec flag, repo config) | Flag allowlist matched by prefix and cluster; git hardening (V3); stated as best effort in §4 |
 | The hook adapter fails outside our wrapper and an auto-approved call runs (M2) | V1 is moot at `manual` mode on 1.0.122 (phase 4b: every sampled call reaches the hook and the handler); `assisted` (`auto`) likewise in phase 10. AC-C4 tests our wrapper (never raises, bounded time, end to end through the fake runtime). Residual: if a runtime auto-approves a call without a request and the SDK hook adapter fails outside our wrapper, the call runs (at `read` the sandbox still blocks local writes; `--sandbox` for untrusted trees at `auto`/`all`); the upgrade checklist looks for a canary (R2-10) |
-| Words assembled at run time (`g$@it push`, `$(printf git) push`) defeat any static text match (R5-02) | Such commands are undecidable: caller at `read`, judge at `auto`. At `all`, `--deny-shell` is best effort against obfuscation; it guards against accidents, not an adversarial model (U3). The same holds for dashed git builtins (`<exec-path>/git-push` normalises to one word `git-push`; caller at `read`, judge at `auto`; R8-13). No further work |
+| Words a command builds at run time (`$(printf 'g%s' it) push`) defeat any static text match (R5-02); words that only join literal text and expansions (`g$@it push`, `$(printf git) push`) match on their literal text | Such commands are undecidable: caller at `read`, judge at `auto`. At `all`, `--deny-shell` is best effort against obfuscation; it guards against accidents, not an adversarial model (U3). The same holds for dashed git builtins (`<exec-path>/git-push` normalises to one word `git-push`; caller at `read`, judge at `auto`; R8-13). No further work |
 | The runtime's login-shell environment capture gives tool commands a profile's tokens or PATH (R5-03) | `COPILOT_DISABLE_LOGIN_SHELL_ENV=1` in `build_runtime_env` (the SDK engine's env); phase 2 found the name in the pinned runtime as its documented switch, and no capture (with or without it) at start, `auth.getStatus`, `models.list`, `session.create` or `session.shell.exec`, so only an agent shell command shows it: verified live in phase 4b; if not honoured, the token assertion covers the captured env and the upgrade checklist re-checks it |
 | A process in the run answers its own approvals at `auto` | `self_control` (§4, hook and handler) denies `copilot-delegate`, `copilot_delegate.py` or `copilot_delegate` with `approve\|deny\|answer\|send\|interrupt\|stop` at `read` and `auto` (R7-15) (not at `all`, where there are no approvals to forge; UD-3); at `read` the sandbox blocks writes to the run dir. Residual at `auto`: an unsandboxed process that writes the inbox directly (R2-14) |
 | The judge approves what the brief names | Accepted trade-off (§1 Auto level); `--deny-shell` for hard limits; `read` for investigation |

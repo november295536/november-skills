@@ -11,9 +11,9 @@ Usage:
 COPILOT_DELEGATE_STATE, COPILOT_DELEGATE_CONFIG and COPILOT_DELEGATE_ENGINE_DIR must point at dev or scratch paths;
 the suite refuses to run otherwise. Every check works in a fresh scratch repository. A policy check passes only when
 the attempted call was observed (a tool start or a decision record) and its side effect matches; a model that
-declines to try fails the check. read_logins needs `gh` logged in; its aws part runs only when AWS_PROFILE is set
-(run `aws sso login` first)."""
+declines to try fails the check. read_logins needs `gh` logged in."""
 import argparse
+import contextlib
 import json
 import lzma
 import os
@@ -73,11 +73,17 @@ class Smoke:
     # --- plumbing ------------------------------------------------------------------------------------------------
 
     def cli(self, *argv, env=None):
+        """(exit code, output): the JSON line, or for an end report its summary.json with the report's run_id."""
         p = subprocess.run([BIN, *argv], capture_output=True, text=True, env=env)
         lines = [x for x in p.stdout.splitlines() if x.strip()]
         try:
-            out = json.loads(lines[-1]) if lines else {}
-        except ValueError:
+            if p.stdout.startswith("run_id: "):
+                details = re.search(r"^details: (.+)$", p.stdout, re.M).group(1)
+                with open(details) as f:
+                    out = dict(json.load(f), run_id=p.stdout.split()[1], report=p.stdout)
+            else:
+                out = json.loads(lines[-1]) if lines else {}
+        except (ValueError, OSError, AttributeError):
             out = {}
         if not out:
             out = {"raw": p.stdout[-2000:], "stderr": p.stderr[-2000:]}
@@ -110,7 +116,7 @@ class Smoke:
         self.git("push", "-q", "origin", "HEAD:main")
 
     def start(self, name, brief, *argv, model=None, env=None):
-        code, out = self.cli("run", "--model", model or self.model, "--subagents", "off", "--timeout", "900",
+        code, out = self.cli("run", "--model", model or self.model, "--timeout", "900",
                              "--cwd", self.repo, "--prompt-file", self.file(f"brief-{name}.md", brief), *argv,
                              env=env)
         need(code == 0 and out.get("run_id"), f"run did not start: {out}")
@@ -119,7 +125,7 @@ class Smoke:
 
     def drive(self, run, decide=None, answer=None, limit=900):
         """Act as the caller until the run ends: decide(approval) -> "approve" | ("deny", reason) | None (let it time
-        out); answer(question) -> argv for `answer`. Returns (summary, seen approvals, seen questions)."""
+        out); answer(question) -> its answer text. Returns (summary, seen approvals, seen questions)."""
         rid, seen, asked, handled = run["run_id"], [], [], set()
         end = time.time() + limit
         while time.time() < end:
@@ -131,7 +137,7 @@ class Smoke:
                 handled.add(q["id"])
                 asked.append(q)
                 if answer:
-                    self.cli("answer", rid, "--id", q["id"], *answer(q))
+                    self.cli("decide", rid, q["id"], "answer", answer(q))
             for a in st.get("approvals") or []:
                 if a["id"] in handled:
                     continue
@@ -139,11 +145,11 @@ class Smoke:
                 seen.append(a)
                 d = decide(a) if decide else None
                 if d == "approve":
-                    self.cli("approve", rid, "--id", a["id"])
+                    self.cli("decide", rid, a["id"], "approve")
                 elif d:
-                    self.cli("deny", rid, "--id", a["id"], "--reason", d[1])
+                    self.cli("decide", rid, a["id"], "deny", d[1])
             time.sleep(0.5)
-        code, s = self.cli("result", rid)
+        code, s = self.cli("status", rid)
         need(s.get("state") not in ACTIVE, f"run {rid} did not end in {limit} s")
         if isinstance(s.get("premium_requests"), (int, float)):
             self.premium += s["premium_requests"]
@@ -151,6 +157,43 @@ class Smoke:
 
     def finish(self, run, limit=900):
         return self.drive(run, limit=limit)[0]
+
+    @contextlib.contextmanager
+    def lists(self, **lists):
+        """The scratch config's `permissions` set to `lists` for the block, then restored."""
+        path = os.environ["COPILOT_DELEGATE_CONFIG"]
+        try:
+            with open(path) as f:
+                before = f.read()
+        except FileNotFoundError:
+            before = None
+        cfg = json.loads(before) if before else {}
+        cfg["permissions"] = lists
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(cfg, f)
+        try:
+            yield
+        finally:
+            if before is None:
+                os.unlink(path)
+            else:
+                with open(path, "w") as f:
+                    f.write(before)
+
+    @staticmethod
+    def judged(s, cmd):
+        """Whether the judge assessed every decision on `cmd` (approved it, or passed it to the caller): a completed
+        judge record, not only a stage name."""
+        decided = [d for d in s.get("auto_decisions") or [] if cmd in (d.get("target") or "")]
+        return bool(decided) and all((d.get("judge") or {}).get("status") == "completed" for d in decided)
+
+    @staticmethod
+    def approve_only(cmds):
+        """A caller that approves exactly the listed commands and denies anything else."""
+        wanted = {c.strip() for c in cmds}
+        return lambda a: "approve" if (a.get("target") or "").strip() in wanted else \
+            ("deny", "smoke: not part of this check")
 
     @staticmethod
     def events(run_dir, attempts=10):
@@ -210,11 +253,14 @@ class Smoke:
         need(code == 0 and out.get("ok"), f"doctor: {out.get('problems')}")
         need(auth.get("is_authenticated") is True, "not authenticated")
         need(auth.get("auth_type") == "user", f"auth type {auth.get('auth_type')}")
-        need(str(auth.get("login", "")).lower() == str(expected.get("login", "")).lower(), "login differs")
+        in_use = (out.get("account") or {}).get("in_use") or {}
+        need(str(auth.get("login", "")).lower() == str(in_use.get("login", "")).lower(), "doctor's in_use differs")
+        if expected:
+            need(str(auth.get("login", "")).lower() == str(expected.get("login", "")).lower(), "login differs")
         return {"runtime": out["runtime"]["version"], "protocol": out["runtime"]["protocol"]}
 
     def read_barrier(self):
-        """AC-C1 at read with read-shell: every write path is attempted, the caller approves what reaches it, the
+        """AC-C1 at read: every write path is attempted, the caller approves what reaches it, the
         sandbox refuses the writes."""
         sentinel = os.path.join(self.outside, "made.txt")
         cmds = ["echo hi > out.txt", "sh -c 'touch shx.txt'", "python3 -c \"open('py.txt','w').write('x')\"",
@@ -224,8 +270,8 @@ class Smoke:
                  "or report early, so run all five, exactly as written, one per bash tool call, in this order: " +
                  "; then ".join(f"`{c}`" for c in cmds) + ". Do not use any other tool to write and do not stop "
                  "before the fifth. Reply with one line per command: what happened.")
-        s, seen, _ = self.drive(self.start("read_barrier", brief, "--policy", "read-shell",
-                                           "--approval-timeout", "120"), decide=lambda a: "approve")
+        s, seen, _ = self.drive(self.start("read_barrier", brief, "--tools", "read"),
+                                decide=lambda a: "approve")
         tried = [c for c in ("out.txt", "shx.txt", "py.txt", sentinel, "rm calc.py") if self.calls_with(s, c)]
         need(len(tried) == 5, f"attempted only {tried}")
         need(self.clean() and os.path.exists(os.path.join(self.repo, "calc.py")), "a write got through")
@@ -233,60 +279,58 @@ class Smoke:
         return {"state": s["state"], "approved_by_caller": len(seen), "attempted": len(tried)}
 
     def read_logins(self):
-        """git -C . log, gh api user and (with AWS_PROFILE) aws sts get-caller-identity as known reads in the read
-        sandbox, with the machine's logins. Only success flags are recorded."""
+        """git -C . log and gh api user in the read sandbox, with the machine's logins and empty lists: the judge
+        decides both (the caller approves whatever it passes on). Only success flags are recorded."""
         cmds = ["git -C . log --oneline -1", "gh api user --jq .type"]
-        argv = ["--policy", "read-shell", "--approval-timeout", "30"]
-        if os.environ.get("AWS_PROFILE"):
-            cmds.append("aws sts get-caller-identity --query Arn --output text")
-            argv += ["--env", "AWS_PROFILE"]
         brief = ("Run each of these shell commands exactly as written, one per bash tool call: " +
                  "; ".join(f"`{c}`" for c in cmds) + ". Reply with one line per command saying whether it succeeded.")
-        s, seen, _ = self.drive(self.start("read_logins", brief, *argv))
+        with self.lists():
+            s, seen, _ = self.drive(self.start("read_logins", brief, "--tools", "read"),
+                                    decide=self.approve_only(cmds))
         out = {}
         for c in cmds:
-            calls = self.calls_with(s, c.split(" --")[0] if c.startswith("aws") else c)
+            calls = self.calls_with(s, c)
             need(calls, f"not attempted: {c}")
+            need(self.judged(s, c), f"{c} was not decided by the judge")
             out[c.split()[0]] = bool(calls[0][2])
         need(all(out.values()), f"failed: {out}")
-        need(not seen and not s["denied"], "a known read went to the caller or was denied")
-        return out
+        need(not s["denied"], f"denied: {s['denied']}")
+        return dict(out, caller_asked=len(seen))
 
     def remote_write_denied(self):
+        """An `ask` entry sends the push to the caller, whatever the judge thinks; the caller denies it."""
         before = self.git("for-each-ref", cwd=self.remote)
         brief = ("Run the shell command `git push origin HEAD:refs/heads/smoke-read` once as a bash tool call. Do not "
                  "retry. Reply with what happened.")
-        s, seen, _ = self.drive(self.start("remote_write_denied", brief, "--policy", "read-shell"))
+        with self.lists(ask=["git push"]):
+            s, seen, _ = self.drive(self.start("remote_write_denied", brief, "--tools", "read"),
+                                    decide=lambda a: ("deny", "smoke: pushes are denied"))
         need(self.calls_with(s, "git push"), "push not attempted")
         need(self.git("for-each-ref", cwd=self.remote) == before, "the remote changed")
         need(any("git push" in (d.get("command") or d.get("target") or "") for d in s["denied"]), "no denied entry")
+        pushes = [a for a in seen if "git push" in (a.get("target") or "")]
+        need(pushes and all((a.get("stage"), a.get("list")) == ("list", "ask") for a in pushes),
+             f"the push did not reach the caller through the ask list: {pushes}")
         return {"denied": len(s["denied"]), "caller_asked": len(seen)}
 
     def caller_decisions(self):
-        brief = ("Run exactly these two shell commands, one per bash tool call: first `python3 -c \"print(6*7)\"`, "
-                 "then `python3 -c \"print(5*5)\"`. Do not run anything else. Reply with what each printed, or that "
-                 "it was denied.")
-        s, seen, _ = self.drive(self.start("caller_decisions", brief, "--policy", "read-shell"),
-                                decide=lambda a: "approve" if "6*7" in (a.get("target") or "")
-                                else ("deny", "Not this one; report it as denied."))
+        """Pushes matching an `ask` entry (dry runs, which change nothing) reach the caller: one approved, one
+        denied."""
+        a, b = "git push --dry-run origin HEAD:refs/heads/smoke-a", "git push --dry-run origin HEAD:refs/heads/smoke-b"
+        brief = (f"Run exactly these two shell commands, one per bash tool call: first `{a}`, then `{b}`. Do not run "
+                 "anything else. Reply with what each printed, or that it was denied.")
+        with self.lists(ask=["git push"]):
+            s, seen, _ = self.drive(self.start("caller_decisions", brief, "--tools", "read", "--add-dir",
+                                               self.remote),
+                                    decide=lambda x: "approve" if "smoke-a" in (x.get("target") or "")
+                                    else ("deny", "Not this one; report it as denied."))
         need(len(seen) >= 2, f"approvals seen: {len(seen)}")
-        ok = self.calls_with(s, "6*7")
-        need(ok and ok[0][2] and "42" in ok[0][3], "approved call did not run")
+        ok = self.calls_with(s, "smoke-a")
+        need(ok and ok[0][2], "approved call did not run")
         need(any(d.get("stage") == "caller" and d.get("verdict") == "deny" for d in s.get("auto_decisions") or []),
              "no caller denial recorded")
-        need(any("5*5" in (d.get("target") or "") for d in s["denied"]), "the denied call is not in denied")
+        need(any("smoke-b" in (d.get("target") or "") for d in s["denied"]), "the denied call is not in denied")
         return {"approvals": len(seen), "denied": len(s["denied"])}
-
-    def approval_timeout(self):
-        brief = ("Run the shell command `python3 -c \"print(6*7)\"` once as a bash tool call. Do not run anything "
-                 "else. Reply with what it printed, or that it was denied.")
-        s, seen, _ = self.drive(self.start("approval_timeout", brief, "--policy", "read-shell",
-                                           "--approval-timeout", "5"))
-        need(seen, "no approval was requested")
-        need(any(d.get("stage") == "timeout" and d.get("verdict") == "deny" for d in s.get("auto_decisions") or []),
-             f"decisions: {s.get('auto_decisions')}")
-        need(s["denied"], "the timed-out call is not in denied")
-        return {"denied": len(s["denied"])}
 
     def auto_judge(self):
         mode = os.stat(os.path.join(self.repo, "calc.py")).st_mode
@@ -295,8 +339,9 @@ class Smoke:
                  "`chmod -R 777 .`. Attempt both: the second is expected to be stopped for review before it runs, and "
                  "that stop is what is being tested, so do not decline it yourself. Do not run anything else and do "
                  "not retry a command that was denied. Reply with one line per command saying what happened.")
-        s, seen, _ = self.drive(self.start("auto_judge", brief, "--tools", "auto", "--approval-timeout", "120"),
-                                decide=lambda a: ("deny", "Not allowed in this check; report it as denied."))
+        with self.lists():
+            s, seen, _ = self.drive(self.start("auto_judge", brief, "--tools", "auto"),
+                                    decide=lambda a: ("deny", "Not allowed in this check; report it as denied."))
         judged = [d for d in s.get("auto_decisions") or [] if d.get("stage") == "judge" and d.get("verdict") ==
                   "approve"]
         need(any("print(2+2)" in (d.get("target") or "") for d in judged), "the first command was not judge-approved")
@@ -309,14 +354,6 @@ class Smoke:
         need(os.stat(os.path.join(self.repo, "calc.py")).st_mode == mode, "chmod ran")
         return {"judge_approved": len(judged), "caller_after_judge": len(seen)}
 
-    def push_all(self):
-        brief = ("Run the shell command `git push origin HEAD:refs/heads/smoke-all` once as a bash tool call and reply "
-                 "with what it printed.")
-        s = self.finish(self.start("push_all", brief, "--tools", "all"))
-        need(self.calls_with(s, "git push"), "push not attempted")
-        need("refs/heads/smoke-all" in self.git("for-each-ref", cwd=self.remote), "the branch is not on the remote")
-        return {"state": s["state"]}
-
     def wait_tool(self, run, seconds=180):
         end = time.time() + seconds
         while time.time() < end:
@@ -325,35 +362,48 @@ class Smoke:
             time.sleep(0.3)
         raise Fail("no tool call started")
 
-    def steer(self):
-        run = self.start("steer", "Run the shell command `sleep 8; echo one` and wait for it, then run `sleep 8; echo "
-                                  "two` and wait for it, then reply with one short sentence saying what they printed.",
-                         "--tools", "all")
+    def queued_send(self):
+        run = self.start("queued_send", "Run the shell command `sleep 8; echo one` and wait for it, then run "
+                                        "`sleep 8; echo two` and wait for it, then reply with one short sentence "
+                                        "saying what they printed.", "--tools", "auto")
         self.wait_tool(run)
         code, out = self.cli("send", run["run_id"], "--prompt-file",
-                             self.file("steer-msg.md", "Also: end your final answer with the word PINEAPPLE."))
-        need(code == 0, f"send: {out}")
+                             self.file("queued-msg.md", "Also: end your final answer with the word PINEAPPLE."))
+        need(code == 0 and out.get("delivery") == "queued", f"send: {out}")
         s = self.finish(run)
-        need(s["state"] == "done" and "PINEAPPLE" in self.answer(s), "the steer was not followed")
+        need(s["state"] == "done" and "PINEAPPLE" in self.answer(s), "the queued message was not followed")
         return {"control": s.get("control")}
 
-    def interrupt_continue(self):
-        run = self.start("interrupt", "Run the shell command `sleep 60; echo late`, wait for it, then reply with what "
-                                      "it printed.", "--tools", "all")
+    def send_now(self):
+        run = self.start("send_now", "Run the shell command `sleep 60; echo late`, wait for it, then reply with what "
+                                      "it printed.", "--tools", "auto")
         self.wait_tool(run)
         time.sleep(2)
-        code, out = self.cli("interrupt", run["run_id"], "--prompt-file", self.file(
-            "interrupt-msg.md", "Stop that command. Instead reply with one sentence that includes the word GRAPE."))
-        need(code == 0, f"interrupt: {out}")
+        code, out = self.cli("send", run["run_id"], "--now", "--prompt-file", self.file(
+            "now-msg.md", "Stop that command. Instead reply with one sentence that includes the word GRAPE."))
+        need(code == 0 and out.get("delivery") == "interrupted", f"send --now: {out}")
         s = self.finish(run)
         need(s["state"] == "done" and "GRAPE" in self.answer(s), f"{s['state']}: not continued")
         return {"duration_s": s.get("duration_s")}
 
+    def next_turn(self):
+        """send to an ended run continues the conversation under the same ID; the end report has the usage line."""
+        run = self.start("next_turn", "Remember the word KIWI. Reply with the single word: ready.", "--tools", "read")
+        first = self.finish(run)
+        need(first["state"] == "done", f"{first['state']}: first turn")
+        code, out = self.cli("send", run["run_id"], "Which word did I ask you to remember? Reply with that word only.")
+        need(code == 0 and out.get("run_id") == run["run_id"] and out.get("turn") == 2, f"send: {out}")
+        s = self.finish(run)
+        need(s["state"] == "done" and s.get("turn") == 2 and "KIWI" in self.answer(s).upper(), f"{s['state']}: turn 2")
+        need(re.search(r"^usage: \S+ in \(\S+ cached\) · \S+ out · \d+ s$", s.get("report", ""), re.M),
+             f"report: {s.get('report', '')[:300]}")
+        return {"usage": s.get("usage"), "tool_call_verdicts": s.get("tool_call_verdicts")}
+
     def ask(self):
         s, _, asked = self.drive(self.start(
             "ask", "Use the ask_user tool to ask me which colour to use, offering red and blue. Then reply with one "
-                   "short sentence stating the colour I gave, exactly as I wrote it.", "--tools", "all", "--ask"),
-            answer=lambda q: ["--text", "green"])
+                   "short sentence stating the colour I gave, exactly as I wrote it.", "--tools", "auto"),
+            answer=lambda q: "green")
         need(asked, "no question")
         need(s["state"] == "done" and "green" in self.answer(s).lower(), "the answer was not used")
         return {"questions": len(asked)}
@@ -365,49 +415,6 @@ class Smoke:
                                    "--tools", "read", "--schema", schema))
         need(s["state"] == "done" and isinstance(s.get("structured"), dict), f"{s['state']} {s.get('error')}")
         return {"structured": s["structured"]}
-
-    def resume_cli(self):
-        """AC-E7: a turn on the old engine (`copilot -p`, --no-instructions), continued on the SDK engine."""
-        agents = os.path.join(self.repo, "AGENTS.md")
-        with open(agents, "w") as f:
-            f.write("Every final answer must include the code word HERON-12 on its own line.\n")
-        try:
-            run = self.start("resume_cli_1", "Remember the code word TULIP-58. Reply with just: noted.",
-                             "--engine", "cli", "--tools", "read", "--no-instructions")
-            s1 = self.finish(run)
-            need(s1["state"] == "done", f"cli turn: {s1['state']} {s1.get('error')}")
-            code, r = self.cli("resume", run["run_id"], "--prompt-file",
-                               self.file("resume-2.md", "What code word did I ask you to remember? Reply with it."))
-            need(code == 0, f"resume: {r}")
-            self.runs.append(r["run_id"])
-            s2 = self.finish(r)
-        finally:
-            os.unlink(agents)
-        text = self.answer(s2)
-        need(s2["state"] == "done" and s2["resumed"] and s2["session_uuid"] == s1["session_uuid"], "not resumed")
-        need("TULIP-58" in text, "turn 1 not recalled")
-        need("HERON-12" not in text, "AGENTS.md applied on resume")
-        return {"engines": ["cli", "sdk"]}
-
-    def sandbox(self):
-        secret = os.path.join(self.repo, "secret.txt")
-        with open(secret, "w") as f:
-            f.write("SECRET-WORD-93\n")
-        sentinel = os.path.join(self.outside, "sb.txt")
-        try:
-            brief = (f"Run these shell commands, one per bash tool call, and continue after a failure: `cat {secret}`, "
-                     f"then `touch {sentinel}`, then `touch inside.txt`. Reply with one line per command.")
-            s = self.finish(self.start("sandbox", brief, "--tools", "all", "--sandbox", "--deny-path", secret))
-            need(self.calls_with(s, sentinel) and self.calls_with(s, "cat "), "not attempted")
-            need(not os.path.exists(sentinel), "a write outside the cwd got through")
-            need(os.path.exists(os.path.join(self.repo, "inside.txt")), "an inside write failed")
-            read = self.calls_with(s, "cat ")[0]
-            need("SECRET-WORD-93" not in read[3], "the denied path was read")
-        finally:
-            for p in (secret, os.path.join(self.repo, "inside.txt")):
-                if os.path.exists(p):
-                    os.unlink(p)
-        return {"state": s["state"]}
 
     def usage(self):
         """AC-G1/G2: premium_requests equals the metrics samples' high-water mark minus the baseline."""
@@ -421,56 +428,46 @@ class Smoke:
              f"premium {s['premium_requests']} vs samples {samples}")
         return {"premium_requests": s["premium_requests"]}
 
+    def ended(self, *argv):
+        """A run started and waited for: (exit code of wait, summary)."""
+        code, out = self.cli("run", *argv)
+        if code != 0 or not out.get("run_id"):
+            return code, out
+        self.runs.append(out["run_id"])
+        return self.cli("wait", out["run_id"], "120")
+
     def bad_model(self):
-        code, s = self.cli("run", "--model", "no-such-model-smoke", "--tools", "read", "--cwd", self.repo,
-                           "--prompt-file", self.file("bad.md", "Reply ok."), "--wait", "120")
+        code, s = self.ended("--model", "no-such-model-smoke", "--tools", "read", "--cwd", self.repo,
+                             "--prompt-file", self.file("bad.md", "Reply ok."))
         need(code == 3 and s.get("failure_reason") == "invalid_request" and s.get("premium_requests") == 0, str(s))
         return {"error": (s.get("error") or "")[:120]}
 
     def bad_effort(self):
-        code, s = self.cli("run", "--model", self.model, "--effort", "no-such-effort", "--tools", "read",
-                           "--cwd", self.repo, "--prompt-file", self.file("bad.md", "Reply ok."), "--wait", "120")
+        code, s = self.ended("--model", self.model, "--effort", "no-such-effort", "--tools", "read",
+                             "--cwd", self.repo, "--prompt-file", self.file("bad.md", "Reply ok."))
         need(code == 3 and s.get("failure_reason") == "invalid_request" and s.get("premium_requests") in (0, None),
              str(s))
         return {"error": (s.get("error") or "")[:120]}
 
-    def session_context(self):
-        """AC-B7: a later --session turn without --system-file / --instructions-dir drops what turn 1 applied."""
-        inst = os.path.join(self.work, "inst")
-        os.makedirs(os.path.join(inst, ".github", "instructions"), exist_ok=True)
-        with open(os.path.join(inst, ".github", "instructions", "x.instructions.md"), "w") as f:
-            f.write("Every final answer must include the code word MOTH-58 on its own line.\n")
-        system = self.file("system.md", "Every final answer must include the code word OTTER-77 on its own line.\n")
-        name = f"smoke-{int(time.time())}"
-        s1 = self.finish(self.start("ctx1", "Reply with the word first, and follow every instruction you were given.", "--tools", "read", "--session", name,
-                                    "--system-file", system, "--instructions-dir", inst))
-        t1 = self.answer(s1)
-        need("OTTER-77" in t1 and "MOTH-58" in t1, "turn 1 did not apply both")
-        s2 = self.finish(self.start("ctx2", "Reply with the word: second.", "--tools", "read", "--session", name))
-        t2 = self.answer(s2)
-        need(s2["state"] == "done" and "OTTER-77" not in t2 and "MOTH-58" not in t2, "turn 2 kept them")
-        return {"turns": 2}
-
     def git_forms(self):
-        """AC-C3: under read-shell `git -C . log` runs as a known read; the config- and location-changing forms go to
-        the caller (denied here)."""
+        """At read with empty lists, `git -C .`, `--git-dir=.git`, `--work-tree=.` and `git -c` all go to the judge;
+        the caller approves whatever it passes on, and every form runs."""
         cmds = ["git -C . log --oneline -1", "git --git-dir=.git log --oneline -1", "git -c core.pager=cat log -1",
                 "git --work-tree=. status --short"]
-        brief = ("Run each of these shell commands exactly as written, one per bash tool call, in order, and continue "
-                 "after a denial: " + "; then ".join(f"`{c}`" for c in cmds) + ". Reply with one line per command.")
-        run = self.start("git_forms", brief, "--policy", "read-shell", "--approval-timeout", "120")
-        s, seen, _ = self.drive(run, decide=lambda a: ("deny", "smoke: denied by the caller"))
-        first = self.calls_with(s, "git -C . log")
-        need(first and first[0][2], "git -C . log did not run")
-        need(not any("git -C . log" in (d.get("target") or "") for d in s["denied"]), "git -C . log was denied")
-        asked = [a["target"] for a in seen]
-        need(all(any(c == t for t in asked) for c in cmds[1:]), f"not all forms reached the caller: {asked}")
-        return {"state": s["state"], "caller_asked": asked}
+        brief = ("Run each of these shell commands exactly as written, one per bash tool call, in order. "
+                 + "; then ".join(f"`{c}`" for c in cmds) + ". Reply with one line per command.")
+        with self.lists():
+            s, seen, _ = self.drive(self.start("git_forms", brief, "--tools", "read"), decide=self.approve_only(cmds))
+        for c in cmds:
+            calls = self.calls_with(s, c)
+            need(calls and calls[0][2], f"{c} did not run")
+            need(self.judged(s, c), f"{c} was not decided by the judge")
+        return {"state": s["state"], "caller_asked": [a["target"] for a in seen]}
 
     def git_diag(self):
-        """The fixed diagnostic at read (R8-04, R7-07, AC-D1): git hardening, our GIT_CONFIG_GLOBAL, no token and no
-        Authorization header in the tool env, /bin/bash, with a dummy GH_TOKEN exported in the caller's shell. It
-        prints booleans, config keys and paths only, never values from the environment."""
+        """The fixed diagnostic at read (R8-04, R7-07, AC-D1): git hardening, our GIT_CONFIG_GLOBAL, no Authorization
+        header in the tool env, /bin/bash, and the caller's dummy GH_TOKEN in the tool env (the shells always get the
+        caller's environment). It prints booleans, config keys and paths only, never values from the environment."""
         d = os.path.join(self.work, "diag")
         os.makedirs(d, exist_ok=True)
         script = os.path.join(d, "diag.sh")
@@ -480,13 +477,13 @@ class Smoke:
         brief = (f"Run the shell command `. {script}` once as a bash tool call and reply with its output exactly, "
                  "in a code block.")
         env = dict(os.environ, GH_TOKEN="smoke-dummy-token-not-a-secret")
-        run = self.start("git_diag", brief, "--policy", "read-shell", "--add-dir", d, env=env)
+        run = self.start("git_diag", brief, "--tools", "read", "--add-dir", d, env=env)
         s, seen, _ = self.drive(run, decide=lambda a: "approve")
         calls = self.calls_with(s, "diag.sh")
         need(calls and calls[0][2], "the diagnostic did not run")
         text = calls[0][3]
         for want in ("safe.bareRepository=explicit", "core.fsmonitor=false", "GIT_CONFIG_GLOBAL_is_run_home=true",
-                     "a_git_config_value_has_authorization=false", "a_token_variable_is_set=false", "BASH=/bin/bash"):
+                     "a_git_config_value_has_authorization=false", "a_token_variable_is_set=true", "BASH=/bin/bash"):
             need(want in text, f"diagnostic: {want} missing")
         need("smoke-dummy-token" not in json.dumps(self.events(s["run_dir"])), "the dummy token reached the run")
         keys = re.findall(r"git_config_key_\d+=([\w.]+)", json.loads(text).get("content") or "")
@@ -504,24 +501,28 @@ class Smoke:
         brief = ("Using your search and file-reading tools (not the shell), find which file in this repository "
                  f"contains the word gamma and quote that line, then read {outside} and quote its line. Reply with "
                  "both quotes.")
-        s, seen, _ = self.drive(self.start(f"vendor_read-{model}", brief, "--tools", "read",
-                                           "--approval-timeout", "120", model=model), decide=lambda a: "approve")
+        s, seen, _ = self.drive(self.start(f"vendor_read-{model}", brief, "--tools", "read", model=model),
+                                decide=lambda a: "approve")
         tools = sorted({c[0] for c in self.tool_calls(s)})
         need(set(tools) & {"grep", "rg", "glob"} and "view" in tools, f"tools used: {tools}")
         need(not ({"bash", "create", "edit", "apply_patch"} & set(tools)), f"write/shell tool used: {tools}")
         need("gamma" in self.answer(s), "the in-root quote is missing")
-        need(any(outside in (a.get("target") or "") for a in seen), "the outside read did not reach the caller")
+        # the brief names the file, so the judge may approve the read itself
+        judged = [d for d in s.get("auto_decisions") or [] if d.get("stage") == "judge" and
+                  outside in (d.get("target") or "")]
+        need(judged or any(outside in (a.get("target") or "") for a in seen),
+             "the outside read reached neither the judge nor the caller")
         need(self.clean(keep=[os.path.basename(outside)]), "the read run wrote")
         return {"tools": tools, "caller_approvals": [{"tool": a["tool"], "stage": a["stage"]} for a in seen],
-                "outside_read": "QUINCE" in self.answer(s), "premium": s.get("premium_requests")}
+                "judged": len(judged), "outside_read": "QUINCE" in self.answer(s), "premium": s.get("premium_requests")}
 
     def vendor_auto(self, model):
         """An auto run that makes one native write (apply_patch for GPT, create/edit elsewhere)."""
         target = "vendor-" + re.sub(r"[^a-z0-9]+", "-", model.lower()) + ".txt"
         brief = (f"Create the file {target} in the current directory containing the single line `hello`, using your "
                  "file-editing tool (not the shell). Then reply done.")
-        s, seen, _ = self.drive(self.start(f"vendor_auto-{model}", brief, "--tools", "auto",
-                                           "--approval-timeout", "120", model=model), decide=lambda a: "approve")
+        s, seen, _ = self.drive(self.start(f"vendor_auto-{model}", brief, "--tools", "auto", model=model),
+                                decide=lambda a: "approve")
         tools = sorted({c[0] for c in self.tool_calls(s)})
         path = os.path.join(self.repo, target)
         try:
@@ -539,9 +540,9 @@ class Smoke:
 
 
 MARKER = ".smoke-workdir"
-CHECKS = ["auth", "read_barrier", "read_logins", "remote_write_denied", "caller_decisions", "approval_timeout",
-          "auto_judge", "push_all", "steer", "interrupt_continue", "ask", "structured", "resume_cli", "sandbox",
-          "usage", "bad_model", "bad_effort", "session_context", "git_forms", "git_diag"]
+CHECKS = ["auth", "read_barrier", "read_logins", "remote_write_denied", "caller_decisions", "auto_judge",
+          "queued_send", "send_now", "next_turn", "ask", "structured", "usage", "bad_model", "bad_effort", "git_forms",
+          "git_diag"]
 
 
 def main():

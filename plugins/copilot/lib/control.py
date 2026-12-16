@@ -14,6 +14,21 @@ import tempfile
 import time
 
 VERSION = 1
+
+
+STOP_SECONDS = 10  # the runtime's stop, then its force stop, each get this long
+
+
+def scaled(seconds):
+    """A run's shutdown and sampling bound; tests shorten them all with COPILOT_DELEGATE_TEST_SCALE, which only ever
+    shortens: any value outside (0, 1] is ignored."""
+    try:
+        scale = float(os.environ.get("COPILOT_DELEGATE_TEST_SCALE") or 1)
+    except ValueError:
+        scale = 1
+    return seconds * (scale if 0 < scale <= 1 else 1)
+
+
 REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 REQUEST_FILE = re.compile(r"([0-9]{20})-([A-Za-z0-9._-]{1,64})\.json")
 POLL = 0.25          # the supervisor's inbox poll

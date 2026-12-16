@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 # The only accepted finding: strict validate warns (and exits 1) on any plugin with a bin/ folder, because claude.ai
-# refuses those. bin/ puts copilot-delegate and tf-readonly on PATH by design; claude.ai distribution is out of scope.
+# refuses those. bin/ puts copilot-delegate on PATH by design; claude.ai distribution is out of scope.
 ACCEPTED = [("bin", "claude.ai refuses a plugin with files in its bin/ folder")]
 
 

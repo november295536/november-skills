@@ -1,6 +1,6 @@
 """Phase 2: the runtime bootstrap (lib/runtime_shim.py, lib/sdk_engine.py) and `models` / `doctor` on the SDK engine,
 with the real SDK against tests/fake_runtime.py."""
-from sdk_helpers import ACCOUNT, AUTH, SDK_ENGINE, SHIM, SdkEnv, cd, model, require_sdk, sdk_python
+from sdk_helpers import ACCOUNT, AUTH, SDK_ENGINE, SHIM, SdkEnv, cd, model
 
 import ast
 
@@ -109,7 +109,7 @@ class Gates(SdkEnv):
         for name in TOKEN_VARS:
             with self.subTest(name=name):
                 home = os.path.join(self.tmp, "models-home")
-                env = dict(cd.build_runtime_env([], home, self.tmp), **{name: "dummy"})
+                env = dict(cd.build_runtime_env(home, self.tmp), **{name: "dummy"})
                 reply = self.assertGate("account_mismatch", started=False, env=env)
                 self.assertIn(name, reply["error"])
 
@@ -128,8 +128,8 @@ class Gates(SdkEnv):
                 self.save_scenario(hang=method)
                 # Timed inside the engine's process: the timeout bounds main(), not the interpreter's start-up or
                 # the SDK import. The margin covers writing the reply. A real hang meets the subprocess timeout.
-                reply, req, seconds = self.engine_request("models", timed=True, timeout=4)
-                self.assertLess(seconds, 4 + HANG_MARGIN)
+                reply, req, seconds = self.engine_request("models", timed=True, timeout=3)
+                self.assertLess(seconds, 3 + HANG_MARGIN)
                 if stage:
                     self.assertEqual((reply["failure_reason"], reply["stage"]), ("timeout", stage), reply)
                 else:
@@ -195,43 +195,84 @@ class Shim(SdkEnv):
 
 
 class RuntimeEnv(SdkEnv):
-    """AC-C9, G1, R5-03, R6-11, R6-16: the runtime's exact environment."""
+    """The runtime's environment: the caller's, without Copilot's own settings, with the run's values over it; with
+    `account` set, without the token variables."""
 
-    EXPECTED = ("HOME", "USER", "PATH", "LANG", "TERM", "TMPDIR", "COPILOT_HOME", "NODE_DISABLE_COMPILE_CACHE",
-                "AWS_PAGER", "GH_PAGER", "PAGER", "GH_PROMPT_DISABLED", "GH_NO_UPDATE_NOTIFIER", "COPILOT_BASH_PATH",
-                "COPILOT_DISABLE_LOGIN_SHELL_ENV", "COPILOT_RUNTIME_PROCESS_FILE_LOGGING")
+    FIXED = {"NODE_DISABLE_COMPILE_CACHE": "1", "AWS_PAGER": "", "GH_PAGER": "cat", "PAGER": "cat", "GIT_PAGER": "cat",
+             "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "COPILOT_BASH_PATH": "/bin/bash",
+             "COPILOT_DISABLE_LOGIN_SHELL_ENV": "1", "COPILOT_RUNTIME_PROCESS_FILE_LOGGING": "1"}
 
-    def test_exact_environment_through_models(self):
-        """Also with a C or empty locale, which makes a Python coerce LC_CTYPE (PEP 538) in the shim."""
+    def setUp(self):
+        super().setUp()
         self.install_engine()
         os.environ.update({name: "dummy" for name in TOKEN_VARS})
-        os.environ.update(AWS_SECRET_ACCESS_KEY="dummy", AWS_PROFILE="p", CDPATH="/", BASH_ENV="/x", ENV="/y",
-                          PYTHONPATH="/z", COPILOT_ALLOW_ALL="1", GITHUB_COPILOT_API_TOKEN="dummy",
-                          USER="someone-local", PATH=os.pathsep.join(["/usr/bin", "/bin", "relative/bin", ""]))
+        os.environ.update(AWS_SECRET_ACCESS_KEY="dummy", AWS_PROFILE="p", PAGER="less", COPILOT_ALLOW_ALL="1",
+                          GITHUB_COPILOT_API_TOKEN="dummy", USER="someone-local",
+                          PATH=os.pathsep.join(["/usr/bin", "/bin", "relative/bin", ""]))
+
+    def models_env(self):
+        if os.path.exists(self.runtime_record):
+            os.unlink(self.runtime_record)
+        code, out = self.cli("models", "--refresh")
+        self.assertEqual(code, cd.EXIT_OK, out)
+        return self.starts()[0]["env"]
+
+    def test_with_an_account_the_callers_environment_without_tokens(self):
+        """Also with a C or empty locale, which makes a Python coerce LC_CTYPE (PEP 538) in the shim."""
         os.environ.pop("LC_ALL", None)
         os.environ.pop("LC_CTYPE", None)
         for lang in ("C.UTF-8", "C", "", "POSIX"):
             with self.subTest(lang=lang):
-                if os.path.exists(self.runtime_record):
-                    os.unlink(self.runtime_record)
                 os.environ["LANG"] = lang
-                self.assertExactEnv(lang)
+                env = self.models_env()
+                self.assertFalse(set(env) & {*TOKEN_VARS, "COPILOT_ALLOW_ALL", "GITHUB_COPILOT_API_TOKEN"}, env)
+                self.assertEqual({k: env.get(k) for k in ("HOME", "USER", "LANG", "AWS_PROFILE",
+                                                          "AWS_SECRET_ACCESS_KEY")},
+                                 {"HOME": os.environ["HOME"], "USER": "someone-local", "LANG": lang,
+                                  "AWS_PROFILE": "p", "AWS_SECRET_ACCESS_KEY": "dummy"})
+                self.assertEqual({k: env.get(k) for k in self.FIXED}, self.FIXED)
+                self.assertEqual(env["COPILOT_HOME"], os.path.join(self.state, "models-home"))
+                self.assertEqual(env["PATH"], os.pathsep.join([os.path.join(cd.engine_setup.PLUGIN, "bin"),
+                                                               "/usr/bin", "/bin"]))
+                self.assertTrue(env["TMPDIR"].startswith(os.path.join(self.state, "sdk-calls") + os.sep))
+                self.assertFalse(os.path.exists(env["TMPDIR"]), "the call's directory is removed afterwards")
 
-    def assertExactEnv(self, lang):
-        code, out = self.cli("models", "--refresh", "--engine", "sdk")
-        self.assertEqual(code, cd.EXIT_OK, out)
-        env = self.starts()[0]["env"]
-        self.assertEqual(sorted(env), sorted(self.EXPECTED))
-        home = os.path.join(self.state, "models-home")
-        self.assertEqual({k: env[k] for k in self.EXPECTED if k not in ("TMPDIR",)}, {
-            "HOME": os.environ["HOME"], "USER": "someone-local",
-            "PATH": os.pathsep.join([os.path.join(cd.engine_setup.PLUGIN, "bin"), "/usr/bin", "/bin"]),
-            "LANG": lang, "TERM": "xterm", "COPILOT_HOME": home, "NODE_DISABLE_COMPILE_CACHE": "1",
-            "AWS_PAGER": "", "GH_PAGER": "cat", "PAGER": "cat", "GH_PROMPT_DISABLED": "1",
-            "GH_NO_UPDATE_NOTIFIER": "1", "COPILOT_BASH_PATH": "/bin/bash", "COPILOT_DISABLE_LOGIN_SHELL_ENV": "1",
-            "COPILOT_RUNTIME_PROCESS_FILE_LOGGING": "1"})
-        self.assertTrue(env["TMPDIR"].startswith(os.path.join(self.state, "sdk-calls") + os.sep))
-        self.assertFalse(os.path.exists(env["TMPDIR"]), "the call's directory is removed afterwards")
+    def test_path_keeps_root_entries_at_auto_only(self):
+        repo, extra = os.path.join(self.tmp, "repo"), os.path.join(self.tmp, "extra")
+        for d in (os.path.join(repo, ".venv", "bin"), os.path.join(extra, "bin")):
+            os.makedirs(d)
+        in_roots = [os.path.join(repo, ".venv", "bin"), os.path.join(extra, "bin")]
+        for level, kept in (("auto", in_roots), ("read", [])):
+            with self.subTest(level=level):
+                os.environ["PATH"] = os.pathsep.join(["/usr/bin", "rel/bin", *in_roots, "/bin"])
+                run_dir = self.prepare_here("--tools", level, "--add-dir", extra, cwd=repo)
+                with open(os.path.join(run_dir, cd.RUNTIME_ENV)) as f:
+                    path = json.load(f)["PATH"].split(os.pathsep)
+                self.assertEqual(path, [os.path.join(cd.engine_setup.PLUGIN, "bin"), "/usr/bin", *kept, "/bin"])
+
+    def test_path_at_read_is_filtered_by_every_run_root(self):
+        # an --isolate run in a subdirectory: the clone root, not only the cwd, and the session state are roots
+        repo = self.repo()  # with a sub/ directory
+        real, seen = cd.build_runtime_env, []
+
+        def spy(home, tmpdir, run_id=None, roots=(), **kw):
+            seen.append(list(roots))
+            return real(home, tmpdir, run_id, roots, **kw)
+        for level in ("read", "auto"):
+            with self.subTest(level=level), mock.patch.object(cd, "build_runtime_env", spy):
+                run_dir = self.prepare_here("--tools", level, "--isolate", cwd=os.path.join(repo, "sub"))
+                meta = cd.read_json(os.path.join(run_dir, "run.json"))
+                want = [meta["copilot_cwd"], *meta["policy_roots"]] if level == "read" else []
+                self.assertEqual(seen[-1], want)
+                if level == "read":
+                    self.assertIn(os.path.join(run_dir, "work"), want)
+                    self.assertTrue(any("session-state" in r for r in want))
+
+    def test_without_an_account_the_tokens_are_inherited(self):
+        cd.write_json_atomic(cd.config_path(), {})
+        env = self.models_env()
+        self.assertEqual({k: env.get(k) for k in TOKEN_VARS}, {k: "dummy" for k in TOKEN_VARS})
+        self.assertNotIn("COPILOT_ALLOW_ALL", env)
 
 
 class BuildRuntimeEnv(Env):
@@ -245,160 +286,56 @@ class BuildRuntimeEnv(Env):
         os.environ["PATH"] = os.pathsep.join(["/usr/bin", "", ".", "rel/bin", os.path.join(root, "bin"), root,
                                               os.path.join(tmp, "bin"), os.path.join(link, "bin"), "/bin",
                                               os.path.join(self.tmp, "repo-other")])
-        env = cd.build_runtime_env([], os.path.join(self.tmp, "home"), tmp, roots=[root])
+        env = cd.build_runtime_env(os.path.join(self.tmp, "home"), tmp, roots=[root])
         self.assertEqual(env["PATH"].split(os.pathsep), [os.path.join(cd.engine_setup.PLUGIN, "bin"), "/usr/bin",
                                                          "/bin", os.path.join(self.tmp, "repo-other")])
+        # at auto no roots are passed: the scratch directory still goes, the repo's entries stay
+        env = cd.build_runtime_env(os.path.join(self.tmp, "home"), tmp)
+        self.assertEqual(env["PATH"].split(os.pathsep), [os.path.join(cd.engine_setup.PLUGIN, "bin"), "/usr/bin",
+                                                         os.path.join(root, "bin"), root, os.path.join(link, "bin"),
+                                                         "/bin", os.path.join(self.tmp, "repo-other")])
 
-    def test_passed_names_never_replace_the_wrappers_values(self):
+    def test_path_drops_case_aliases_of_a_root_on_a_case_insensitive_volume(self):
+        root = os.path.join(self.tmp, "repo")
+        os.makedirs(os.path.join(root, "bin"))
+        if not cd.case_insensitive(os.path.realpath(root)):
+            self.skipTest("this volume is case-sensitive")
+        alias = os.path.join(self.tmp, "REPO", "Bin")
+        os.environ["PATH"] = os.pathsep.join(["/usr/bin", alias, os.path.join(self.tmp.upper(), "repo", "bin")])
+        env = cd.build_runtime_env(os.path.join(self.tmp, "home"), os.path.join(self.tmp, "run-tmp"), roots=[root])
+        self.assertEqual(env["PATH"].split(os.pathsep), [os.path.join(cd.engine_setup.PLUGIN, "bin"), "/usr/bin"])
+        # an entry that only starts with the root's name is still kept
+        os.makedirs(os.path.join(self.tmp, "repo-other"))
+        os.environ["PATH"] = os.path.join(self.tmp, "REPO-other")
+        env = cd.build_runtime_env(os.path.join(self.tmp, "home"), os.path.join(self.tmp, "run-tmp"), roots=[root])
+        self.assertEqual(env["PATH"].split(os.pathsep)[1:], [os.path.join(self.tmp, "REPO-other")])
+
+    def test_the_callers_values_never_replace_the_runs(self):
         os.environ.update(COPILOT_HOME="/elsewhere", PAGER="less", COPILOT_BASH_PATH="/bin/zsh", AWS_PROFILE="p",
-                          NODE_DISABLE_COMPILE_CACHE="0", COPILOT_DELEGATE_RUN="forged")
-        env = cd.build_runtime_env(["COPILOT_HOME", "PAGER", "COPILOT_BASH_PATH", "AWS_PROFILE",
-                                    "NODE_DISABLE_COMPILE_CACHE", "COPILOT_DELEGATE_RUN"], "/home-dir", "/tmp-dir")
-        self.assertEqual((env["COPILOT_HOME"], env["PAGER"], env["COPILOT_BASH_PATH"], env["AWS_PROFILE"],
-                          env["NODE_DISABLE_COMPILE_CACHE"]), ("/home-dir", "cat", "/bin/bash", "p", "0"))
+                          NODE_DISABLE_COMPILE_CACHE="0", COPILOT_DELEGATE_RUN="forged", GH_TOKEN="dummy")
+        env = cd.build_runtime_env("/home-dir", "/tmp-dir")
+        keys = ("COPILOT_HOME", "PAGER", "COPILOT_BASH_PATH", "NODE_DISABLE_COMPILE_CACHE", "AWS_PROFILE", "GH_TOKEN")
+        self.assertEqual(tuple(env[k] for k in keys), ("/home-dir", "cat", "/bin/bash", "1", "p", "dummy"))
         self.assertNotIn("COPILOT_DELEGATE_RUN", env)
-        self.assertEqual(cd.build_runtime_env(["COPILOT_DELEGATE_RUN"], "/h", "/t", run_id="r1")["COPILOT_DELEGATE_RUN"],
-                         "r1")
+        self.assertEqual(cd.build_runtime_env("/h", "/t", run_id="r1")["COPILOT_DELEGATE_RUN"], "r1")
+        env = cd.build_runtime_env("/h", "/t", account={"host": "h", "login": "l"}, shell="/run/shell.sh")
+        self.assertEqual((env["COPILOT_BASH_PATH"], "GH_TOKEN" in env), ("/run/shell.sh", False))
 
     def test_a_token_in_the_built_environment_is_refused(self):
         for name in TOKEN_VARS:
-            os.environ[name] = "dummy"
             with self.subTest(name=name), self.assertRaises(cd.TokenInEnv):
-                cd.build_runtime_env([name], "/h", "/t")
-
-
-class EnvOptions(Env):
-    """AC-C9, AC-D3, R6-17, R8-14: names refused in --env and policy `env` (exit 3), on every engine."""
-
-    def run_with(self, *argv):
-        return self.cli("run", "--model", "m", "--prompt-file", self.brief(), *argv)
-
-    def policy(self, env):
-        path = os.path.join(self.tmp, f"policy-{time.time_ns()}.json")
-        with open(path, "w") as f:
-            json.dump({"env": env}, f)
-        return path
-
-    def test_refused_names(self):
-        for name in (*TOKEN_VARS, "COPILOT_ALLOW_ALL", "COPILOT_RUNTIME_PROCESS_FILE_LOGGING", "COPILOT_CLI_PATH",
-                     "GITHUB_COPILOT_API_TOKEN", "GITHUB_COPILOT_INTEGRATION_ID", "CDPATH", "BASH_ENV", "ENV"):
-            with self.subTest(name=name):
-                code, out = self.run_with("--env", name)
-                self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), out)
-                self.assertIn(name, out["error"])
-                code, out = self.run_with("--policy", self.policy([name]))
-                self.assertEqual(code, cd.EXIT_USAGE, out)
-                self.assertIn(name, out["error"])
-
-    def test_name_value_entries_are_refused_and_never_echoed(self):
-        """A-2: `--env NAME=value` may carry a secret: refused (exit 3) before anything is written, never echoed."""
-        sentinel = "SENTINEL-a2-value"
-        for entry in (f"GH_TOKEN={sentinel}", f"COPILOT_SDK_AUTH_TOKEN={sentinel}", f"MY_VAR={sentinel}",
-                      f"{sentinel} X", f"1{sentinel}", ""):
-            for argv in (("--env", entry), ("--policy", self.policy([entry]))):
-                with self.subTest(entry=entry, via=argv[0]):
-                    code, out = self.run_with(*argv)
-                    self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), out)
-                    self.assertIn("take variable names", out["error"])
-                    self.assertNotIn(sentinel, json.dumps(out))
-        for top, _, files in os.walk(self.state):
-            for name in files:
-                with open(os.path.join(top, name), "rb") as f:
-                    self.assertNotIn(sentinel.encode(), f.read(), os.path.join(top, name))
-        self.assertFalse(os.path.isdir(cd.runs_dir()) and os.listdir(cd.runs_dir()))
-
-    def test_cli_engine_child_gets_no_token_and_no_caller_shell_settings(self):
-        """A-1, item 3: the CLI engine's env drops the token variables and the runtime-shell names, even passed."""
-        passed = [*TOKEN_VARS, "COPILOT_BASH_PATH", "COPILOT_DISABLE_LOGIN_SHELL_ENV", "KEEP_ME"]
-        os.environ.update({name: "SENTINEL-env" for name in passed})
-        env = cd.build_env(dict(cd.DEFAULTS, env=passed), "/home", "/tmpdir", run_id="r1")
-        self.assertEqual({k: v for k, v in env.items() if v == "SENTINEL-env"}, {"KEEP_ME": "SENTINEL-env"})
-        self.assertEqual(env["COPILOT_DELEGATE_RUN"], "r1")
-        os.environ.pop("KEEP_ME")
-        for name in TOKEN_VARS:
-            os.environ.pop(name)
-        code, out = self.run_and_wait("--env", "COPILOT_BASH_PATH", "--env", "COPILOT_DISABLE_LOGIN_SHELL_ENV")
-        self.assertEqual((code, out["state"]), (cd.EXIT_OK, "done"), out)
-        child = self.recorded()[-1]["env"]
-        self.assertNotIn("COPILOT_BASH_PATH", child)
-        self.assertNotIn("COPILOT_DISABLE_LOGIN_SHELL_ENV", child)
-
-    def test_own_copilot_names_are_accepted(self):
-        for name in ("COPILOT_HOME", "COPILOT_BASH_PATH", "COPILOT_DISABLE_LOGIN_SHELL_ENV", "COPILOT_DELEGATE_RUN",
-                     "AWS_PROFILE", "ENVIRONMENT", "MY_CDPATH"):
-            with self.subTest(name=name):
-                cd.check_env_names([name])
-
-
-class ResumeSavedEnv(Env):
-    """A-1: a run recorded by an older version may hold --env names the current rules refuse."""
-
-    def test_resume_refuses_refused_saved_names_and_the_child_never_gets_a_token(self):
-        sentinel = "SENTINEL-a1-token"
-        _, first = self.run_and_wait()
-        path = os.path.join(first["run_dir"], "run.json")
-        meta = cd.read_json(path)
-        meta["options"]["env"] += ["COPILOT_SDK_AUTH_TOKEN", "COPILOT_ALLOW_ALL"]
-        cd.write_json_atomic(path, meta)
-        os.environ["COPILOT_SDK_AUTH_TOKEN"] = sentinel
-        calls = len(self.recorded())
-        code, out = self.cli("resume", first["run_id"], "--wait", "30")
-        self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), out)
-        self.assertIn("COPILOT_SDK_AUTH_TOKEN", out["error"])
-        self.assertIn("start a new run", out["error"])
-        self.assertEqual(len(self.recorded()), calls, "the child never started")
-        # Even past the name check, the CLI engine's env never carries a token.
-        with mock.patch.object(cd, "check_env_names"):
-            code, out = self.cli("resume", first["run_id"], "--wait", "30")
-        self.assertEqual((code, self.quiet(out)["state"]), (cd.EXIT_OK, "done"), out)
-        self.assertGreater(len(self.recorded()), calls)
-        for call in self.recorded():
-            self.assertNotIn(sentinel, call["env"].values())
-            self.assertNotIn("COPILOT_SDK_AUTH_TOKEN", call["env"])
-
-    def test_resume_refuses_a_saved_env_that_is_not_a_list(self):
-        """A2-4: "" and null are refused (exit 3); [] resumes."""
-        _, first = self.run_and_wait()
-        path = os.path.join(first["run_dir"], "run.json")
-        meta = cd.read_json(path)
-        names = meta["options"]["env"]
-        for bad in ("", None):
-            with self.subTest(env=bad):
-                meta["options"]["env"] = bad
-                cd.write_json_atomic(path, meta)
-                code, out = self.cli("resume", first["run_id"], "--wait", "30")
-                self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), out)
-        # [] resumes the conversation (the fake Copilot then lacks its FAKE_* settings, so it records no call and
-        # replays no fixture, but it still appends the prompt to the conversation's events).
-        events = os.path.join(cd.conversation_state(meta), "events.jsonl")
-        with open(events) as f:
-            before = f.readlines()
-        meta["options"]["env"] = []
-        cd.write_json_atomic(path, meta)
-        code, out = self.cli("resume", first["run_id"], "--wait", "30")
-        self.assertNotEqual(code, cd.EXIT_USAGE, out)
-        resumed = self.quiet(out)
-        self.assertEqual(resumed["resumed_from"], first["run_id"])
-        with open(events) as f:
-            after = f.readlines()
-        self.assertEqual((len(after), after[:len(before)]), (len(before) + 1, before))
-        argv = cd.read_json(os.path.join(resumed["run_dir"], "run.json"))["argv"]
-        self.assertEqual(argv[argv.index("--resume") + 1], first["session_uuid"])
-        meta["options"]["env"] = names
-        cd.write_json_atomic(path, meta)
-        code, out = self.cli("resume", first["run_id"], "--wait", "30")
-        self.assertEqual((code, self.quiet(out)["state"]), (cd.EXIT_OK, "done"), out)
+                cd.assert_runtime_env({"HOME": "/h", name: "dummy"})
 
 
 class Models(SdkEnv):
-    """AC-A11: `models --engine sdk`."""
+    """AC-A11: `models`."""
 
     def setUp(self):
         super().setUp()
         self.eng = self.install_engine()
 
     def models(self, *argv):
-        return self.cli("models", "--engine", "sdk", *argv)
+        return self.cli("models", *argv)
 
     def test_lists_models_with_numbers_and_unpriced(self):
         code, out = self.models("--refresh")
@@ -414,10 +351,6 @@ class Models(SdkEnv):
         self.assertEqual(self.methods(), ["connect", "status.get", "auth.getStatus", "models.list",
                                           "runtime.shutdown"])
 
-    def test_engine_from_the_environment(self):
-        os.environ["COPILOT_DELEGATE_ENGINE"] = "sdk"
-        self.assertEqual(self.cli("models", "--refresh")[1]["source"], "sdk")
-
     def test_cache_is_served_only_after_the_account_gate(self):
         self.assertEqual(self.models()[1]["cached"], False)
         code, out = self.models()
@@ -432,7 +365,7 @@ class Models(SdkEnv):
 
     def test_cache_is_keyed_by_account_and_engine(self):
         self.models()
-        self.cli("doctor", "--set-account", "other")
+        cd.write_json_atomic(cd.config_path(), {"account": dict(ACCOUNT, login="other")})
         self.save_scenario(auth=dict(AUTH, login="other"))
         out = self.models()[1]
         self.assertEqual(out["cached"], False)
@@ -466,6 +399,20 @@ class Models(SdkEnv):
             f.write("{truncated")
         code, out = self.models()
         self.assertEqual((code, out["cached"]), (cd.EXIT_OK, False), out)
+
+    def test_an_unusable_cache_starts_the_runtime_once(self):
+        # Expired, malformed or another engine's: known before any runtime call, so only the listing runs.
+        self.models()
+        cache = os.path.join(self.state, "models-sdk.json")
+        rec = cd.read_json(cache)
+        for bad in (dict(rec, fetched=rec["fetched"] - cd.MODELS_TTL - 1), dict(rec, models=5),
+                    dict(rec, key=dict(rec["key"], engine="0" * 16)), dict(rec, key="x")):
+            with self.subTest(cache=bad):
+                cd.write_json_atomic(cache, bad)
+                before = self.methods().count("connect")
+                code, out = self.models()
+                self.assertEqual((code, out["cached"]), (cd.EXIT_OK, False), out)
+                self.assertEqual(self.methods().count("connect") - before, 1)
 
     def test_gate_failure_exit_and_shape(self):
         self.save_scenario(auth=dict(AUTH, login="other"))
@@ -677,7 +624,7 @@ class Models(SdkEnv):
             before = {h: snapshot(h) for h in homes}
             self.assertEqual(self.models("--refresh")[0], cd.EXIT_OK)
             self.assertEqual(self.models()[0], cd.EXIT_OK)
-            self.assertEqual(self.cli("doctor", "--engine", "sdk")[1]["ok"], True)
+            self.assertEqual(self.cli("doctor")[1]["ok"], True)
             self.assertEqual({h: snapshot(h) for h in homes}, before)
         finally:
             for h in homes:
@@ -686,17 +633,18 @@ class Models(SdkEnv):
         for start in self.starts():
             self.assertEqual(start["env"]["COPILOT_HOME"], os.path.join(self.state, "models-home"))
 
-    def test_no_account_to_record(self):
-        os.unlink(os.path.join(self.user_home, "config.json"))
+    def test_without_an_account_copilots_login_is_used(self):
+        cd.write_json_atomic(cd.config_path(), {})
+        self.save_scenario(auth=dict(AUTH, login="anyone", host="https://example.ghe.com"))
         code, out = self.models()
-        self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"))
-        self.assertIn("doctor --set-account", out["error"])
-        self.assertEqual(self.starts(), [])
-
-    def test_account_recorded_lazily(self):
-        self.assertFalse(os.path.exists(cd.config_path()))
-        self.assertEqual(self.models()[0], cd.EXIT_OK)
-        self.assertEqual(cd.read_json(cd.config_path())["account"], ACCOUNT)
+        self.assertEqual((code, out["cached"]), (cd.EXIT_OK, False), out)
+        self.assertEqual(self.models()[1]["cached"], True)
+        self.save_scenario(auth=dict(AUTH, login="other"))  # another login never gets that cache
+        self.assertEqual(self.models()[1]["cached"], False)
+        self.save_scenario(auth=dict(AUTH, isAuthenticated=False))
+        code, out = self.models()
+        self.assertEqual((code, out["failure_reason"]), (cd.EXIT_RUN_FAILED, "account_mismatch"), out)
+        self.assertIn("not logged in", out["error"])
 
     def test_without_an_engine_setup_starts(self):
         """Lazy setup: an SDK-engine command without a complete engine starts the installer and says so."""
@@ -732,14 +680,14 @@ class Models(SdkEnv):
 
 
 class Doctor(SdkEnv):
-    """AC-I6: doctor --engine sdk checks the runtime and the account; a missing or wrong account is a problem."""
+    """AC-I6: doctor checks the runtime and shows the account in use; a wrong account is a problem."""
 
     def setUp(self):
         super().setUp()
         self.install_engine()
 
     def doctor(self, *argv):
-        return self.cli("doctor", "--engine", "sdk", *argv)
+        return self.cli("doctor", *argv)
 
     def test_ok(self):
         code, out = self.doctor()
@@ -754,36 +702,21 @@ class Doctor(SdkEnv):
         self.assertEqual((code, out["ok"], out["runtime"]["failure_reason"]), (cd.EXIT_INTERNAL, False,
                                                                                 "account_mismatch"))
         self.assertTrue(out["problems"][0].startswith("the runtime check failed (account_mismatch)"))
+        self.assertEqual(out["account"]["in_use"], {"login": "other", "host": "https://github.com"})
 
-    def test_missing_account_is_a_problem(self):
-        os.unlink(os.path.join(self.user_home, "config.json"))
+    def test_without_an_account_it_shows_the_login_in_use(self):
+        cd.write_json_atomic(cd.config_path(), {})
+        self.save_scenario(auth=dict(AUTH, login="anyone"))
         code, out = self.doctor()
-        self.assertEqual((code, out["ok"]), (cd.EXIT_INTERNAL, False))
-        self.assertTrue(any("no account recorded" in p for p in out["problems"]))
-        self.assertIsNone(out["runtime"])
-        self.assertEqual(self.starts(), [])
-
-    def test_last_login_differs_from_the_expected_account(self):
-        self.doctor()
-        self.cli("doctor", "--set-account", "other")
-        code, out = self.doctor()
-        self.assertEqual(code, cd.EXIT_INTERNAL)
-        self.assertTrue(any("is not the expected account" in p for p in out["problems"]))
-        code, out = self.cli("doctor")  # the CLI engine: only a warning
-        self.assertTrue(any("is not the expected account" in w for w in out["warnings"]))
-        self.assertFalse(any("expected account" in p for p in out["problems"]))
+        self.assertEqual((code, out["ok"]), (cd.EXIT_OK, True), out)
+        self.assertEqual(out["account"], {"expected": None,
+                                          "in_use": {"login": "anyone", "host": "https://github.com"}})
 
     def test_host_case_and_trailing_slash_do_not_matter(self):
         """N-1: doctor compares hosts as the gate and the cache key do."""
-        with open(os.path.join(self.user_home, "config.json"), "w") as f:
-            f.write('// managed\n{"lastLoggedInUser": {"host": "https://GitHub.com/", "login": "Someone"}}\n')
-        self.cli("doctor", "--set-account", "someone")
+        cd.write_json_atomic(cd.config_path(), {"account": {"host": "https://GitHub.com/", "login": "Someone"}})
         code, out = self.doctor()
         self.assertEqual((code, out["ok"], out["problems"]), (cd.EXIT_OK, True, []), out)
-
-    def test_cli_engine_does_not_start_the_runtime(self):
-        self.cli("doctor")
-        self.assertEqual(self.starts(), [])
 
     def test_token_variables_in_the_shell_are_information(self):
         os.environ.update(GH_TOKEN="dummy", COPILOT_SDK_AUTH_TOKEN="dummy")

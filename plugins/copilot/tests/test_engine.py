@@ -4,7 +4,6 @@ install it from a local directory, so nothing touches the network."""
 import base64
 import hashlib
 import importlib.util
-import io
 import json
 import os
 import pathlib
@@ -18,7 +17,7 @@ import unittest
 import zipfile
 from unittest import mock
 
-from helpers import Env, cd
+from helpers import ACCOUNT, Env, cd
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN = os.path.realpath(os.path.join(HERE, ".."))
@@ -200,7 +199,7 @@ class EngineTest(Env):
     def plugin(self, name="plugin", lock=None, pin=None):
         """A copy of the plugin with the fake SDK pinned (or `lock` text and `pin` overrides)."""
         dest = os.path.join(self.tmp, name)
-        for sub in ("bin", "lib", "policies", ".claude-plugin"):
+        for sub in ("bin", "lib", ".claude-plugin"):
             shutil.copytree(os.path.join(PLUGIN, sub), os.path.join(dest, sub),
                             ignore=shutil.ignore_patterns("__pycache__"))
         with open(os.path.join(dest, "requirements.lock"), "w") as f:
@@ -340,7 +339,7 @@ class Setup(EngineTest):
         mod, eng, info = self.assertComplete(plugin, "pip")
         with open(os.path.join(eng["dir"], "setup.log")) as f:
             log = f.read()
-        self.assertIn(f"$ {sys.executable} -I -m venv {eng['dir']}/venv", log)
+        self.assertIn(f"$ {os.path.realpath(sys.executable)} -I -m venv {eng['dir']}/venv", log)
         self.assertIn(f"$ {info['venv_python']} -I -m pip install --require-hashes --only-binary :all: -r", log)
         self.assertIn(f"{info['venv_python']} -I -m copilot download-runtime", log)
         self.assertEqual(tree(plugin), before)
@@ -360,7 +359,7 @@ class Setup(EngineTest):
         os.unlink(self.sentinel)
         plugin = self.plugin()
         self.assertEqual(self.install(plugin)[1]["status"], "installed")
-        self.assertEqual(self.tool(plugin, "doctor", "--engine", "sdk")[1]["sdk"]["installed"], "2.0.9")
+        self.assertEqual(self.tool(plugin, "doctor")[1]["sdk"]["installed"], "2.0.9")
         self.assertFalse(os.path.exists(self.sentinel))
 
     def test_install_with_uv(self):
@@ -372,7 +371,7 @@ class Setup(EngineTest):
         with open(os.environ["FAKE_UV_LOG"]) as f:
             calls = [json.loads(line) for line in f]
         lock = os.path.join(plugin, "requirements.lock")
-        self.assertEqual(calls, [["venv", "--python", sys.executable, os.path.join(eng["dir"], "venv")],
+        self.assertEqual(calls, [["venv", "--python", os.path.realpath(sys.executable), os.path.join(eng["dir"], "venv")],
                                  ["pip", "install", "--python", info["venv_python"], "--require-hashes",
                                   "--only-binary", ":all:", "-r", lock]])
 
@@ -460,7 +459,7 @@ class Setup(EngineTest):
         os.environ.update({name: "dummy" for name in LEAK_CHECKED})
         plugin = self.plugin()
         self.assertEqual(self.install(plugin)[1]["status"], "installed")
-        code, out = self.tool(plugin, "doctor", "--engine", "sdk")
+        code, out = self.tool(plugin, "doctor")
         self.assertEqual((out["sdk"]["installed"], len(out["problems"])), ("2.0.9", 1), out)
         self.assertIn("cannot import name 'CopilotClient'", out["problems"][0])
         self.assertNotIn("leaked", out["problems"][0])
@@ -484,6 +483,19 @@ class Setup(EngineTest):
                               text=True, timeout=300, env=dict(os.environ, PATH=self.python_path()))
         self.assertEqual(json.loads(proc.stdout)["status"], "installed", proc.stdout + proc.stderr)
         self.assertFalse(os.path.exists(sentinel))
+
+    def test_venv_home_is_the_real_interpreter_dir(self):
+        """Launched through a symlink in another directory (as `uv python install` leaves in ~/.local/bin), the venv
+        names the real install: a relocatable Python's venv cannot start otherwise."""
+        plugin = self.plugin()
+        proc = subprocess.run([os.path.join(plugin, "bin", "copilot-delegate-setup"), "--wait"], capture_output=True,
+                              text=True, timeout=300, env=dict(os.environ, PATH=self.python_path()))
+        self.assertEqual(json.loads(proc.stdout)["status"], "installed", proc.stdout + proc.stderr)
+        eng = load_engine_setup(plugin).current()
+        with open(os.path.join(eng["dir"], "venv", "pyvenv.cfg")) as f:
+            cfg = dict(line.split(" = ", 1) for line in f.read().splitlines() if " = " in line)
+        # A framework build may name its own stub dir; never the symlink's.
+        self.assertNotEqual(cfg["home"], os.path.join(self.tmp, "python-bin"))
 
     def python_path(self):
         """PATH whose first Python in range is this one, so the launcher's engine hash is the test's."""
@@ -542,7 +554,7 @@ class Setup(EngineTest):
         self.assertEqual(mod.ensure_started(eng, spawn=self.fail), "failed")
 
     def test_a_killed_installer_keeps_the_lock_until_its_step_ends(self):
-        os.environ["FAKE_SDK_SLEEP"] = "4"
+        os.environ["FAKE_SDK_SLEEP"] = "2"
         plugin = self.plugin()
         mod = load_engine_setup(plugin)
         eng = mod.current()
@@ -563,7 +575,7 @@ class Setup(EngineTest):
         self.assertEqual(mod.install(eng)["status"], "installed")
 
     def test_two_concurrent_setups_install_once(self):
-        os.environ["FAKE_SDK_SLEEP"] = "3"
+        os.environ["FAKE_SDK_SLEEP"] = "1.5"
         plugin = self.plugin()
         procs = [subprocess.Popen([sys.executable, os.path.join(plugin, "lib", "engine_setup.py"), "install"])
                  for _ in range(2)]
@@ -856,7 +868,7 @@ class Doctor(EngineTest):
         plugin = self.plugin()
         self.assertEqual(self.install(plugin)[1]["status"], "installed")
         before = tree(plugin)
-        code, out = self.tool(plugin, "doctor", "--engine", "sdk")
+        code, out = self.tool(plugin, "doctor")
         self.assertEqual((code, out["ok"], out["runtime"]["failure_reason"]), (1, False, "engine_mismatch"), out)
         self.assertEqual(len(out["problems"]), 1, out)
         self.assertIn("cannot import name 'CopilotClient'", out["problems"][0])
@@ -877,7 +889,7 @@ class Doctor(EngineTest):
         self.assertEqual(self.install(plugin)[1]["status"], "failed")
         eng = load_engine_setup(plugin).current()
         shutil.rmtree(os.path.join(eng["dir"], "venv"))
-        code, out = self.tool(plugin, "doctor", "--engine", "sdk")
+        code, out = self.tool(plugin, "doctor")
         self.assertEqual((code, out["ok"]), (1, False))
         failed = out["engine"]["setup_failed"]
         self.assertEqual((failed["attempts"], failed["error"]), (1, "pip install exited with 1"))
@@ -888,31 +900,25 @@ class Doctor(EngineTest):
     def test_unsupported_platform_is_a_problem(self):
         plugin = self.plugin(pin={"runtime_manifest_sha256": {"plan9-mips": "0" * 64}})
         self.install(plugin)
-        code, out = self.tool(plugin, "doctor", "--engine", "sdk")
+        code, out = self.tool(plugin, "doctor")
         self.assertEqual(code, 1)
-        self.assertEqual(out["problems"][0], f"no pinned Copilot runtime for {PLATFORM}: the SDK engine supports "
+        self.assertEqual(out["problems"][0], f"no pinned Copilot runtime for {PLATFORM}: copilot-delegate supports "
                                              "macOS only")
         self.assertIn("supports macOS only", out["engine"]["setup_failed"]["log_tail"])
 
     def test_engine_missing_or_installing(self):
         plugin = self.plugin()
-        code, out = self.tool(plugin, "doctor", "--engine", "sdk")
+        code, out = self.tool(plugin, "doctor")
         self.assertEqual((code, out["problems"]), (1, ["the engine is not installed; run copilot-delegate-setup --wait"]))
         mod = load_engine_setup(plugin)
         os.makedirs(self.engines)
         lock = mod.flock(mod.install_lock_path(mod.current()))
         try:
-            code, out = self.tool(plugin, "doctor", "--engine", "sdk")
+            code, out = self.tool(plugin, "doctor")
         finally:
             os.close(lock)
         self.assertEqual((code, out["engine"]["installing"], out["problems"]),
                          (1, True, ["the engine is being installed; retry shortly"]))
-
-    def test_cli_engine_reports_the_sdk_engine_as_a_warning(self):
-        plugin = self.plugin()
-        code, out = self.tool(plugin, "doctor")
-        self.assertEqual((code, out["ok"], out["engine_kind"]), (0, True, "cli"), out)
-        self.assertIn("the engine is not installed; run copilot-delegate-setup --wait", out["warnings"])
 
     def test_token_variables_are_reported(self):
         plugin = self.plugin()
@@ -920,114 +926,27 @@ class Doctor(EngineTest):
         self.assertEqual(self.tool(plugin, "doctor", env=env)[1]["env"],
                          {"refused_present": ["GH_TOKEN", "COPILOT_SDK_AUTH_TOKEN"]})
 
-    def test_adopt_state(self):
-        state = os.path.join(self.tmp, "old-state")
-        os.makedirs(os.path.join(state, "runs", "20200101-000000-aaaaaa"))
-        os.environ["COPILOT_DELEGATE_STATE"] = state
-        self.assertEqual(self.cli("doctor"), (cd.EXIT_INTERNAL, {"error": self.cli("status")[1]["error"],
-                                                                 "kind": "state"}))
-        code, out = self.cli("doctor", "--adopt-state")
-        self.assertEqual(out["state"]["adopted"]["how"], "adopted")
-        self.assertEqual(self.cli("status")[0], cd.EXIT_OK)
-
-    def test_adopt_state_needs_an_explicit_state_directory(self):
-        """The default state directory (here under a temp HOME) is never adopted by a forgotten override."""
-        os.environ["HOME"] = home = os.path.join(self.tmp, "home")
-        default = os.path.join(home, ".cache", "copilot-delegate")
-        os.makedirs(os.path.join(default, "runs", "r1"))
-        del os.environ["COPILOT_DELEGATE_STATE"]
-        self.assertEqual(cd.state_dir(), default)
-        self.assertEqual(self.cli("doctor", "--adopt-state"),
-                         (cd.EXIT_INTERNAL, {"error": "set COPILOT_DELEGATE_STATE to the directory to adopt",
-                                             "kind": "state"}))
-        self.assertEqual(sorted(os.listdir(default)), ["runs"])
-        self.assertEqual(self.cli("status")[1]["kind"], "state")
-        os.environ["COPILOT_DELEGATE_STATE"] = default
-        self.assertEqual(self.cli("doctor", "--adopt-state")[1]["state"]["adopted"]["how"], "adopted")
-        self.assertEqual(self.cli("status")[0], cd.EXIT_OK)
 
 
-class Account(Env):
-    """AC-I6: the expected account is recorded lazily per user, never overwritten, and set with --set-account."""
+class Config(Env):
+    """AC-I6: doctor reads the account and the sandbox read paths from the config and never writes it."""
 
     def doctor(self, *argv):
         return self.cli("doctor", *argv)[1]
 
-    def login(self, home, login, host="https://github.com"):
-        os.makedirs(home, exist_ok=True)
-        with open(os.path.join(home, "config.json"), "w") as f:
-            f.write(f'// managed\n{{"lastLoggedInUser": {{"host": "{host}", "login": "{login}"}}}}\n')
-
-    def test_recorded_from_the_last_login(self):
-        os.environ["COPILOT_DELEGATE_CONFIG"] = path = os.path.join(self.tmp, "cfg", "sub", "config.json")
+    def test_the_account_comes_from_the_config(self):
+        self.assertEqual(self.doctor()["account"], {"expected": ACCOUNT, "in_use": None})  # no engine to ask
+        cd.write_json_atomic(cd.config_path(), {})
         out = self.doctor()
-        self.assertEqual(out["account"], {"expected": {"host": "https://github.com", "login": "someone"},
-                                          "source": "lastLoggedInUser", "login": "someone",
-                                          "host": "https://github.com"})
-        self.assertEqual(cd.read_json(path)["account"], {"host": "https://github.com", "login": "someone"})
-        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
-        self.assertEqual(os.stat(os.path.dirname(path)).st_mode & 0o777, 0o700)
-        self.assertEqual([n for n in os.listdir(os.path.dirname(path))], ["config.json"])
+        self.assertEqual(out["account"], {"expected": None, "in_use": None})
+        self.assertFalse([p for p in out["problems"] if "account" in p], out)
 
-    def test_two_users_record_their_own(self):
-        for user in ("alpha", "beta"):
-            home = os.path.join(self.tmp, f"home-{user}")
-            self.login(home, user)
-            os.environ.update(COPILOT_DELEGATE_USER_HOME=home,
-                              COPILOT_DELEGATE_CONFIG=os.path.join(self.tmp, f"config-{user}.json"))
-            self.assertEqual(self.doctor()["account"]["expected"]["login"], user)
-        self.assertEqual(cd.read_json(os.path.join(self.tmp, "config-alpha.json"))["account"]["login"], "alpha")
-
-    def test_login_after_the_first_command(self):
-        home = os.path.join(self.tmp, "no-login")
-        os.makedirs(home)
-        os.environ["COPILOT_DELEGATE_USER_HOME"] = home
-        out = self.doctor()
-        self.assertEqual(out["account"], {"expected": None, "source": None, "login": None, "host": None})
-        self.assertTrue(any("no account recorded" in w for w in out["warnings"]))
-        self.assertFalse(os.path.exists(cd.config_path()))
-        self.login(home, "later")
-        self.assertEqual(self.doctor()["account"]["expected"], {"host": "https://github.com", "login": "later"})
-
-    def test_never_overwritten(self):
-        self.doctor()
-        self.login(self.user_home, "other", "https://example.ghe.com")
-        out = self.doctor()
-        self.assertEqual((out["account"]["expected"]["login"], out["account"]["login"]), ("someone", "other"))
-        self.assertTrue(any("is not the expected account" in w for w in out["warnings"]))
-        self.assertEqual(cd.read_json(cd.config_path())["account"]["login"], "someone")
-
-    def test_case_of_the_login_does_not_matter(self):
-        self.doctor()
-        self.login(self.user_home, "SomeOne")
-        self.assertFalse(any("expected account" in w for w in self.doctor()["warnings"]))
-
-    def test_set_account(self):
-        self.doctor()
-        out = self.doctor("--set-account", "other", "--host", "https://example.ghe.com")
-        self.assertEqual((out["account"]["expected"], out["account"]["source"]),
-                         ({"host": "https://example.ghe.com", "login": "other"}, "set-account"))
-        self.assertEqual(os.stat(cd.config_path()).st_mode & 0o777, 0o600)
-        self.assertEqual(self.doctor("--set-account", "third")["account"]["expected"],
-                         {"host": "https://github.com", "login": "third"})
-        self.assertEqual(self.doctor()["account"]["source"], "set-account")
-
-    def test_set_account_is_validated(self):
-        for argv in (("--set-account", "a b"), ("--set-account", "x", "--host", "http://example.com"),
-                     ("--set-account", "x", "--host", "https://example.com/path"), ("--host", "https://example.com")):
-            code, out = self.cli("doctor", *argv)
-            self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), argv)
-        self.assertFalse(os.path.exists(cd.config_path()))
-
-    def test_other_config_keys_are_kept(self):
+    def test_the_config_is_never_written(self):
         cd.write_json_atomic(cd.config_path(), {"sandbox_read_paths": ["~/.kube"]})
         os.makedirs(os.path.join(os.environ["HOME"], ".kube"), exist_ok=True)
         out = self.doctor()
         self.assertEqual(out["sandbox"]["read_paths"], [os.path.join(os.path.realpath(os.environ["HOME"]), ".kube")])
-        self.assertEqual(cd.read_json(cd.config_path()),
-                         {"sandbox_read_paths": ["~/.kube"], "account": {"host": "https://github.com",
-                                                                        "login": "someone"},
-                          "account_source": "lastLoggedInUser"})
+        self.assertEqual(cd.read_json(cd.config_path()), {"sandbox_read_paths": ["~/.kube"]})
 
     def test_default_sandbox_read_paths(self):
         # The effective list: realpaths of what exists; a missing default is skipped silently.
@@ -1048,6 +967,34 @@ class Account(Env):
         cd.write_json_atomic(cd.config_path(), {"sandbox_read_paths": ["~/.missing"]})
         out = self.doctor()
         self.assertTrue(any("does not exist" in w for w in out["warnings"]), out)
+
+    def test_permissions_are_shown_and_checked(self):
+        self.assertEqual(self.doctor()["permissions"], {"deny": [], "ask": [], "allow": []})
+        self.set_lists(ask=["git push"], allow=["npm run test:*"])
+        self.assertEqual(self.doctor()["permissions"], {"deny": [], "ask": ["git push"], "allow": ["npm run test:*"]})
+        self.set_lists(allow=[""])
+        code, out = self.cli("doctor")
+        self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), out)
+        self.assertTrue(out["error"].startswith(f"{cd.config_path()}: `permissions.allow`"), out)
+
+    def test_invalid_permissions_fail_before_engine_setup(self):
+        # no engine is installed here: a check after setup would answer "setup needed" instead
+        for value in (None, [], {"ask": ["git push && gh pr merge"]}):
+            with self.subTest(value=value):
+                cfg = cd.read_config()
+                cfg["permissions"] = value
+                cd.write_json_atomic(cd.config_path(), cfg)
+                for argv in (["run", "--model", "m1", "--prompt-file", "-"],
+                             ["send", "20990101-000000-abcdef", "Go on."]):
+                    code, out = self.cli(*argv)
+                    self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), (argv, out))
+                    self.assertTrue(out["error"].startswith(f"{cd.config_path()}: `permissions"), out)
+                # doctor too, before reading the manifest or checking the engine
+                with mock.patch.object(cd, "plugin_version", side_effect=AssertionError("manifest read")), \
+                        mock.patch.object(cd, "doctor_engine", side_effect=AssertionError("engine checked")):
+                    code, out = self.cli("doctor")
+                self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), out)
+                self.assertTrue(out["error"].startswith(f"{cd.config_path()}: `permissions"), out)
 
     def test_invalid_config(self):
         with open(cd.config_path(), "w") as f:

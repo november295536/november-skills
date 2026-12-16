@@ -3,8 +3,8 @@ import offline  # noqa: F401 (first: empty HOME, no tokens, no network)
 import contextlib
 import io
 import json
-import lzma
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -21,17 +21,11 @@ sys.dont_write_bytecode = True  # no lib/__pycache__ from the tests either
 import copilot_delegate as cd  # noqa: E402
 
 FIXTURES = os.path.join(HERE, "fixtures")
-FAKE = os.path.join(HERE, "fake_copilot.py")
+ACCOUNT = {"host": "https://github.com", "login": "someone"}
 
 
 def fixture(name):
     return os.path.join(FIXTURES, name)
-
-
-def adopt(state):
-    """A state directory that this code owns, as cutover leaves it: tests may create runs in it before any command."""
-    os.makedirs(state, exist_ok=True)
-    cd.write_json_atomic(os.path.join(state, cd.ADOPTED), {"format_version": cd.FORMAT_VERSION, "how": "test"})
 
 
 # Longer than a supervisor's own stop grace (10 s): one stopping its children finishes first.
@@ -40,7 +34,7 @@ LEFTOVER_GRACE = 15
 
 def stop_leftovers(path, grace=LEFTOVER_GRACE):
     """Stop every process a test left behind under `path`: each whose command line or environment holds it (a
-    supervisor has its run dir in argv; a fake Copilot and what it starts carry TMPDIR and COPILOT_HOME under it), and
+    supervisor has its run dir in argv; a fake runtime and what it starts carry TMPDIR and COPILOT_HOME under it), and
     the descendants of these, found before they are signalled (a process may lack the dir in its environment, and
     a macOS platform binary hides its environment while SIP is on). Each round reads one `ps` for both: TERM what is
     new, then KILL what is left once `grace` seconds have passed, as stop_processes does. Nothing here calls the
@@ -49,13 +43,15 @@ def stop_leftovers(path, grace=LEFTOVER_GRACE):
     def scan():
         """(pid, start time) of each process to stop, and start time by pid of every process."""
         # The C locale gives lstart its five fields ("Mon Nov  2 16:28:18 2026").
-        ps = subprocess.Popen(["ps", "-A", "-E", "-ww", "-o", "pid=,ppid=,lstart=,command="], stdout=subprocess.PIPE,
-                              text=True, env=dict(os.environ, LC_ALL="C"))
+        ps = subprocess.Popen(["ps", "-A", "-E", "-ww", "-o", "pid=,ppid=,stat=,lstart=,command="],
+                              stdout=subprocess.PIPE, text=True, env=dict(os.environ, LC_ALL="C"))
         starts, children, pending = {}, {}, []
         for line in ps.communicate()[0].splitlines():
-            fields = line.split(None, 7)
-            pid, ppid, command = int(fields[0]), int(fields[1]), fields[7] if len(fields) > 7 else ""
-            starts[pid] = " ".join(fields[2:7])
+            fields = line.split(None, 8)
+            if fields[2].startswith("Z"):  # already dead, waiting for its parent to reap it
+                continue
+            pid, ppid, command = int(fields[0]), int(fields[1]), fields[8] if len(fields) > 8 else ""
+            starts[pid] = " ".join(fields[3:8])
             children.setdefault(ppid, []).append(pid)
             if path in command and pid not in (os.getpid(), ps.pid):
                 pending.append(pid)
@@ -89,31 +85,26 @@ def stop_leftovers(path, grace=LEFTOVER_GRACE):
 
 
 class Env(unittest.TestCase):
-    """Isolated state dir, user Copilot home and fake binary for every test."""
+    """Isolated state dir, user config (with an account) and user Copilot home for every test."""
 
     def setUp(self):
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="cd-test-"))
         self.state = os.path.join(self.tmp, "state")
-        adopt(self.state)
+        os.makedirs(self.state)
         self.user_home = os.path.join(self.tmp, "user-copilot")
         os.makedirs(self.user_home)
         with open(os.path.join(self.user_home, "config.json"), "w") as f:
             f.write('// managed\n{"lastLoggedInUser": {"host": "https://github.com", "login": "someone"},\n'
                     ' "loggedInUsers": [{"host": "https://github.com", "login": "someone"}],\n'
                     ' "trustedFolders": ["/somewhere"], "firstLaunchAt": "x"}\n')
-        self.record = os.path.join(self.tmp, "record.jsonl")
+        self.config = os.path.join(self.tmp, "config.json")
+        cd.write_json_atomic(self.config, {"account": dict(ACCOUNT)})
         self._saved = dict(os.environ)
-        os.environ.update(COPILOT_DELEGATE_STATE=self.state, COPILOT_DELEGATE_BIN=FAKE,
-                          COPILOT_DELEGATE_CONFIG=os.path.join(self.tmp, "config.json"),
+        os.environ.update(COPILOT_DELEGATE_STATE=self.state, COPILOT_DELEGATE_CONFIG=self.config,
                           COPILOT_DELEGATE_ENGINE_DIR=os.path.join(self.tmp, "engines"),
-                          COPILOT_DELEGATE_USER_HOME=self.user_home, FAKE_RECORD=self.record,
-                          COPILOT_DELEGATE_ENGINE="cli",
-                          FAKE_FIXTURE=fixture("normal.jsonl"), FAKE_MODE="replay")
-        os.environ.pop("FAKE_EXIT", None)
-        os.environ.pop("COPILOT_DELEGATE_FOLLOWUP_MIN_SECONDS", None)
-        os.environ.pop("COPILOT_DELEGATE_WATCHDOG_SECONDS", None)
-        for name in ("MODE", "FIXTURE", "SLEEP", "EXIT"):
-            os.environ.pop("FAKE_FOLLOWUP_" + name, None)
+                          COPILOT_DELEGATE_USER_HOME=self.user_home)
+        for name in ("FOLLOWUP_MIN_SECONDS", "WATCHDOG_SECONDS", "DECISION_TIMEOUT"):
+            os.environ.pop("COPILOT_DELEGATE_" + name, None)
 
     def tearDown(self):
         os.environ.clear()
@@ -121,9 +112,11 @@ class Env(unittest.TestCase):
         stop_leftovers(self.tmp)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    FAKE_VARS = ("FAKE_RECORD", "FAKE_FIXTURE", "FAKE_MODE", "FAKE_SLEEP", "FAKE_EDIT", "FAKE_CREATE",
-                 "FAKE_GRANDCHILD", "FAKE_EXIT", "FAKE_FOLLOWUP_MODE", "FAKE_FOLLOWUP_FIXTURE", "FAKE_FOLLOWUP_SLEEP",
-                 "FAKE_FOLLOWUP_EXIT")
+    def set_lists(self, **lists):
+        """The user's `permissions` lists in this test's config."""
+        cfg = cd.read_config()
+        cfg["permissions"] = lists
+        cd.write_json_atomic(cd.config_path(), cfg)
 
     @staticmethod
     def du(path):
@@ -131,6 +124,11 @@ class Env(unittest.TestCase):
         count for nothing."""
         return sum(st.st_size for st in (os.lstat(os.path.join(d, f)) for d, _, files in os.walk(path) for f in files)
                    if st.st_nlink == 1)
+
+    @staticmethod
+    def turn_id(out):
+        """The run id of one turn: `run_id` in command output names the conversation."""
+        return os.path.basename(out["run_dir"])
 
     @staticmethod
     def meta(out):
@@ -149,38 +147,34 @@ class Env(unittest.TestCase):
             os.chmod(path, 0o600)
 
     def cli(self, *argv):
-        if argv[:1] == ("run",):
-            argv = argv + tuple(x for v in self.FAKE_VARS for x in ("--env", v))
+        """(exit code, output): one JSON line, or an end report read back as its summary.json plus `report` and the
+        report's `run_id` (the conversation's)."""
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = cd.main(list(argv))
-        lines = [l for l in out.getvalue().splitlines() if l.strip()]
-        self.assertEqual(len(lines), 1, f"expected one JSON line, got {out.getvalue()!r}")
-        result = json.loads(lines[0])
+        text = out.getvalue()
+        if text.startswith("run_id: "):
+            result = self.read_report(text)
+        else:
+            lines = [l for l in text.splitlines() if l.strip()]
+            self.assertEqual(len(lines), 1, f"expected one JSON line, got {text!r}")
+            result = json.loads(lines[0])
         if argv[:1] == ("stop",) and code == cd.EXIT_OK:  # an ended run's supervisor still compresses its stream
-            self.supervisor_gone(os.path.join(cd.runs_dir(), argv[1]))
+            self.supervisor_gone(cd.latest_turn(argv[1])[0])
         return code, result
+
+    @staticmethod
+    def read_report(text):
+        head = dict(re.findall(r"(\w+): (\S+)", text.split("\n", 1)[0]))
+        details = re.search(r"^details: (.+)$", text, re.M)
+        summary = (cd.read_json(details.group(1)) if details else None) or {
+            "state": head["state"], "failure_reason": head.get("failure_reason")}
+        return dict(summary, run_id=head["run_id"], report=text)
 
     def brief(self, text="Do the task."):
         path = os.path.join(self.tmp, f"brief-{time.time_ns()}.md")
         with open(path, "w") as f:
             f.write(text)
-        return path
-
-    def fixture_with_total(self, total, name="normal.jsonl", result=True):
-        """A fixture whose result and usage checkpoints report `total` premium requests (Copilot's cumulative
-        count for the conversation); without its result event when `result` is false."""
-        path = os.path.join(self.tmp, f"{name}-{total}-{result}.jsonl")
-        with open(fixture(name)) as src, open(path, "w") as dst:
-            for line in src:
-                e = json.loads(line)
-                if e.get("type") == "result" and not result:
-                    continue
-                if e.get("type") == "result":
-                    e["usage"]["premiumRequests"] = total
-                elif e.get("type") == "session.usage_checkpoint":
-                    e["data"]["totalPremiumRequests"] = total
-                dst.write(json.dumps(e) + "\n")
         return path
 
     def repo(self, name="repo"):
@@ -197,9 +191,21 @@ class Env(unittest.TestCase):
         subprocess.run(["git", "-C", path, "commit", "-qm", "init"], check=True)
         return path
 
-    def run_and_wait(self, *extra, cwd=None, wait=30):
-        code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", cwd or self.tmp,
-                             "--wait", str(wait), *extra)
+    def run_and_wait(self, *extra, cwd=None, wait=180, brief="Do the task."):
+        """`run`, then `wait` on it: the run's state once it has ended or waits for the caller."""
+        code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(brief), "--cwd", cwd or self.tmp,
+                             *extra)
+        if code != cd.EXIT_OK:
+            return code, out
+        code, out = self.cli("wait", out["run_id"], str(wait))
+        return code, self.quiet(out)
+
+    def send_and_wait(self, run_id, *extra, brief="Go on.", wait=180):
+        """`send` to an ended run (its next turn), then `wait` on it."""
+        code, out = self.cli("send", run_id, "--prompt-file", self.brief(brief), *extra)
+        if code != cd.EXIT_OK:
+            return code, out
+        code, out = self.cli("wait", out["run_id"], str(wait))
         return code, self.quiet(out)
 
     def quiet(self, out):
@@ -208,25 +214,23 @@ class Env(unittest.TestCase):
             self.supervisor_gone(out["run_dir"])
         return out
 
-    def prepare_here(self, *extra, cwd=None, sdk=False):
-        """A run prepared as `run` prepares it (with the options `extra`), but not started: supervise_here supervises
-        it in this process, so a test can patch the module. `sdk`: an SDK-engine run, prepared as cmd_run does."""
-        args = cd.make_parser().parse_args(["run", "--model", "m1", "--cwd", cwd or self.tmp, *extra,
-                                            *(x for v in self.FAKE_VARS for x in ("--env", v))])
+    def prepare_here(self, *extra, cwd=None):
+        """A run prepared as `run` prepares it (with the options `extra`), but not started; needs an installed
+        engine."""
+        args = cd.make_parser().parse_args(["run", "--model", "m1", "--cwd", cwd or self.tmp, *extra])
         run_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
         run_dir = os.path.join(cd.runs_dir(), run_id)
         os.makedirs(os.path.join(run_dir, "tmp"))
-        engine = None
-        opts = cd.resolve_options(args, "sdk" if sdk else "cli")
-        if sdk:
-            eng = cd.engine_setup.current()
-            engine = {"eng": eng, "info": cd.engine_setup.require_engine(eng), "account": cd.require_account()}
-            if opts["tools"] == "read":
-                engine["read_paths"] = cd.effective_read_paths()
-        cd.prepare_run(opts, "Do the task.", run_id, run_dir, time.time(), None, engine)
+        opts = cd.resolve_options(args)
+        eng = cd.engine_setup.current()
+        engine = {"eng": eng, "info": cd.engine_setup.require_engine(eng), "account": cd.expected_account(),
+                  "subagents": cd.subagents_setting(), "permissions": cd.permissions_setting()}
+        if opts["tools"] == "read":
+            engine["read_paths"] = cd.effective_read_paths()
+        cd.prepare_run(opts, "Do the task.", run_id, run_dir, time.time(), engine)
         return run_dir
 
-    def supervise_here(self, run_dir, through_main=False, session_lock=None):
+    def supervise_here(self, run_dir, through_main=False):
         """Supervise a prepared run in this process: by supervise, or with `through_main` by main's _supervise branch
         (its fork returning as in the child, which main then is), which must exit 0. Returns summary.json. Callers
         passing `through_main` must patch cd.faulthandler and cd.threading: main would otherwise arm a real timer that
@@ -235,20 +239,15 @@ class Env(unittest.TestCase):
         lease = cd.flock(os.path.join(run_dir, "lock"))  # the lease start_run hands over
         try:
             if through_main:
-                argv = ["_supervise", run_dir, str(lease), *([] if session_lock is None else [str(session_lock)])]
+                argv = ["_supervise", run_dir, str(lease)]
                 with mock.patch.object(cd.os, "fork", return_value=0):
                     self.assertEqual(cd.main(argv), cd.EXIT_OK)
             else:
-                cd.supervise(run_dir, lease, session_lock)
+                cd.supervise(run_dir, lease)
         finally:
             for s, handler in handlers.items():
                 signal.signal(s, handler)
         return cd.read_json(os.path.join(run_dir, "summary.json"))
-
-    @staticmethod
-    def streams(run_dir):
-        """The names of the run's event stream files."""
-        return sorted(n for n in os.listdir(run_dir) if n.startswith("stdout"))
 
     def supervisor_gone(self, run_dir):
         """Until the run's supervisor has exited: after the summary it still compresses the event stream. One that
@@ -266,25 +265,6 @@ class Env(unittest.TestCase):
         still-running test process, which gc would take for a supervisor still compressing."""
         path = os.path.join(run_dir, "supervisor.json")
         cd.write_json_atomic(path, dict(cd.read_json(path), start="exited"))
-
-    def ended_stream(self, run_dir):
-        """The event stream of a run that ended normally: its supervisor left only stdout.raw.xz."""
-        self.supervisor_gone(run_dir)
-        self.assertFalse(os.path.exists(os.path.join(run_dir, "stdout.raw")))
-        with open(os.path.join(run_dir, "stdout.raw.xz"), "rb") as f:
-            return lzma.decompress(f.read())
-
-    def uncompressed(self, run_dir):
-        """The event stream as stdout.raw, as a run has it whose supervisor never compressed it (it died first, or the
-        compression failed); a stream the supervisor compressed is put back. Returns its bytes."""
-        self.supervisor_gone(run_dir)
-        raw, xz = os.path.join(run_dir, "stdout.raw"), os.path.join(run_dir, "stdout.raw.xz")
-        if os.path.exists(xz):
-            with open(xz, "rb") as f, open(raw, "wb") as out:
-                out.write(lzma.decompress(f.read()))
-            os.unlink(xz)
-        with open(raw, "rb") as f:
-            return f.read()
 
     def wait_for_copilot(self, run_dir):
         """supervisor.json of a run once its supervisor has recorded its Copilot."""
@@ -307,8 +287,6 @@ class Env(unittest.TestCase):
     def spawn(self, *argv):
         """The tool in a process of its own. Called in this process it would deadlock on a lock this process holds:
         an flock belongs to the open file, and each open makes a new one."""
-        if argv[:1] == ("run",):
-            argv = argv + tuple(x for v in self.FAKE_VARS for x in ("--env", v))
         proc = subprocess.Popen([sys.executable, cd.__file__, *argv], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True)
         self.addCleanup(lambda: (proc.kill(), proc.communicate()))
@@ -339,36 +317,18 @@ class Env(unittest.TestCase):
         anything: a `ps` whose parent is a supervisor."""
         return self.gate("ps", f'"{shutil.which("ps")}" -o command= -p $PPID | grep -q -- " _supervise "')
 
-    def wait_for_checkpoint(self, out):
-        """Until the turn's Copilot has written its usage checkpoint; returns supervisor.json by then."""
-        for _ in range(100):
-            sup = cd.read_json(os.path.join(out["run_dir"], "supervisor.json"), {})
-            if sup.get("copilot_pid") and "session.usage_checkpoint" in cd.read_text(
-                    os.path.join(out["run_dir"], "stdout.raw")):
-                return sup
-            time.sleep(0.1)
-        self.fail("Copilot wrote no usage checkpoint")
-
-    def lose_turn(self, name, mode):
-        """A turn of session `name` in `mode` (with checkpoint_hang) whose supervisor is killed once Copilot has
-        reported 15 premium requests in a usage checkpoint, and that nothing settled yet. Returns its run output and
-        supervisor.json."""
-        os.environ.update(FAKE_MODE=mode, FAKE_FIXTURE=self.fixture_with_total(15, result=False))
-        _, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp, "--session", name)
-        sup = self.wait_for_checkpoint(out)
-        os.kill(sup["pid"], signal.SIGKILL)
-        time.sleep(0.3)
-        self.assertFalse(os.path.exists(os.path.join(out["run_dir"], "summary.json")))
-        return out, sup
-
-    def untracked_turn(self, name, cwd, unreadable, *extra):
-        """A turn of session `name` whose pre-run snapshot fails on the file `unreadable` (git cannot read it), so its
-        changes cannot be determined; the file is readable again afterwards."""
-        with self.unreadable(unreadable):
-            _, t = self.run_and_wait("--session", name, *extra, cwd=cwd)
-        self.assertEqual((t["state"], t["files_changed"], t["diff_file"]), ("done", None, None))
-        self.assertTrue(any(w.startswith("pre-run snapshot failed") for w in t["warnings"]), t["warnings"])
-        return t
+    @staticmethod
+    def waiting_on_lock(proc, path, seconds=20):
+        """Whether `proc` reached the lock file `path` and still waits there: it has the file open (flock opens it,
+        then blocks while this process holds the lock) and has not ended."""
+        want, deadline = os.path.realpath(path), time.monotonic() + seconds
+        while proc.poll() is None and time.monotonic() < deadline:
+            listed = subprocess.run(["/usr/sbin/lsof", "-a", "-p", str(proc.pid), "-Fn"], capture_output=True,
+                                    text=True).stdout
+            if any(line[1:] == want for line in listed.splitlines() if line.startswith("n")):
+                return proc.poll() is None
+            time.sleep(0.05)
+        return False
 
     @staticmethod
     def still_waiting(proc, seconds):
@@ -378,75 +338,6 @@ class Env(unittest.TestCase):
         except subprocess.TimeoutExpired:
             return True
 
-    @staticmethod
-    def result(proc, timeout=30):
+    def result(self, proc, timeout=30):
         out, _ = proc.communicate(timeout=timeout)
-        return proc.returncode, json.loads(out)
-
-    def recorded(self):
-        with open(self.record) as f:
-            calls = [json.loads(l) for l in f]
-        return [c for c in calls if c["argv"] != ["--version"]]
-
-    def wait_for_calls(self, n):
-        """Until n Copilot calls are recorded: a supervisor starts Copilot after the launch returns."""
-        for _ in range(300):
-            if os.path.exists(self.record) and len(self.recorded()) >= n:
-                return
-            time.sleep(0.1)
-        self.fail(f"fewer than {n} Copilot calls")
-
-    @staticmethod
-    def flag(call, name):
-        """The value of option `name` in a recorded call's argv, or None."""
-        argv = call["argv"]
-        return argv[argv.index(name) + 1] if name in argv else None
-
-    NEW_CONVERSATION = "this session has no conversation to continue yet: this turn starts a new conversation"
-
-    def conversation(self, name):
-        """What session `name`'s session.json says about its conversation: uuid and premium_total, and completed,
-        which nothing writes, so comparing the whole result also checks it is absent."""
-        sess = cd.read_json(os.path.join(self.state, "sessions", name, "session.json"))
-        return {k: sess[k] for k in ("completed", "uuid", "premium_total") if k in sess}
-
-    @staticmethod
-    def conversation_saved(turn):
-        """Whether Copilot saved the conversation of a run (session-state/<uuid> under its home)."""
-        return os.path.isdir(cd.conversation_state(cd.read_json(os.path.join(turn["run_dir"], "run.json"))))
-
-    def calls_of(self, turn):
-        """The Copilot calls of a run, in order."""
-        return [c for c in self.recorded() if c["env"]["COPILOT_DELEGATE_RUN"] == turn["run_id"]]
-
-    def assert_needs_brief(self, name):
-        """A turn of session `name` without --prompt-file is refused: the session has no conversation to continue."""
-        code, out = self.cli("run", "--model", "m1", "--cwd", self.tmp, "--session", name, "--wait", "30")
-        self.assertEqual((code, out["kind"], out["error"]),
-                         (3, "usage", f"session {name} has no conversation to continue: --prompt-file is required"))
-
-    def assert_session_continues(self, name, t1, t2, premium, total, brief="Do the task."):
-        """t2, the turn of session `name` after t1, resumed the conversation t1 started, in the same Copilot home and
-        with `brief`; it reports `premium` premium requests, and the session's total is then `total`."""
-        sid, home = t1["session_uuid"], os.path.join(self.state, "sessions", name, "home")
-        firsts, [call] = self.calls_of(t1), self.calls_of(t2)
-        self.assertEqual((self.flag(firsts[0], "--session-id"), self.flag(firsts[0], "--resume")), (sid, None))
-        self.assertEqual((self.flag(call, "--resume"), self.flag(call, "--session-id")), (sid, None))
-        self.assertEqual((firsts[0]["env"]["COPILOT_HOME"], call["env"]["COPILOT_HOME"]), (home, home))
-        self.assertEqual(self.flag(call, "-p"), cd.OUTWARD_LINE + "\n\n" + brief)
-        with open(os.path.join(home, "session-state", sid, "events.jsonl")) as f:
-            self.assertEqual([json.loads(l)["prompt"] for l in f], [self.flag(c, "-p") for c in firsts + [call]])
-        self.assertEqual((t2["state"], t2["resumed"], t2["session_uuid"], t2["premium_requests"]),
-                         ("done", True, sid, premium))
-        self.assertNotIn(self.NEW_CONVERSATION, t2["warnings"])
-        self.assertEqual(self.conversation(name), {"uuid": sid, "premium_total": total})
-
-    def assert_starts_anew(self, name, t1, t2, premium):
-        """t2, the turn of session `name` after t1, which left the session no conversation, started a new one (with
-        the warning) and reports `premium` premium requests, which are then the session's total."""
-        self.assertEqual((t2["state"], t2["resumed"], t2["premium_requests"]), ("done", False, premium))
-        self.assertNotEqual(t2["session_uuid"], t1["session_uuid"])
-        self.assertIn(self.NEW_CONVERSATION, t2["warnings"])
-        [call] = self.calls_of(t2)
-        self.assertEqual((self.flag(call, "--session-id"), self.flag(call, "--resume")), (t2["session_uuid"], None))
-        self.assertEqual(self.conversation(name), {"uuid": t2["session_uuid"], "premium_total": premium})
+        return proc.returncode, self.read_report(out) if out.startswith("run_id: ") else json.loads(out)

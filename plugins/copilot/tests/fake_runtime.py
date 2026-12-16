@@ -20,6 +20,8 @@ pid, session) and every request to scenario["record"], and answers from the scen
   clear_result, set_mode_result, get_mode
                             the answers of session.permissions.clearResumeEscalation / setMode / getMode (default:
                             success; setMode applies the requested mode; getMode reports the current one)
+  configure_result          session.permissions.configure's answer ({"success": true}), or "error"
+  judge                     the assistedApprovalAssessment of tool calls that give none of their own
   turns                     one turn per session.send, in order (the last repeats); `turn` is the single default
   usage                     successive `session.usage.getMetrics` totals (the last repeats; default [0, 1]; an
                             "error" entry fails that call), or "error" for every call
@@ -28,6 +30,10 @@ pid, session) and every request to scenario["record"], and answers from the scen
                                         as sent is recorded as {"sent_event": ...}
       {"child": PID_FILE}               start a process in a new session that ignores SIGTERM and inherits the
                                         runtime's environment; it writes its pid to PID_FILE and sleeps
+      {"daemon": PID_FILE}              a process reparented at once (its launcher exits), in a new session, with
+                                        the runtime's environment: found only by the run marker
+      {"orphan": PID_FILE}              a process reparented at once in the runtime's process group, without the run
+                                        marker in its environment: found only by the group
       {"message": TEXT}                 an assistant.message from the main agent
       {"tool": {"name", "args", "id", "auto": bool, "effect": PATH, "typed": {...} or [{...}, ...],
                 "assessment": {...}, "assessment_on": "hook"|"typed"|"both", "agent": ID}}
@@ -235,6 +241,11 @@ class Fake:
             return result
         if method == "session.permissions.getMode":
             return sc.get("get_mode", {"mode": self.mode})
+        if method == "session.permissions.configure":
+            result = sc.get("configure_result", {"success": True})
+            if result == "error":
+                raise LookupError("configure failed")
+            return result
         if method == "session.options.update":
             return {"success": True}
         if method == "session.usage.getMetrics":
@@ -321,8 +332,9 @@ class Fake:
         if decision == "deny":
             return tcid, None
         on = t.get("assessment_on", "both")
-        hook_a = t.get("assessment") if on in ("hook", "both") else None
-        typed_a = t.get("assessment") if on in ("typed", "both") else None
+        given = t.get("assessment", self.sc.get("judge"))
+        hook_a = given if on in ("hook", "both") else None
+        typed_a = given if on in ("typed", "both") else None
         steps = []
         if decision == "ask":
             steps.append(({"kind": "hook", "toolCallId": tcid, "toolName": name, "toolArgs": args,
@@ -351,6 +363,22 @@ class Fake:
         if t["name"] == "bash":
             done["shellExecution"] = {"exitCode": 0}
         self.event("tool.execution_complete", done)
+
+    @staticmethod
+    def reparented(pid_file, daemon):
+        """Start a launcher that starts the process and exits; return once the process has written its pid."""
+        sleeper = ("import os, sys, time; f = open(sys.argv[1] + '.tmp', 'w'); f.write(str(os.getpid())); f.close(); "
+                   "os.replace(sys.argv[1] + '.tmp', sys.argv[1]); time.sleep(600)")
+        env = dict(os.environ)
+        if not daemon:
+            env.pop("COPILOT_DELEGATE_RUN", None)
+        launcher = ("import subprocess, sys; subprocess.Popen([sys.executable, '-I', '-c', sys.argv[1], sys.argv[2]], "
+                    f"start_new_session={daemon}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
+                    "stderr=subprocess.DEVNULL)")
+        subprocess.run([sys.executable, "-I", "-c", launcher, sleeper, pid_file], env=env, timeout=10)
+        deadline = time.time() + 10
+        while not os.path.exists(pid_file) and time.time() < deadline:
+            time.sleep(0.05)
 
     def tool(self, t):
         tcid, steps = self.tool_start(t)
@@ -488,11 +516,14 @@ class Fake:
                     deadline = time.time() + 10
                     while not os.path.exists(step["child"]) and time.time() < deadline:
                         time.sleep(0.05)
+                elif "daemon" in step or "orphan" in step:
+                    self.reparented(step.get("daemon") or step["orphan"], daemon="daemon" in step)
                 elif "message" in step:
                     text = step["message"].replace("{answer}", self.last_answer)
                     self.event("assistant.message", {"messageId": str(uuid.uuid4()), "content": text,
                                                      "model": self.sc.get("answer_model", "m1")})
-                    self.event("assistant.usage", {"model": self.sc.get("answer_model", "m1")})
+                    self.event("assistant.usage", {"model": self.sc.get("answer_model", "m1"), "inputTokens": 1500,
+                                                   "cacheReadTokens": 1000, "outputTokens": 200})
                 elif "tool" in step:
                     self.tool(step["tool"])
                 elif "ask" in step:
