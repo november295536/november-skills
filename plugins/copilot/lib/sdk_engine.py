@@ -912,7 +912,6 @@ class Control:
     async def on_interrupt(self, request):
         """session.abort(), then the run continues with the message. The interrupt is recorded once the aborted turn
         has ended, so its record follows every message of that turn."""
-        self.drop_queue()
         await self.resolve_pending("interrupt")
         busy, idles = self.rec.busy or self.sending or bool(self.unconfirmed), self.rec.idles
         await sample(self.session, self.rec, "abort")
@@ -920,6 +919,7 @@ class Control:
             await asyncio.wait_for(self.session.abort(), ABORT_TIMEOUT)
         except asyncio.TimeoutError:
             self.state["warnings"].append(f"session.abort did not answer within {ABORT_TIMEOUT:g} s")
+        self.drop_queue()  # only now: a failed abort leaves the run, and its queue, as they were
         if busy:
             # The aborted turn's idle, before the continuation's message: so the run-end rule never takes that
             # idle for the end of the continuation.

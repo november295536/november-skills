@@ -134,14 +134,15 @@ class SdkControl(SdkRunEnv):
                                                  [{"message": "queued answer"}]])
         rid, rdir = self.start()
         self.turn_started(rdir)
+        code, r = self.send(rid, "Then this.")  # queued before the failed --now, and kept by it
+        self.assertEqual((code, r["accepted"]), (0, True), r)
         code, r = self.send(rid, "Do this instead.", "--now")
         self.assertEqual((code, r["accepted"], r["kind"]), (1, False, "internal"), r)
         self.assertIn("abort failed", r["error"])
-        code, r = self.send(rid, "Then this.")
-        self.assertEqual((code, r["accepted"]), (0, True), r)
         self.open_gate("g1")
         code, s = self.finish(rid)
         self.assertEqual((code, s["state"], s["interrupted"], self.answer(s)), (0, "done", False, "queued answer"), s)
+        self.assertEqual([c.get("dropped") for c in s["control"] if c["type"] == "send"], [False])
 
     def test_a_continuation_that_fails_before_its_idle(self):
         error = {"event": {"type": "session.error", "data": {"errorType": "model", "message": "model failed"}}}
