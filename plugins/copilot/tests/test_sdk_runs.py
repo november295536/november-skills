@@ -163,7 +163,7 @@ class SdkRuns(SdkRunEnv):
                 self.assertNotIn(b"dummy-secret-2", data, name)
 
     def test_events_file_exists_after_compression(self):
-        # C7: the summary's events_file names the stream that exists.
+        # The summary's events_file names the stream that exists.
         code, s = self.run_sdk("--tools", "auto")
         code, r = self.cli("status", s["run_id"])
         self.assertTrue(r["events_file"].endswith("events.jsonl.xz"), r["events_file"])
@@ -180,7 +180,7 @@ class SdkRuns(SdkRunEnv):
         self.assertTrue(os.path.exists(r["events_file"]))
 
     def test_recorder_keeps_the_raw_wire_events(self):
-        # V7 through the pinned SDK's connection: unknown field, explicit null, unknown type, unknown enum value.
+        # Through the pinned SDK's connection: unknown field, explicit null, unknown type, unknown enum value.
         steps = [{"event": {"type": "assistant.message", "data": {"messageId": "m9", "content": "x",
                                                                    "futureField": {"a": [1]}}}},
                  {"event": {"type": "assistant.message", "data": {"messageId": "m8", "content": "y",
@@ -299,7 +299,7 @@ class HostSupport(SdkRunEnv):
         self.refused({"supported": True, "capabilities": self.caps(network=False)})
 
     def test_required_capability_absent(self):
-        # R8-05 (decided): an absent required capability refuses.
+        # An absent required capability refuses.
         self.assertTrue(cd.sandbox_config.ABSENT_CAPABILITY_REFUSES)
         self.refused({"supported": True, "capabilities": self.caps(shell=None)})
 
@@ -361,7 +361,7 @@ class Decisions(SdkRunEnv):
         self.assertEqual((code, s["state"]), (0, "done"), s)
         self.assertEqual(self.outcomes(), {"t1": "ran", "t2": "denied"})
         answers = self.answers()
-        # R2-09: the hook asks, the hook-kind request comes, the caller does not answer: denied with feedback.
+        # The hook asks, the hook-kind request comes, the caller does not answer: denied with feedback.
         hook_t2 = next(a for a in answers if a.get("hook") == "t2")
         self.assertEqual(hook_t2["result"]["permissionDecision"], "ask")
         perm_t2 = [a for a in answers if "permission" in a and a["permission"]["toolCallId"] == "t2"]
@@ -436,7 +436,7 @@ class Decisions(SdkRunEnv):
             self.assertFalse(os.path.exists(effect))
 
     def run_hook_probe(self, mode, bound):
-        """C6: sdk_engine.supervise in the SDK venv, the policy's preToolUse patched, on an auto-approved call."""
+        """sdk_engine.supervise in the SDK venv, the policy's preToolUse patched, on an auto-approved call."""
         from sdk_helpers import ACCOUNT, LIB, PIN, sdk_python
         effect = os.path.join(self.tmp, "RAN")
         self.save_scenario(turn=[self.tool("ls", "t1", auto=True, effect=effect), {"message": "done"}])
@@ -492,13 +492,13 @@ class Decisions(SdkRunEnv):
 
 
 class Lifecycle(SdkRunEnv):
-    """Stop, timeout, crashes and hangs at each stage (M9): every run ends, and leaves no runtime behind."""
+    """Stop, timeout, crashes and hangs at each stage: every run ends, and leaves no runtime behind."""
 
     # The gate timeout also bounds the healthy gates before a hung one, starting the runtime included.
     HUNG_GATE = 2
 
     def runtime_gone(self, s, recorded=True):
-        """`recorded`: the runtime had started, so its pid must be in supervisor.json (C21: before the gates)."""
+        """`recorded`: the runtime had started, so its pid must be in supervisor.json (before the gates)."""
         sup = cd.read_json(os.path.join(s["run_dir"], "supervisor.json"), {})
         pid = sup.get("copilot_pid")
         if recorded:
@@ -586,7 +586,7 @@ class Lifecycle(SdkRunEnv):
         self.runtime_gone(s)
 
     def test_a_process_the_runtime_started_is_stopped_at_the_end(self):
-        # AC-E5: a setsid, SIGTERM-ignoring child carrying the run marker.
+        # A setsid, SIGTERM-ignoring child carrying the run marker.
         pid_file = os.path.join(self.tmp, "child.pid")
         self.save_scenario(turn=[{"child": pid_file}, {"message": "the answer"}])
         code, s = self.run_sdk("--tools", "auto", wait=180)
@@ -595,7 +595,6 @@ class Lifecycle(SdkRunEnv):
         self.runtime_gone(s)
 
     def test_stop_stops_a_process_the_runtime_started(self):
-        # AC-E4
         pid_file = os.path.join(self.tmp, "child.pid")
         self.save_scenario(turn=[{"child": pid_file}, {"wait": 60}])
         code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp,
@@ -648,7 +647,7 @@ class Lifecycle(SdkRunEnv):
         self.assertEqual((code, out["state"]), (0, "done"))
 
     def test_a_lost_summary_is_regenerated_from_the_stream(self):
-        # AC-A10: from events.jsonl.xz.
+        # From events.jsonl.xz.
         code, s = self.run_sdk("--tools", "auto")
         self.assertTrue(os.path.exists(os.path.join(s["run_dir"], "events.jsonl.xz")))
         os.unlink(os.path.join(s["run_dir"], "summary.json"))
@@ -659,7 +658,7 @@ class Lifecycle(SdkRunEnv):
         self.assertTrue(os.path.exists(again["events_file"]))
 
     def test_the_run_timeout_ends_a_hung_gate(self):
-        # AC-E3: --timeout below the gate timeout.
+        # --timeout below the gate timeout.
         os.environ["COPILOT_DELEGATE_SDK_TIMEOUT"] = "300"
         self.save_scenario(hang="auth.getStatus")
         code, s = self.run_sdk("--tools", "auto", "--timeout", str(self.REACH))
@@ -717,14 +716,14 @@ NO_RUN = "20990101-000000-abcdef"
 
 
 class Contract(SdkRunEnv):
-    """AC-A1, AC-A5, AC-A8, AC-F3: the JSON contract, the brief and home, and failures before the session."""
+    """The JSON contract, the brief and home, and failures before the session."""
 
     def has(self, result, keys, code=0):
         self.assertEqual(result[0], code, result[1])
         self.assertLessEqual(keys, set(result[1]), result[1])
         return result[1]
 
-    def test_every_command_prints_one_json_object_or_the_end_report(self):  # AC-A1 (Env.cli checks the shape)
+    def test_every_command_prints_one_json_object_or_the_end_report(self):  # Env.cli checks the shape
         brief = self.brief()
         out = self.has(self.cli("run", "--model", "m1", "--prompt-file", brief, "--cwd", self.tmp, "--tools", "read"),
                        {"run_id", "run_dir", "state"})
@@ -766,7 +765,7 @@ class Contract(SdkRunEnv):
         with open(s["answer_file"]) as f:
             self.assertEqual("\n".join(lines[4:]), f.read().rstrip("\n") + "\n")
 
-    def test_a_large_brief_the_skill_tool_and_the_runs_own_home(self):  # AC-A5
+    def test_a_large_brief_the_skill_tool_and_the_runs_own_home(self):
         big = "Do the task.\n" + "x" * cd.LARGE_BRIEF
         code, s = self.run_sdk("--tools", "read", brief=big)
         self.assertEqual((code, s["state"]), (0, "done"), s)
@@ -796,7 +795,7 @@ class Contract(SdkRunEnv):
             self.assertEqual(cfg["loggedInUsers"], user["loggedInUsers"])
         self.assertNotEqual(homes[0], homes[1])
 
-    def test_content_filtered_exits_2(self):  # AC-A8
+    def test_content_filtered_exits_2(self):
         self.save_scenario(turn=[{"message": cd.sdk_events.CONTENT_FILTER + "."}])
         code, s = self.run_sdk("--tools", "auto")
         self.assertEqual((code, s["state"], s["failure_reason"]), (cd.EXIT_RUN_FAILED, "failed", "content_filtered"),
@@ -805,7 +804,7 @@ class Contract(SdkRunEnv):
         code, s = self.run_sdk("--tools", "auto")
         self.assertEqual((code, s["state"]), (0, "done"), s)
 
-    def test_a_runtime_on_another_protocol_fails_before_the_session(self):  # AC-F3
+    def test_a_runtime_on_another_protocol_fails_before_the_session(self):
         self.save_scenario(protocol=99)
         code, s = self.run_sdk("--tools", "auto")
         self.assertEqual((code, s["state"], s["failure_reason"]), (cd.EXIT_RUN_FAILED, "failed", "engine_mismatch"),
@@ -817,7 +816,7 @@ class Contract(SdkRunEnv):
 
 
 class UserCopilotHome(SdkRunEnv):
-    def test_a_full_lifecycle_leaves_a_read_only_user_home_alone(self):  # AC-C10
+    def test_a_full_lifecycle_leaves_a_read_only_user_home_alone(self):
         from test_sdk_engine import snapshot
         real = os.path.join(os.environ["HOME"], ".copilot")
         os.makedirs(real)

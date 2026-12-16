@@ -1,4 +1,4 @@
-"""lib/sdk_events.py: every summary row of the SDK engine (plan §1 "What replaces JSONL parsing") over synthetic
+"""lib/sdk_events.py: every summary row of the SDK engine over synthetic
 SDK event fixtures (tests/tools/make_sdk_fixtures.py), the tail digest and the progress.json writer."""
 import ast
 import glob
@@ -35,7 +35,7 @@ def state(name, files_changed=None, **kw):
 
 
 class Fixtures(unittest.TestCase):
-    """AC-I7: the SDK fixtures are built by hand from the SDK's types; nothing comes from a real run."""
+    """The SDK fixtures are built by hand from the SDK's types; nothing comes from a real run."""
 
     def test_fixtures_are_the_generators_output(self):
         names = sorted(os.path.basename(p)[:-6] for p in glob.glob(os.path.join(SDK_DIR, "*.jsonl")))
@@ -176,7 +176,7 @@ class Module(unittest.TestCase):
 
 
 class SummaryRows(unittest.TestCase):
-    """One test per row of the plan's summary table, plus the state rules."""
+    """One test per summary row, plus the state rules."""
 
     def test_messages_and_answer(self):
         a = analysed("normal")
@@ -416,7 +416,7 @@ class SummaryRows(unittest.TestCase):
         idle = {"type": "session.idle", "data": {}}
         evs = events("normal")
         last_idle = max(i for i, e in enumerate(evs) if e["type"] == "session.idle")
-        # Sent during the turn, never confirmed: the turn's idle is not its result (V5: it may land after the idle).
+        # Sent during the turn, never confirmed: the turn's idle is not its result (it may land after the idle).
         unconfirmed = evs[:last_idle] + [send, accepted] + evs[last_idle:]
         self.assertFalse(se.analyse_sdk(unconfirmed)["has_result"])
         self.assertEqual(se.decide_state_sdk(se.analyse_sdk(unconfirmed), None, lost=True),
@@ -440,7 +440,7 @@ class SummaryRows(unittest.TestCase):
         self.assertEqual(se.decide_state_sdk(a, None), ("done", None))
 
     def test_a_continuation_that_fails_before_its_idle(self):
-        # V5 order: abort, the aborted idle, our records, then the continuation's message.
+        # The order: abort, the aborted idle, our records, then the continuation's message.
         ctl = se.own_record(se.CONTROL, {"request_id": "I", "type": "interrupt", "mode": None, "accepted": True,
                                          "dropped": False, "continues": True}, now=0)
         evs = [e for e in events("normal") if e["type"] != "session.idle"] + [
@@ -577,7 +577,7 @@ class SummaryRows(unittest.TestCase):
 
     def test_schema_mismatch(self):
         self.assertEqual(state("normal", schema_error="not JSON"), ("failed", "schema_mismatch"))
-        # Phase 10: under --schema a blank answer is a mismatch; the follow-up check passes no schema_error.
+        # Under --schema a blank answer is a mismatch; the follow-up check passes no schema_error.
         self.assertEqual(state("empty_answer", schema_error="not JSON"), ("failed", "schema_mismatch"))
         self.assertEqual(state("runtime_crash", schema_error="not JSON"), ("failed", "copilot_error"))
 

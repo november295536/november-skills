@@ -1,4 +1,4 @@
-"""AC-I7: the repository holds no personal data. Generic patterns (home paths, e-mail addresses, token shapes) plus
+"""The repository holds no personal data. Generic patterns (home paths, e-mail addresses, token shapes) plus
 salted hashes of known personal strings, so the test does not publish the list it enforces. Scans the repository
 (tracked and untracked, unignored files) when the plugin sits in one, else the plugin directory."""
 import hashlib

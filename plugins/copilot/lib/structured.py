@@ -1,4 +1,4 @@
-"""`--schema` (plan §3 Schema, M14): the documented JSON Schema subset, checked up front, and the final answer checked
+"""`--schema`: the documented JSON Schema subset, checked up front, and the final answer checked
 against it. Stdlib only."""
 import json
 import math

@@ -1,5 +1,5 @@
 """The control channel's protocol (lib/control.py) and the `send` / `interrupt` commands' checks, without a live run:
-receipts, request ids, the close sequence and the receipt re-check after `closed` (R5-13)."""
+receipts, request ids, the close sequence and the receipt re-check after `closed`."""
 from helpers import Env, cd  # noqa: F401 (first: offline guard)
 from sdk_helpers import SdkEnv
 
@@ -48,7 +48,7 @@ class Protocol(unittest.TestCase):
         real = control.closed
 
         def closing(run_dir):
-            # The supervisor acts on the request and closes between the command's two looks (R5-13).
+            # The supervisor acts on the request and closes between the command's two looks.
             self.receipt(req, {"accepted": True, "mode": "enqueue"})
             control.write_atomic(os.path.join(control.inbox(run_dir), control.CLOSED), {})
             return real(run_dir)

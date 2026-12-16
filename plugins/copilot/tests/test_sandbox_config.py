@@ -1,5 +1,5 @@
 """lib/sandbox_config.py: the read sandbox builder, host support, sandbox_read_paths, git grants and the run's git
-configuration (plan §1 Read level, §4 Git hardening)."""
+configuration."""
 from helpers import cd  # noqa: F401 (first: offline guard)
 
 import os
@@ -238,7 +238,7 @@ class Hardening(Base):
         self.assertIn("+b", git("-C", repo, "diff", env=self.env()))
 
     def test_committed_repository_directory_runs_nothing(self):
-        # V3: a bare repository committed inside the tree, with core.worktree and an fsmonitor sentinel.
+        # A bare repository committed inside the tree, with core.worktree and an fsmonitor sentinel.
         outer = self.repo(os.path.join(self.tmp, "outer"))
         inner = os.path.join(outer, "inner.git")
         git("init", "-q", "--bare", inner)

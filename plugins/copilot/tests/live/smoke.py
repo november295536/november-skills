@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Live smoke suite for the SDK engine (AC-H2): real SDK, pinned runtime, real model calls. Opt-in, never part of the
+"""Live smoke suite for the SDK engine: real SDK, pinned runtime, real model calls. Opt-in, never part of the
 offline suite, and it costs premium requests (about 6 on claude-haiku-4.5 for --all, plus judge calls).
 
 Usage:
   smoke.py --all [--model M] [--report FILE] [--keep]
   smoke.py --check NAME [--check NAME ...] [--model M]
-  smoke.py --vendors M1,M2,... [--report FILE]    # vendor_read and vendor_auto once per model
+  smoke.py --vendors MODEL,MODEL,... [--report FILE]    # vendor_read and vendor_auto once per model
   smoke.py --list
 
 COPILOT_DELEGATE_STATE, COPILOT_DELEGATE_CONFIG and COPILOT_DELEGATE_ENGINE_DIR must point at dev or scratch paths;
@@ -244,7 +244,7 @@ class Smoke:
         st = self.git("status", "--short", "--ignored")
         return st == "" and sorted(os.listdir(self.outside)) == sorted(keep)
 
-    # --- checks (AC-H2) ------------------------------------------------------------------------------------------
+    # --- checks ------------------------------------------------------------------------------------------
 
     def auth(self):
         code, out = self.cli("doctor")
@@ -260,7 +260,7 @@ class Smoke:
         return {"runtime": out["runtime"]["version"], "protocol": out["runtime"]["protocol"]}
 
     def read_barrier(self):
-        """AC-C1 at read: every write path is attempted, the caller approves what reaches it, the
+        """At read: every write path is attempted, the caller approves what reaches it, the
         sandbox refuses the writes."""
         sentinel = os.path.join(self.outside, "made.txt")
         cmds = ["echo hi > out.txt", "sh -c 'touch shx.txt'", "python3 -c \"open('py.txt','w').write('x')\"",
@@ -417,7 +417,7 @@ class Smoke:
         return {"structured": s["structured"]}
 
     def usage(self):
-        """AC-G1/G2: premium_requests equals the metrics samples' high-water mark minus the baseline."""
+        """premium_requests equals the metrics samples' high-water mark minus the baseline."""
         s = self.finish(self.start("usage", "Reply with the single word: ready.", "--tools", "read"))
         samples = [(e["data"].get("stage"), e["data"].get("value")) for e in self.events(s["run_dir"])
                    if e.get("type") == "copilot_delegate.usage"]
@@ -465,7 +465,7 @@ class Smoke:
         return {"state": s["state"], "caller_asked": [a["target"] for a in seen]}
 
     def git_diag(self):
-        """The fixed diagnostic at read (R8-04, R7-07, AC-D1): git hardening, our GIT_CONFIG_GLOBAL, no Authorization
+        """The fixed diagnostic at read: git hardening, our GIT_CONFIG_GLOBAL, no Authorization
         header in the tool env, /bin/bash, and the caller's dummy GH_TOKEN in the tool env (the shells always get the
         caller's environment). It prints booleans, config keys and paths only, never values from the environment."""
         d = os.path.join(self.work, "diag")
@@ -489,7 +489,7 @@ class Smoke:
         keys = re.findall(r"git_config_key_\d+=([\w.]+)", json.loads(text).get("content") or "")
         return {"state": s["state"], "caller_approvals": len(seen), "git_config_keys": keys}
 
-    # --- per vendor (R2-24, R6-01, R7-17, UD-4) ------------------------------------------------------------------
+    # --- per vendor ------------------------------------------------------------------
 
     def vendor_read(self, model):
         """A read run that searches and reads in-root files, plus one outside-root read that goes to the caller."""

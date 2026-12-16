@@ -4,7 +4,7 @@
 starts the pinned runtime, passes the start-up gates (SDK, runtime and protocol versions against the pin, then the
 account) and stops it; `models` also lists the models. A failed gate ends the call before any session exists.
 
-`supervise(req, host)` runs one run's session (plan §3 Run lifecycle); the supervisor in copilot_delegate.py calls it
+`supervise(req, host)` runs one run's session; the supervisor in copilot_delegate.py calls it
 and writes the summary afterwards.
 
 Request: {runtime, env, home, cwd, pid_file, stderr_log, expected: {host, login}, pin: {sdk, cli, protocol}, timeout}.
@@ -236,7 +236,7 @@ async def operate(command, req):
             pass
 
 
-# --- runs (plan §3 Run lifecycle) -------------------------------------------------------------------------------
+# --- runs -------------------------------------------------------------------------------
 
 # Both levels: the judge (assisted) decides what the permission lists leave; `read` adds the sandbox.
 MODE = "assisted"
@@ -255,7 +255,7 @@ WAITING = "waiting.json"
 
 
 def session_options(req, on_request, on_pre_tool_use, resume=False, on_user_input=None):
-    """The options of create_session and resume_session (plan §3 `session_options`), from one function."""
+    """The options of create_session and resume_session, from one function."""
     from copilot.rpc import SandboxConfig
     level = req["level"]
     permissions = {"on_request": on_request}
@@ -423,7 +423,7 @@ def stamp_time(t):
 
 
 class Waiting:
-    """Publishes the caller's pending decisions (plan §1 Caller decisions, R2-17, R7-12): waiting.json is rewritten
+    """Publishes the caller's pending decisions: waiting.json is rewritten
     atomically at every add and resolution, before a handler blocks and before a caller's answer gets its receipt;
     each is also one copilot_delegate.question / .approval record."""
 
@@ -471,7 +471,7 @@ class Waiting:
 
 
 class Recorder:
-    """The raw `session.event` tap (plan §1 What replaces JSONL parsing, phase-4a V7): every non-delta event of this
+    """The raw `session.event` tap every non-delta event of this
     run's session is written to events.jsonl exactly as it came off the wire, before the SDK parses it, then the
     notification goes on to the SDK's own handler once. Our own records share the file."""
 
@@ -482,7 +482,7 @@ class Recorder:
         self.idles = 0
         self.agents = {}  # permission request id → the subagent's agentId (make_handler)
         # The run-end rule (Control.quiet): a main-agent turn in flight, and the message ids its user.message
-        # events confirmed (V5: also a steering message's).
+        # events confirmed (a steering message's too).
         self.busy = False
         self.confirmed = set()
         self.changed = asyncio.Event()
@@ -751,8 +751,8 @@ def halt_check(req, host):
 
 
 class Control:
-    """The supervisor's side of the control channel (plan §1): the inbox poll, the FIFO of enqueued messages,
-    interrupts that continue with a message, and the run-end rule. V5 (phase 8, live): every message sent is confirmed
+    """The supervisor's side of the control channel: the inbox poll, the FIFO of enqueued messages,
+    interrupts that continue with a message, and the run-end rule. Every message sent is confirmed
     by a main-agent user.message carrying the messageId session.send returned."""
 
     def __init__(self, run_dir, rec, session, state, gt, schema=None):
@@ -859,7 +859,7 @@ class Control:
         if not self.admitting:
             return  # answered at close
         if request["type"] in ("answer", "approve", "deny"):
-            # Synchronous: the resolution is recorded and published before the receipt is written (R4-07).
+            # Synchronous: the resolution is recorded and published before the receipt is written.
             control.answer(self.run_dir, path, request, self.on_decision(request))
             return
         self.acting = True
@@ -935,7 +935,7 @@ class Control:
         return {"interrupted": True, "continues": True}
 
     def close(self):
-        """Run end (plan §1, R5-13): (1) stop admitting, (2) answer every request left and write all receipts, (3)
+        """Run end: (1) stop admitting, (2) answer every request left and write all receipts, (3)
         write control/closed. Queued messages are listed as dropped first."""
         self.admitting = False
         self.drop_queue()
@@ -1000,7 +1000,7 @@ async def resume_mode(session, warnings, rec):
 
 
 async def monitor(req, host, state):
-    """Wall clock (sleep counts), stop requests and the runtime process, every MONITOR_INTERVAL (M9)."""
+    """Wall clock (sleep counts), stop requests and the runtime process, every MONITOR_INTERVAL."""
     while True:
         if host.stop_wanted():
             raise Halt("stop")
@@ -1038,7 +1038,7 @@ async def end(client, session, req, rec, state, halted):
 
 
 async def resolve_pending(state, halted):
-    """A stop, timeout or any other end: nothing may stay pending (stop denies, then aborts; plan §1)."""
+    """A stop, timeout or any other end: nothing may stay pending (stop denies, then aborts)."""
     why = {"stop": "stop", "timeout": "deadline"}.get(halted, "stop")
     ctl = state.get("control")
     if ctl is not None:

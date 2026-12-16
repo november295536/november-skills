@@ -1,4 +1,4 @@
-"""AC-H3: the copilot-wrapper agent's "Using copilot-delegate" part documents every command and option of the CLI,
+"""The copilot-wrapper agent's "Using copilot-delegate" part documents every command and option of the CLI,
 and its examples parse; its own rules and the delegate skill only name commands, options and fields that exist. The
 model picks live in the models.example.md template; the user copies it to set their own."""
 import contextlib

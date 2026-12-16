@@ -1,11 +1,11 @@
-"""The control channel of an SDK-engine run (plan §1 Control channel, M12), both sides. Stdlib only.
+"""The control channel of an SDK-engine run, both sides. Stdlib only.
 
 A command writes `<run_dir>/control/<seq>-<request_id>.json` ({v, request_id, type, at, ...}) atomically. The
 supervisor polls the inbox, acts, writes one receipt `control/done/<request_id>.json` ({request_hash, reply})
 atomically and then removes the request file. A request id names one request: a retry with the same payload gets the
 stored reply, read only from the receipt; another payload under a used id is refused. At run end the supervisor stops
 admitting requests, answers every request left (`run ended`) and then writes `control/closed`; a command that sees
-`closed` looks for its receipt once more, so a request acted on while the run closed still gets its reply (R5-13)."""
+`closed` looks for its receipt once more, so a request acted on while the run closed still gets its reply."""
 import hashlib
 import json
 import os

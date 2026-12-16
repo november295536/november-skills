@@ -1,4 +1,4 @@
-"""The control channel on the SDK engine (phase 8, AC-B1, AC-B2): `send` (queued, and `--now` interrupting the turn),
+"""The control channel on the SDK engine: `send` (queued, and `--now` interrupting the turn),
 request ids, the run-end rule in races, and a supervisor that does not reply."""
 from test_sdk_runs import SdkRunEnv, cd  # noqa: F401 (first: offline guard)
 
@@ -73,7 +73,7 @@ class SdkControl(SdkRunEnv):
         self.assertEqual([(c["request_id"], c["mode"], c["dropped"]) for c in s["control"]], [("q1", "enqueue", False)])
         self.assertTrue(s["control"][0]["at"])
         self.assertEqual(cd.read_json(os.path.join(rdir, "progress.json"))["queued"], 0)
-        # After the end: the stored reply still (R3-15); a new message starts the next turn.
+        # After the end: the stored reply still; a new message starts the next turn.
         code, late = self.send(rid, "Then do this.", "--request-id", "q1")
         self.assertEqual((code, late["accepted"], late["state"]), (0, True, "done"), late)
         self.save_scenario(turns=[[{"message": "third"}]])
@@ -116,7 +116,7 @@ class SdkControl(SdkRunEnv):
         self.assertEqual((code, s["state"], self.answer(s), s["interrupted"]), (0, "done", "continued", True), s)
         self.assertIn("session.abort", self.methods())
         self.assertEqual([p["prompt"] for p in self.sends()][1:], ["Do this instead."])
-        # V5 order: the aborted turn ends (abort, aborted idle) before the queue is dropped and the continuation's
+        # The order: the aborted turn ends (abort, aborted idle) before the queue is dropped and the continuation's
         # message is sent.
         order = [(e["type"], (e.get("data") or {}).get("aborted"), (e.get("data") or {}).get("kind"))
                  for e in self.main(rdir) if e["type"] in ("abort", "session.idle", "user.message",

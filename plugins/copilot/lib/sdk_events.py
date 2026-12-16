@@ -31,7 +31,7 @@ UNREADABLE = "copilot_delegate.unreadable"  # a line of events.jsonl that is not
 
 # Start-up gates the engine records as ENGINE_ERROR; each ends the run with that failure_reason.
 GATE_REASONS = ("account_mismatch", "engine_mismatch", "sandbox_unsupported", "invalid_request")
-# An unknown model is accepted by create_session and reported later this way (spike R7, G7).
+# An unknown model is accepted by create_session and reported later this way.
 MODEL_UNAVAILABLE = re.compile(r'Model "[^"]*" is not available')
 DELTA_TYPES = frozenset({"assistant.message_delta", "assistant.reasoning_delta", "assistant.streaming_delta",
                          "assistant.tool_call_delta"})
@@ -307,7 +307,7 @@ def analyse_sdk(events, removed_tools=()):
                 steered.pop(rid, None)
                 settled.add(rid)
             elif d.get("mode") == "immediate" and d.get("message_id"):
-                steered[rid] = d["message_id"]  # owed until its user.message (V5)
+                steered[rid] = d["message_id"]  # owed until its user.message
             elif d.get("type") == "send" and d.get("accepted", True) and rid not in settled:
                 queued[rid] = d.get("mode")  # a record written after its SEND is listed but owes nothing
         elif t == QUESTION:
@@ -324,7 +324,7 @@ def analyse_sdk(events, removed_tools=()):
     after = [ab for i, ab in ends if i > last_msg]
     a["aborted"] = bool(after) and after[-1]
     a["interrupted"] = bool(interrupts)
-    # The final answer's own model call decides (phase 4b): a flagged intermediate call the model recovered from
+    # The final answer's own model call decides: a flagged intermediate call the model recovered from
     # does not fail the turn.
     final = [flag for i, flag in usage_flags if i > last_msg]
     a["content_filtered"] = bool(final) and final[-1]
@@ -338,7 +338,7 @@ def analyse_sdk(events, removed_tools=()):
     a["calls"] = {"allowed": verdicts.count(False), "denied": verdicts.count(True)}
     if a["disabled_tools"] is None:
         a["disabled_tools"] = list(removed_tools)
-    # An unknown model fails before any model call (G7), so an unmeasured run cost nothing.
+    # An unknown model fails before any model call, so an unmeasured run cost nothing.
     free = a["invalid_request"] and not usage_flags
     a["premium_total"], why = premium(samples, a["sent"], free)
     if why:

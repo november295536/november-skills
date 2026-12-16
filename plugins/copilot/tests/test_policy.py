@@ -434,7 +434,7 @@ class PendingQuestions(unittest.TestCase):
             qs.answer("q1", text="late")
         self.assertEqual(e.exception.payload["resolution"], "caller")
         q2 = qs.add("Free?", ["a"])
-        self.assertEqual((qs.answer(text="green").answer, q2.was_freeform), ("green", True))  # V12: freeform accepted
+        self.assertEqual((qs.answer(text="green").answer, q2.was_freeform), ("green", True))  # freeform accepted
         self.assertEqual(events, [("add", "q1"), ("resolve", "q1"), ("add", "q2"), ("resolve", "q2")])
 
     def test_timeout_then_later_questions_at_once(self):
@@ -461,7 +461,7 @@ class PendingQuestions(unittest.TestCase):
         c.t += 11
         self.assertEqual([q.answered_by for q in qs2.expire()], ["timeout"])
 
-    def test_run_deadline_clamps_and_end(self):  # R3-16
+    def test_run_deadline_clamps_and_end(self):
         c = Clock(1000.0)
         qs = P.Questions(timeout=300, run_deadline=1300.0, clock=c)
         self.assertEqual(qs.add("A?").deadline, 1240.0)
@@ -471,7 +471,7 @@ class PendingQuestions(unittest.TestCase):
         self.assertIsNone(qs.pending())
         self.assertEqual(qs.warnings, [])
 
-    def test_no_time_left_before_the_first_question(self):  # AC-B4
+    def test_no_time_left_before_the_first_question(self):
         qs = P.Questions(timeout=300, run_deadline=1050.0, clock=Clock(1000.0))
         q = qs.add("A?")
         self.assertEqual((q.answer, q.answered_by, q.resolution), (P.FALLBACK_ANSWER, "timeout", "clamped"))
@@ -480,7 +480,7 @@ class PendingQuestions(unittest.TestCase):
 
 
 class PendingApprovals(unittest.TestCase):
-    def test_answer_racing_timeout_and_stop_resolves_once(self):  # AC-C11
+    def test_answer_racing_timeout_and_stop_resolves_once(self):
         import threading
         for _ in range(50):
             c, events = Clock(), []
@@ -533,7 +533,7 @@ class PendingApprovals(unittest.TestCase):
         self.assertEqual(a2.verdict, "deny")
         self.assertEqual(ap.pending(), [])
 
-    def test_deadline_clamp_and_immediate_deny(self):  # R3-16
+    def test_deadline_clamp_and_immediate_deny(self):
         c = Clock(1000.0)
         ap = P.Approvals(timeout=600, run_deadline=1300.0, clock=c)
         self.assertEqual(ap.add({}).deadline, 1240.0)
@@ -548,7 +548,7 @@ class PendingApprovals(unittest.TestCase):
         self.assertEqual(len(ap.end("stop", "run stopped")), 2)
         self.assertEqual(ap.pending(), [])
 
-    def test_every_call_waits_its_own_timeout(self):  # UD-2
+    def test_every_call_waits_its_own_timeout(self):
         c = Clock()
         ap = P.Approvals(timeout=10, clock=c)
         ap.add({})
