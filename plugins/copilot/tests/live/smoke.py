@@ -571,6 +571,11 @@ def main():
         ap.error("pick --all, --check or --vendors")
     # Not the system temp dir: a read run's sandbox can write the user's temp dir, so read_barrier would always fail.
     beside = os.path.dirname(os.path.realpath(os.path.expanduser(os.environ["COPILOT_DELEGATE_STATE"])))
+    temp = os.path.realpath(os.confstr(65537)) if sys.platform == "darwin" else None  # _CS_DARWIN_USER_TEMP_DIR
+    if not a.workdir and temp and (beside + "/").startswith(temp.rstrip("/") + "/"):
+        print(f"refused: the default workdir would be under the user temp dir {temp}; pass --workdir",
+              file=sys.stderr)
+        return 2
     os.makedirs(beside, exist_ok=True)
     work = os.path.realpath(a.workdir or tempfile.mkdtemp(prefix="cd-smoke-", dir=beside))
     os.makedirs(work, exist_ok=True)
