@@ -49,7 +49,9 @@ Output: the end report is text, everything else one JSON object. `status` exits 
 `--schema`.
 
 - `read`: Copilot can read and run read-only commands. An OS sandbox blocks every local write except to the run's
-  own scratch directory.
+  own scratch directory and the user's temp directory (`getconf DARWIN_USER_TEMP_DIR`, under `/var/folders`). The
+  runtime's seatbelt profile allows that one whatever the config says; putting it in `deniedPaths` also denies
+  reads, so a run whose cwd is inside it cannot work.
 - `auto` (default): Copilot can also edit files, build, test and install inside its working tree.
 - `--isolate`: work in a clone and return a patch; the caller's checkout is untouched.
 - `--schema`: always sent with `strict: true`, so each provider's strict-mode rules apply on top of the schema.
@@ -96,7 +98,8 @@ are the backstop. The `copilot:copilot-wrapper` agent approves an action that le
 request granted that exact action.
 
 There are no built-in allow or ask rules and no level above `auto`. Two things are fixed:
-- At `read`, the OS sandbox blocks every local write except to the run's scratch directory.
+- At `read`, the OS sandbox blocks every local write except to the run's scratch directory and the user's temp
+  directory.
 - A request to run outside the sandbox is refused.
 
 Copilot also cannot drive its own run: a command whose first word is this CLI (by its basename) followed by one of

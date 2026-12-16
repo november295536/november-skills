@@ -21,7 +21,8 @@ Agent({
 ## What the agent takes from the request
 
 - **cwd**: where it works (default: the current directory).
-- **Level**: `read` (sandboxed, changes no files) or `auto` (can edit, build and test). Without one, the agent picks.
+- **Level**: `read` (sandboxed, writes only temp files) or `auto` (can edit, build and test). Without one, the agent
+  picks.
 - **Models**: without them, the agent picks from the user's models.md, else the plugin's template.
 - **Where**, only if you care (with `auto`): in place in your tree (the report gives `undo_cmd`) or in a clone (the
   report gives a patch). Otherwise the agent decides.

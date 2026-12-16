@@ -147,10 +147,10 @@ trailer. Repo hooks, MCP servers and skills are not available to Copilot.
 
 ### Tool levels
 
-- **`read`.** Copilot reads and runs commands in the macOS sandbox: it can write only to its own tmp, so it changes
-  no files and the answer is the handoff. Remote tools run with the machine's logins. Copilot is told not to change
-  anything remote, so a task with an outward step runs at `auto`. Outside the run's roots, the sandbox reads only
-  the configured paths (default `~/.config/gh`, `~/.aws`).
+- **`read`.** Copilot reads and runs commands in the macOS sandbox: it can write only to its own tmp and the user's
+  temp directory (`/var/folders/…/T`), so it changes no other files and the answer is the handoff. Remote tools run
+  with the machine's logins. Copilot is told not to change anything remote, so a task with an outward step runs at
+  `auto`. Outside the run's roots, the sandbox reads only the configured paths (default `~/.config/gh`, `~/.aws`).
 - **`auto` (default).** Copilot can also edit, build, test and install inside its working tree; the project's own
   tools (`.venv/bin`, `node_modules/.bin`) work. Use `--isolate` when the tree holds uncommitted work or several
   runs write at once; submodules are not populated in the clone. Don't edit the tree yourself while an in-place

@@ -16,8 +16,9 @@ The agent allows an action outside your machine (push, PR, publish, deploy) only
 Ask Claude, for example: "use copilot:delegate to get a GPT review of my diff". Claude hands the task to the agent
 and shows you its report.
 
-Each run works at one tool level: `read` runs in the macOS sandbox and changes no files; `auto` can edit, build and
-test in your tree, or in a clone that returns a patch.
+Each run works at one tool level: `read` runs in the macOS sandbox and changes no files
+except in your temp directory (`/var/folders/…/T`); `auto` can edit, build and test in your tree, or in a clone that
+returns a patch.
 
 The plugin's parts:
 - the `copilot:delegate` skill: hand a task to the `copilot:copilot-wrapper` agent from your session;
