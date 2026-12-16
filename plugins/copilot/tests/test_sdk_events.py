@@ -208,17 +208,17 @@ class SummaryRows(unittest.TestCase):
     def test_denied_and_auto_decisions(self):
         a = analysed("denied")
         self.assertEqual(a["denied"], [
-            {"tool": "bash", "target": "git push", "reason": "git push is a remote write; leave it to the caller"},
+            {"tool": "bash", "target": "git push", "reason": "matches the deny entry 'git push'"},
             {"tool": "bash", "target": "rm -rf build", "reason": mk.lorem(4, 3)},
             {"tool": "bash", "target": "cat .env", "reason": "no approval from the caller within 600 s"},
-            {"tool": "bash", "target": "ls -R", "reason": "undecided at read"},
-            {"tool": "bash", "target": "ls -R", "reason": "undecided at read"},  # its completion: id-less stays
+            {"tool": "bash", "target": "ls -R", "reason": "matches the deny entry 'ls -R'"},
+            {"tool": "bash", "target": "ls -R", "reason": "matches the deny entry 'ls -R'"},  # its completion: id-less stays
         ])
         self.assertEqual([(d["stage"], d["verdict"], d["target"]) for d in a["auto_decisions"]], [
-            ("rule", "deny", "git push"), ("caller", "approve", "/etc/hosts"), ("timeout", "deny", "cat .env"),
-            ("rule", "deny", "ls -R"), ("judge", "approve", "curl https://example.com")])
+            ("list", "deny", "git push"), ("caller", "approve", "/etc/hosts"), ("timeout", "deny", "cat .env"),
+            ("list", "deny", "ls -R"), ("judge", "approve", "curl https://example.com")])
         self.assertEqual(set(a["auto_decisions"][0]),
-                         {"tool_call_id", "tool", "target", "stage", "verdict", "reason", "judge"})
+                         {"tool_call_id", "tool", "target", "stage", "list", "verdict", "reason", "judge"})
         self.assertEqual(a["auto_decisions"][4]["judge"]["recommendation"], "approve")
         self.assertIsNone(a["auto_decisions"][3]["tool_call_id"])
         self.assertEqual(a["commands"][-1], {"command": "curl https://example.com", "exit": 0, "ran": True})
@@ -274,7 +274,7 @@ class SummaryRows(unittest.TestCase):
 
     def test_denied_dedup_by_tool_call_id_in_either_order(self):
         dec = lambda cid, reason: se.own_record(se.DECISION, {  # noqa: E731
-            "tool": "bash", "target": "git push", "stage": "rule", "verdict": "deny", "reason": reason,
+            "tool": "bash", "target": "git push", "stage": "list", "list": "deny", "verdict": "deny", "reason": reason,
             "tool_call_id": cid}, now=0)
         done = lambda cid: {"type": "tool.execution_complete", "data": {  # noqa: E731
             "toolCallId": cid, "success": False, "error": {"code": "denied", "message": "runtime words"}}}

@@ -238,7 +238,7 @@ async def operate(command, req):
 
 # --- runs (plan §3 Run lifecycle) -------------------------------------------------------------------------------
 
-# Both levels: the judge (assisted) decides what the rules leave; `read` adds the sandbox.
+# Both levels: the judge (assisted) decides what the permission lists leave; `read` adds the sandbox.
 MODE = "assisted"
 GATE_TIMEOUT = 60
 SAMPLE_TIMEOUT = control.scaled(10)
@@ -454,7 +454,7 @@ class Waiting:
         data = {"id": a.id, "tool_call_id": a.record.get("tool_call_id"), "tool": a.record.get("tool"),
                 "target": a.record.get("target")}
         if kind == "add":
-            data.update({k: a.record.get(k) for k in ("command", "agent_id", "stage", "rule_reason", "judge")},
+            data.update({k: a.record.get(k) for k in ("command", "agent_id", "stage", "list", "rule_reason", "judge")},
                         deadline=stamp_time(a.deadline))
         else:
             data.update(resolution=a.resolution, verdict=a.verdict, reason=a.reason)
@@ -627,8 +627,8 @@ async def run_session(client, req, started, rec, state, host):
         except sandbox_config.Unsupported as e:
             raise GateFailed("sandbox_unsupported", str(e)) from None
     waiting = state["waiting"] = Waiting(req.get("run_dir"), rec)
-    pol = policy_mod.Policy(req["level"], cwd=req["cwd"], home=req["env"]["HOME"], path=req["env"]["PATH"],
-                            roots=req["roots"], subagents=req["subagents"], ask=bool(req.get("ask")),
+    pol = policy_mod.Policy(req["level"], cwd=req["cwd"], home=req["env"]["HOME"],
+                            permissions=req.get("permissions"), subagents=req["subagents"], ask=bool(req.get("ask")),
                             approval_timeout=req.get("approval_timeout", 600), ask_timeout=req.get("ask_timeout", 600),
                             run_deadline=req["deadline"], on_decision=record_decision(rec),
                             on_waiting=waiting.publish, on_approval=waiting.on_approval,
@@ -979,19 +979,19 @@ def mode_value(mode):
 
 
 def check_mode(got, success, warnings):
-    """Whether the judge is on: allow-all fails the run; any other mode than assisted warns, and what the rules
+    """Whether the judge is on: allow-all fails the run; any other mode than assisted warns, and what the lists
     leave then goes straight to the caller."""
     if got == "allow-all":
         raise GateFailed("engine_mismatch", "the runtime left the session in permission mode allow-all")
     if got != MODE or success is False:
         warnings.append(f"the runtime did not apply permission mode {MODE} (it reports {got}): the judge is off, so "
-                        "every call the rules do not decide goes to the caller")
+                        "every call the lists do not decide goes to the caller")
         return False
     return True
 
 
 async def instruct_judge(session, warnings, timeout):
-    """Tell the judge to pass outward actions to the caller (best effort: the rules still catch the known ones)."""
+    """Tell the judge to pass outward actions and anything it is unsure of to the caller (best effort)."""
     from copilot.rpc import PermissionsConfigureParams
     try:
         ok = (await asyncio.wait_for(session.rpc.permissions.configure(
@@ -1001,8 +1001,7 @@ async def instruct_judge(session, warnings, timeout):
     else:
         why = "it reports no success"
     if not ok:
-        warnings.append(f"the judge's instructions could not be set ({why}): outward actions inside scripts may be "
-                        "approved by the judge")
+        warnings.append(f"the judge's instructions could not be set ({why}): it may approve outward actions")
     return ok
 
 

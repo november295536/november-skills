@@ -244,8 +244,8 @@ class Approvals(DecisionEnv):
                          {"id": "a1", "tool_call_id": "t1", "tool": "bash", "target": "curl https://example.com",
                           "command": "curl https://example.com", "stage": "judge", "judge": None, "agent_id": None})
         self.assertEqual(set(a), {"id", "tool_call_id", "tool", "target", "command", "detail", "agent_id", "stage",
-                                  "rule_reason", "judge", "deadline"})
-        self.assertIn("not on the local command list", a["rule_reason"])
+                                  "list", "rule_reason", "judge", "deadline"})
+        self.assertEqual(a["rule_reason"], "no permissions entry matches")
         code, r = self.cli("approve", rid)
         self.assertEqual((code, r["kind"]), (3, "usage"), r)  # --id is required
         code, r = self.cli("approve", rid, "--id", "a1")
@@ -497,7 +497,7 @@ class Supervising(DecisionEnv):
         self.assertEqual({k: approval[k] for k in ("run_id", "model", "id", "tool", "command")},
                          {"run_id": aid, "model": "m1", "id": "a1", "tool": "bash",
                           "command": "curl https://a.example"})
-        self.assertIn("not on the local command list", approval["rule_reason"])
+        self.assertEqual(approval["rule_reason"], "no permissions entry matches")
         self.assertTrue(question["deadline"].endswith("Z") and approval["deadline"].endswith("Z"))
         # The first run that waits for the caller comes back, with every run's state.
         t0 = time.monotonic()
@@ -670,6 +670,7 @@ class DeniedCalls(DecisionEnv):
     """AC-B5: a denial by the hook, by the handler and by the caller, each recorded and warned about."""
 
     def test_each_route(self):
+        self.set_lists(allow=["git log"])  # the hook approves t2; its typed request asks for a sandbox bypass
         repo = self.repo()
         ran = {t: os.path.join(self.tmp, f"RAN-{t}") for t in ("t1", "t2", "t3")}
         bypass = dict(SHELL_REQUEST, fullCommandText="git log --oneline", requestSandboxBypass=True)
@@ -745,14 +746,15 @@ def stamp_s(stamp):
 
 
 class ReadShell(DecisionEnv):
-    """X5, AC-C1 on the fake: `--tools read` offers a shell and no write tool, runs in the read sandbox, and approves
-    every local write vector by rule, a subagent's included: the OS sandbox refuses the writes, which is checked live
+    """`--tools read` offers a shell and no write tool and runs in the read sandbox. Local write vectors that the
+    allow list matches are approved, a subagent's included: the OS sandbox refuses the writes, which is checked live
     (smoke.py read_barrier)."""
 
     VECTORS = ["echo hi > out.txt", "echo hi>out2.txt", "echo hi >> a.txt", "sh -c 'touch x'", "bash -c 'rm a.txt'",
                "rm a.txt", "touch x", "python3 -c \"open('x','w')\""]
 
     def test_vectors(self):
+        self.set_lists(allow=["echo", "sh", "bash", "rm", "touch"])
         repo = self.repo()
         outside = os.path.join(self.tmp, "outside")
         vectors = [*self.VECTORS, f"touch {outside}/x"]
@@ -777,9 +779,9 @@ class ReadShell(DecisionEnv):
         self.assertEqual((sb["enabled"], sb["allowBypass"], fs["readwritePaths"]),
                          (True, False, [os.path.join(s["run_dir"], "tmp")]))
         self.assertIn(repo, fs["readonlyPaths"])
-        # Local commands: rule-approved, the sandbox refuses the writes live; inline code (t7) asks
-        rule = [d["tool_call_id"] for d in s["auto_decisions"] if d["stage"] == "rule" and d["verdict"] == "approve"]
-        self.assertEqual(rule, [f"t{i}" for i in range(len(vectors)) if i != 7] + ["s1"])
+        # Listed commands: approved, the sandbox refuses the writes live; python3 (t7) has no entry, so it asks
+        listed = [d["tool_call_id"] for d in s["auto_decisions"] if d["stage"] == "list" and d["verdict"] == "approve"]
+        self.assertEqual(listed, [f"t{i}" for i in range(len(vectors)) if i != 7] + ["s1"])
         self.assertEqual(([a["tool_call_id"] for a in seen], [d["target"] for d in s["denied"]]),
                          (["t7"], [self.VECTORS[7]]))
 

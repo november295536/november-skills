@@ -137,9 +137,10 @@ class Stream:
             data["shellExecution"] = {"exitCode": exit_code}
         self.ev("tool.execution_complete", agent=agent, **data)
 
-    def decision(self, call, tool, target, stage, verdict, reason=None, judge=None, agent=None):
-        self.own("copilot_delegate.decision", tool=tool, target=target, stage=stage, verdict=verdict, reason=reason,
-                 judge=judge, agent_id=agent, tool_call_id=call)
+    def decision(self, call, tool, target, stage, verdict, reason=None, judge=None, agent=None, lst=None):
+        fields = {"list": lst} if stage == "list" else {}
+        self.own("copilot_delegate.decision", tool=tool, target=target, stage=stage, **fields, verdict=verdict,
+                 reason=reason, judge=judge, agent_id=agent, tool_call_id=call)
 
     def sample(self, stage, value, error=None):
         data = {"stage": stage, "value": value}
@@ -173,7 +174,7 @@ def normal(s):
     call = s.call_id()
     s.message(lorem(5, 1), tools=[(call, "bash", {"command": "git status"})])
     s.usage()
-    s.decision(call, "bash", "git status", "rule", "approve", "known read")
+    s.decision(call, "bash", "git status", "list", "approve", "matches the allow entry 'git status'", lst="allow")
     s.tool("bash", {"command": "git status"}, call=call)
     s.turn_end(turn)
     s.answer(lorem(12, 3) + " bash " + lorem(4, 7))
@@ -227,8 +228,8 @@ def denied(s):
     turn = s.turn_start()
     push, rm, view, cat, lsx, curl = (s.call_id() for _ in range(6))
     s.message(lorem(4), tools=[(push, "bash", {"command": "git push"})])
-    s.decision(push, "bash", "git push", "rule", "deny", "git push is a remote write; leave it to the caller")
-    s.tool("bash", {"command": "git push"}, call=push, denied="git push is a remote write; leave it to the caller")
+    s.decision(push, "bash", "git push", "list", "deny", "matches the deny entry 'git push'", lst="deny")
+    s.tool("bash", {"command": "git push"}, call=push, denied="matches the deny entry 'git push'")
     # The runtime denied this one itself: no decision of ours.
     s.tool("bash", {"command": "rm -rf build"}, call=rm, denied=lorem(4, 3))
     s.decision(view, "view", "/etc/hosts", "caller", "approve", "approved by the caller")
@@ -236,8 +237,8 @@ def denied(s):
     s.decision(cat, "bash", "cat .env", "timeout", "deny", "no approval from the caller within 600 s")
     s.tool("bash", {"command": "cat .env"}, call=cat, denied="no approval from the caller within 600 s")
     # An id-less request: decided on its own; its entry is never merged with the completion's.
-    s.decision(None, "bash", "ls -R", "rule", "deny", "undecided at read")
-    s.tool("bash", {"command": "ls -R"}, call=lsx, denied="undecided at read")
+    s.decision(None, "bash", "ls -R", "list", "deny", "matches the deny entry 'ls -R'", lst="deny")
+    s.tool("bash", {"command": "ls -R"}, call=lsx, denied="matches the deny entry 'ls -R'")
     s.decision(curl, "bash", "curl https://example.com", "judge", "approve", "judge approved",
                judge={"status": "completed", "recommendation": "approve", "rationale": lorem(5)})
     s.tool("bash", {"command": "curl https://example.com"}, call=curl, exit_code=0)

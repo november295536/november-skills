@@ -111,6 +111,12 @@ class Env(unittest.TestCase):
         stop_leftovers(self.tmp)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def set_lists(self, **lists):
+        """The user's `permissions` lists in this test's config."""
+        cfg = cd.read_config()
+        cfg["permissions"] = lists
+        cd.write_json_atomic(cd.config_path(), cfg)
+
     @staticmethod
     def du(path):
         """Bytes deleting the files under `path` frees: files with other hard links (a local git clone's objects)
@@ -199,7 +205,7 @@ class Env(unittest.TestCase):
         opts = cd.resolve_options(args)
         eng = cd.engine_setup.current()
         engine = {"eng": eng, "info": cd.engine_setup.require_engine(eng), "account": cd.expected_account(),
-                  "subagents": cd.subagents_setting()}
+                  "subagents": cd.subagents_setting(), "permissions": cd.permissions_setting()}
         if opts["tools"] == "read":
             engine["read_paths"] = cd.effective_read_paths()
         cd.prepare_run(opts, "Do the task.", run_id, run_dir, time.time(), engine)

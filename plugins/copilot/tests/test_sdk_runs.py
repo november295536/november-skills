@@ -352,7 +352,8 @@ class Decisions(SdkRunEnv):
     def tool(self, command, tcid, **extra):
         return {"tool": {"name": "bash", "args": {"command": command}, "id": tcid, **extra}}
 
-    def test_known_read_runs_and_an_unanswered_undecided_call_is_denied_with_feedback(self):
+    def test_a_listed_call_runs_and_an_unanswered_undecided_call_is_denied_with_feedback(self):
+        self.set_lists(allow=["git log"])
         repo = self.repo()
         self.save_scenario(judge=None, turn=[self.tool("git log --oneline", "t1"),
                                              self.tool("curl https://example.com", "t2"), {"message": "done"}])
@@ -371,7 +372,8 @@ class Decisions(SdkRunEnv):
         self.assertIn("t2", [d["tool_call_id"] for d in s["auto_decisions"] if d["verdict"] == "deny"])
         self.assertEqual([c["command"] for c in s["commands"]], ["git log --oneline", "curl https://example.com"])
 
-    def test_outward_actions_wait_for_the_caller_whatever_the_judge_says(self):
+    def test_ask_entries_wait_for_the_caller_whatever_the_judge_says(self):
+        self.set_lists(ask=["git push", "gh pr merge"])
         effect = os.path.join(self.tmp, "PUSHED")
         approve = {"status": "completed", "recommendation": "approve", "rationale": "fine"}
         self.save_scenario(turn=[self.tool("git push origin main", "t1", effect=effect, assessment=approve),
@@ -385,7 +387,8 @@ class Decisions(SdkRunEnv):
         self.assertEqual([d["target"] for d in s["denied"]], ["git push origin main", "gh pr merge 1"])
 
     def test_auto_approval_pair(self):
-        # G3/M2, AC-C6: the same calls give the same outcomes whether the runtime asks (b) or approves itself (a).
+        # The same calls give the same outcomes whether the runtime asks (b) or approves itself (a).
+        self.set_lists(deny=["git push"], allow=["git log", "touch"])
         repo = self.repo()
         calls = (("git log --oneline", "t1"), ("git push origin main", "t2"), ("curl https://example.com", "t3"),
                  ("touch x", "t4"))
@@ -414,7 +417,8 @@ class Decisions(SdkRunEnv):
         self.assertEqual(seen[0], ({"t1": "ran", "t2": "denied", "t3": "denied", "t4": "ran"}, ["t1", "t4"]))
 
     def test_a_sandbox_bypass_request_is_rejected(self):
-        # V13 through the pinned SDK: the flag survives to_dict into the policy, which rejects it.
+        # Through the pinned SDK: the flag survives to_dict into the policy, which rejects it.
+        self.set_lists(allow=["git log"])
         repo = self.repo()
         for flag in ("requestSandboxBypass", "requestSandboxPermissive"):
             if os.path.exists(self.runtime_record):

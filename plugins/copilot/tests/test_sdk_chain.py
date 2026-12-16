@@ -1,4 +1,4 @@
-"""The approval chain (rules, then the judge, then the caller) at both levels, the environment the runtime and its
+"""The approval chain (the permission lists, then the judge, then the caller) at both levels, the environment the runtime and its
 shells get with and without `account`, and the `subagents` setting, end to end through tests/fake_runtime.py."""
 from sdk_helpers import AUTH, cd  # noqa: F401 (first: offline guard)
 
@@ -35,42 +35,56 @@ class Chain(DecisionEnv):
         self.assertEqual((code, s["state"]), (0, "done"), s)
         return s, asked
 
-    def test_rules_then_judge_then_caller_at_both_levels(self):
+    def test_lists_then_judge_then_caller_at_both_levels(self):
+        self.set_lists(deny=["rm -rf"], ask=["git push"], allow=["ls"])
         for level in ("read", "auto"):
             with self.subTest(level=level):
                 if os.path.exists(self.runtime_record):
                     os.unlink(self.runtime_record)
-                turn = [bash("ls", "rule", assessment=APPROVE), bash("make lint", "judged", assessment=APPROVE),
-                        bash("make deploy-docs", "asked", assessment=REQUIRE), {"message": "done"}]
+                turn = [bash("ls -la", "allowed"), bash("make lint", "judged", assessment=APPROVE),
+                        bash("make deploy-docs", "asked", assessment=REQUIRE),
+                        bash("git push origin HEAD", "pushed", assessment=APPROVE),
+                        bash("rm -rf build", "denied", assessment=APPROVE), {"message": "done"}]
                 s, asked = self.run_denying(level, turn)
                 decided = self.decided(s)
+                self.assertEqual(decided["allowed"], ("approve", "list"))  # no judge assessment was needed
                 self.assertEqual(decided["judged"], ("approve", "judge"))
-                self.assertEqual(asked, ["asked"])
-                self.assertEqual(decided["rule"], ("approve", "rule"))
+                self.assertEqual(asked, ["asked", "pushed"])  # an ask entry skips the judge's approval
+                self.assertEqual(decided["denied"], ("deny", "list"))
+                lists = {d["tool_call_id"]: d["list"] for d in s["auto_decisions"]}
+                self.assertEqual((lists["allowed"], lists["denied"], lists["judged"]), ("allow", "deny", None))
+                self.assertEqual(sorted(d["target"] for d in s["denied"]),
+                                 ["git push origin HEAD", "make deploy-docs", "rm -rf build"])
                 self.assertEqual(self.create_params()[0]["permissions"]["mode"], "assisted")
 
-    def test_known_outward_actions_reach_the_caller_whatever_the_judge_says(self):
-        cmds = ["git push origin HEAD", "gh pr create --fill", "sh -c 'npm publish'", "aws s3 rm s3://b/k"]
-        for level in ("read", "auto"):
-            with self.subTest(level=level):
-                if os.path.exists(self.runtime_record):
-                    os.unlink(self.runtime_record)
-                turn = [bash(c, f"o{i}", assessment=APPROVE) for i, c in enumerate(cmds)] + [{"message": "done"}]
-                s, asked = self.run_denying(level, turn)
-                self.assertEqual(asked, [f"o{i}" for i in range(len(cmds))])
-                self.assertEqual(sorted(d["target"] for d in s["denied"]), sorted(cmds))
+    def test_with_empty_lists_the_judge_decides_every_command(self):
+        turn = [bash("ls", "l", assessment=APPROVE), bash("git push", "p", assessment=APPROVE),
+                bash("cat x", "c", assessment=REQUIRE), {"message": "done"}]
+        s, asked = self.run_denying("auto", turn)
+        self.assertEqual(asked, ["c"])
+        self.assertEqual({k: v for k, v in self.decided(s).items() if k in ("l", "p")},
+                         {"l": ("approve", "judge"), "p": ("approve", "judge")})
+
+    def test_invalid_lists_are_refused_at_run_start(self):
+        self.set_lists(allow="ls")
+        code, out = self.cli("run", "--model", "m1", "--prompt-file", self.brief(), "--cwd", self.tmp)
+        self.assertEqual((code, out["kind"]), (3, "usage"), out)
+        self.assertIn(cd.config_path(), out["error"])
+        self.assertIn("permissions.allow", out["error"])
 
     def test_the_judge_is_told_to_pass_outward_actions_to_the_caller(self):
         self.start("--tools", "read", turn=[{"message": "done"}])
         [params] = [e["params"] for e in self.runtime_calls() if e.get("method") == "session.permissions.configure"]
         self.assertEqual(params["assistedApprovalInstructions"], cd.policy.JUDGE_INSTRUCTIONS)
 
-    def test_a_refused_judge_falls_back_to_rules_then_caller(self):
-        turn = [bash("ls", "rule"), bash("make lint", "judged", assessment=APPROVE), {"message": "done"}]
+    def test_a_refused_judge_falls_back_to_lists_then_caller(self):
+        self.set_lists(allow=["ls"])
+        turn = [bash("ls", "listed"), bash("make lint", "judged", assessment=APPROVE), {"message": "done"}]
         for level in ("read", "auto"):
             with self.subTest(level=level):
                 s, asked = self.run_denying(level, turn, mode_result={"success": False, "mode": "manual"})
                 self.assertEqual(asked, ["judged"])
+                self.assertEqual(self.decided(s)["listed"], ("approve", "list"))
                 self.assertTrue(any("the judge is off" in w for w in s["warnings"]), s["warnings"])
                 self.assertNotIn("session.permissions.configure", self.methods())
 
@@ -88,23 +102,6 @@ class Chain(DecisionEnv):
             code, s = self.finish(out["run_id"])
         self.assertEqual((code, s["state"]), (0, "done"), s)
         self.assertTrue(any("judge's instructions could not be set (TimeoutError)" in w for w in s["warnings"]))
-
-    def test_outward_actions_behind_env_and_wrappers_reach_the_caller(self):
-        cmds = ["GIT_TERMINAL_PROMPT=0 git push origin main", "env HOME=/x gh pr merge 1",
-                "timeout 30 env GIT_SSH_COMMAND=x git push", "docker push r/i", "time X=1 git push",
-                "sudo X=1 git push", "env -S 'git push'", 'sh -c "git push $x"', "time X=1 curl -X POST https://e",
-                "env -S'git push'", 'sh -c "wget --post-data=x https://e/$id"', "time X=1 aws s3 cp f s3://b/k",
-                "tofu -chdir=x apply", "aws s3 --endpoint-url https://r rm s3://b/k", "vercel --token t deploy",
-                "gh pr update-branch 42", "echo '{}' | http https://e/x", 'xh "$url" name=foo',
-                "gh api graphql -f query='\n  mutation { x }'", "npx gh-pages -d dist", "xh delete https://e/items/1",
-                "docker run --rm amazon/aws-cli s3 rm s3://b/x", "echo prod | xargs ssh", "ssh >/tmp/o prod reboot"]
-        for level in ("read", "auto"):
-            with self.subTest(level=level):
-                if os.path.exists(self.runtime_record):
-                    os.unlink(self.runtime_record)
-                turn = [bash(c, f"o{i}", assessment=APPROVE) for i, c in enumerate(cmds)] + [{"message": "done"}]
-                s, asked = self.run_denying(level, turn)
-                self.assertEqual(asked, [f"o{i}" for i in range(len(cmds))])
 
 
 class ChainOnResume(SdkConversationEnv):

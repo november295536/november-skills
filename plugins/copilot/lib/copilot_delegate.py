@@ -913,7 +913,8 @@ def sdk_engine_for_run():
     except engine_setup.SetupNeeded as e:
         emit(e.args[0])
         return EXIT_INTERNAL
-    return {"eng": eng, "info": info, "account": expected_account(), "subagents": subagents_setting()}
+    return {"eng": eng, "info": info, "account": expected_account(), "subagents": subagents_setting(),
+            "permissions": permissions_setting()}
 
 
 def start_run(opts, brief, sdk, resume=None, held=None):
@@ -1077,7 +1078,8 @@ def prepare_run(opts, brief, run_id, run_dir, created, sdk, resume=None):
             "engine_dir": sdk["eng"]["dir"], "options": opts, "prompt": prompt, "add_dirs": add_dirs,
             "env_names": sorted(env), "home": home, "copilot_cwd": cwd, "snapshot_root": snapshot_root,
             "isolate_source": isolate_source, "sdk_version": pin["sdk"], "cli_version": pin["cli"],
-            "account": sdk["account"], "subagents": sdk["subagents"], "runtime": runtime,
+            "account": sdk["account"], "subagents": sdk["subagents"], "permissions": sdk["permissions"],
+            "runtime": runtime,
             "pin": {k: pin[k] for k in ("sdk", "cli", "protocol")},
             "policy_roots": [*add_dirs, tmpdir, state_path, *([snapshot_root] if isolate_source else [])],
             "sandbox": sandbox, "sandbox_read_paths": read_paths, "sandbox_git_grants": grants,
@@ -1980,6 +1982,14 @@ def subagents_setting():
     return value
 
 
+def permissions_setting():
+    """The `permissions` setting: the user's deny, ask and allow lists (all empty by default)."""
+    try:
+        return policy.check_permissions(read_config().get("permissions"))
+    except ValueError as e:
+        raise UsageError(f"{config_path()}: {e}") from None
+
+
 def plugin_version():
     meta = read_json(os.path.join(engine_setup.PLUGIN, ".claude-plugin", "plugin.json"), {}) or {}
     return meta.get("version")
@@ -2050,6 +2060,11 @@ def cmd_doctor(args):
     out["sdk"], out["cli"] = versions or ({"pinned": None, "installed": None}, {"pinned": None, "path": None})
     account = expected_account()
     out["account"] = {"expected": account, "in_use": None}
+    try:
+        out["permissions"] = permissions_setting()
+    except UsageError as e:
+        out["permissions"] = None
+        problems.append(str(e))
     # Without an account the runtime inherits them and authenticates with one.
     out["env"] = {"refused_present": [v for v in TOKEN_VARS if v in os.environ] if account else []}
     try:
@@ -2269,7 +2284,8 @@ def sdk_request(run_dir, meta):
             "events": os.path.join(run_dir, "events.jsonl"), "progress": os.path.join(run_dir, "progress.json"),
             "run_dir": run_dir,
             "session_id": meta["session_uuid"], "level": o["tools"], "model": o["model"], "effort": o["effort"],
-            "subagents": meta.get("subagents", True), "add_dirs": meta["add_dirs"],
+            "subagents": meta.get("subagents", True), "permissions": meta.get("permissions"),
+            "add_dirs": meta["add_dirs"],
             "disabled_servers": BUILTIN_MCP_SERVERS,
             "sandbox": meta["sandbox"], "roots": meta["policy_roots"], "deadline": meta["created"] + o["timeout"],
             "prompt": meta["prompt"], "gate_timeout": sdk_call_timeout(), "resume": bool(meta.get("resumed")),

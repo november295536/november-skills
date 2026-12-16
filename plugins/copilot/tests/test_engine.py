@@ -968,6 +968,15 @@ class Config(Env):
         out = self.doctor()
         self.assertTrue(any("does not exist" in w for w in out["warnings"]), out)
 
+    def test_permissions_are_shown_and_checked(self):
+        self.assertEqual(self.doctor()["permissions"], {"deny": [], "ask": [], "allow": []})
+        self.set_lists(ask=["git push"], allow=["npm run test:*"])
+        self.assertEqual(self.doctor()["permissions"], {"deny": [], "ask": ["git push"], "allow": ["npm run test:*"]})
+        self.set_lists(allow=[""])
+        out = self.doctor()
+        self.assertIsNone(out["permissions"])
+        self.assertTrue(any(p.startswith(f"{cd.config_path()}: `permissions.allow`") for p in out["problems"]), out)
+
     def test_invalid_config(self):
         with open(cd.config_path(), "w") as f:
             f.write("{")
