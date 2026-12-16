@@ -237,6 +237,19 @@ class RuntimeEnv(SdkEnv):
                 self.assertTrue(env["TMPDIR"].startswith(os.path.join(self.state, "sdk-calls") + os.sep))
                 self.assertFalse(os.path.exists(env["TMPDIR"]), "the call's directory is removed afterwards")
 
+    def test_path_keeps_root_entries_at_auto_only(self):
+        repo, extra = os.path.join(self.tmp, "repo"), os.path.join(self.tmp, "extra")
+        for d in (os.path.join(repo, ".venv", "bin"), os.path.join(extra, "bin")):
+            os.makedirs(d)
+        in_roots = [os.path.join(repo, ".venv", "bin"), os.path.join(extra, "bin")]
+        for level, kept in (("auto", in_roots), ("read", [])):
+            with self.subTest(level=level):
+                os.environ["PATH"] = os.pathsep.join(["/usr/bin", "rel/bin", *in_roots, "/bin"])
+                run_dir = self.prepare_here("--tools", level, "--add-dir", extra, cwd=repo)
+                with open(os.path.join(run_dir, cd.RUNTIME_ENV)) as f:
+                    path = json.load(f)["PATH"].split(os.pathsep)
+                self.assertEqual(path, [os.path.join(cd.engine_setup.PLUGIN, "bin"), "/usr/bin", *kept, "/bin"])
+
     def test_without_an_account_the_tokens_are_inherited(self):
         cd.write_json_atomic(cd.config_path(), {})
         env = self.models_env()
@@ -257,6 +270,11 @@ class BuildRuntimeEnv(Env):
                                               os.path.join(self.tmp, "repo-other")])
         env = cd.build_runtime_env(os.path.join(self.tmp, "home"), tmp, roots=[root])
         self.assertEqual(env["PATH"].split(os.pathsep), [os.path.join(cd.engine_setup.PLUGIN, "bin"), "/usr/bin",
+                                                         "/bin", os.path.join(self.tmp, "repo-other")])
+        # at auto no roots are passed: the scratch directory still goes, the repo's entries stay
+        env = cd.build_runtime_env(os.path.join(self.tmp, "home"), tmp)
+        self.assertEqual(env["PATH"].split(os.pathsep), [os.path.join(cd.engine_setup.PLUGIN, "bin"), "/usr/bin",
+                                                         os.path.join(root, "bin"), root, os.path.join(link, "bin"),
                                                          "/bin", os.path.join(self.tmp, "repo-other")])
 
     def test_the_callers_values_never_replace_the_runs(self):

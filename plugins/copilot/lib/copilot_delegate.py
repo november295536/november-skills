@@ -230,8 +230,8 @@ def inside(path, roots):
 
 
 def runtime_path(roots):
-    """The plugin's bin/ first, then the caller's PATH without relative entries and entries inside `roots` (the
-    read roots and the run's tmp), where the model could place a binary."""
+    """The plugin's bin/ first, then the caller's PATH without relative entries and entries inside `roots`, where
+    the model could place a binary: the run's tmp always, the read roots at `read` only."""
     real_roots = [os.path.realpath(r) for r in roots]
     keep = [e for e in os.environ.get("PATH", "").split(os.pathsep)
             if e and os.path.isabs(e) and not inside(os.path.realpath(e), real_roots)]
@@ -1064,7 +1064,9 @@ def prepare_run(opts, brief, run_id, run_dir, created, sdk, resume=None):
             readonly=[state_path, gitconfig, os.path.join(engine_setup.PLUGIN, "bin"), *([shell] if shell else []),
                       *read_paths, *grants],
             readwrite=[tmpdir])
-    env = build_runtime_env(home, tmpdir, run_id, roots, git=gitconfig, account=sdk["account"], shell=shell)
+    # at auto the project's own tools (.venv/bin, node_modules/.bin) stay on PATH
+    env = build_runtime_env(home, tmpdir, run_id, roots if level == "read" else (), git=gitconfig,
+                            account=sdk["account"], shell=shell)
     env_file = os.path.join(run_dir, RUNTIME_ENV)
     fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
