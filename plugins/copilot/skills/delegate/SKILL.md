@@ -1,19 +1,19 @@
 ---
 name: delegate
-description: Hand a task to a GitHub Copilot model (GPT, Gemini, Grok, Claude) for a second opinion, a multi-vendor review or delegated implementation. The copilot:delegate agent runs it and returns a report; you can send it follow-ups.
+description: Hand a task to a GitHub Copilot model (GPT, Gemini, Grok, Claude) for a second opinion, a multi-vendor review or delegated implementation. The copilot:copilot-wrapper agent runs it and returns a report; you can send it follow-ups.
 ---
 
 # delegate — run a task on a Copilot model
 
-Use this skill to hand a task to the `copilot:delegate` agent from your session. The `copilot:subagent-wrapper`
-skill is the full command reference; the agent loads it itself, so load it only to run `copilot-delegate` directly.
+Use this skill to hand a task to the `copilot:copilot-wrapper` agent from your session. To run `copilot-delegate`
+directly instead, read the "Using copilot-delegate" part of `${CLAUDE_PLUGIN_ROOT}/agents/copilot-wrapper.md`.
 
 The agent does the whole run and returns a short report; you never see the run itself, so put everything it needs
 in the prompt.
 
 ```
 Agent({
-  subagent_type: "copilot:delegate",
+  subagent_type: "copilot:copilot-wrapper",
   description: "Copilot review",
   prompt: "<the task>. cwd: /repo. Level: read. Outward actions: none."
 })
@@ -51,9 +51,8 @@ reverses it. Several patches from follow-ups apply in the order given.
 
 ## Follow-ups
 
-Continue the same agent with `SendMessage({to: <agent id>, message: "..."})`; "apply the patch" makes it run
-`apply_cmd`. Use the agent id the spawn returned; don't spawn it with
-`name:`.
+Continue the same agent with `SendMessage({to: <agent id or name>, message: "..."})`; "apply the patch" makes it
+run `apply_cmd`.
 
 ## Permissions
 

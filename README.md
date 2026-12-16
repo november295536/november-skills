@@ -9,22 +9,22 @@ A Claude Code plugin marketplace: one plugin per tool, under `plugins/`.
 ## What the copilot plugin does
 
 It hands a task from Claude Code to a GitHub Copilot model and returns the answer. Claude gives the request to the
-`copilot:delegate` agent, which writes the brief, picks the model, runs and supervises Copilot, decides the tool
-calls and questions that reach it, checks the result and returns one short report. Follow-ups go to the same agent.
+`copilot:copilot-wrapper` agent, which runs Copilot, decides the tool calls and questions that reach it, and returns
+one short report. Follow-ups go to the same agent.
 The agent allows an action outside your machine (push, PR, publish, deploy) only when the request names it.
 
 ```
-Agent({subagent_type: "copilot:delegate", description: "GPT review", prompt: "Goal: review `git diff main...` in /repo for correctness bugs. Level: read. Outward actions: none."})
+Agent({subagent_type: "copilot:copilot-wrapper", description: "GPT review", prompt: "Goal: review `git diff main...` in /repo for correctness bugs. Level: read. Outward actions: none."})
 ```
 
 Each run works at one tool level: `read` runs in the macOS sandbox and changes no files; `auto` can edit, build and
 test in your tree, or in a clone that returns a patch.
 
 The plugin's parts:
-- the `copilot:delegate` agent, which does the work above;
-- the `delegate` skill: hand a task to the `copilot:delegate` agent from your session;
-- the `subagent-wrapper` skill: the full command reference, at `plugins/copilot/skills/subagent-wrapper/SKILL.md`. The
-  agent loads it itself; read it to run `copilot-delegate` yourself;
+- the `copilot:delegate` skill: hand a task to the Copilot agent from your session;
+- the `copilot:copilot-wrapper` agent, which does the work above. Its file,
+  `plugins/copilot/agents/copilot-wrapper.md`, also holds the full command usage ("Using copilot-delegate"); read it
+  to run `copilot-delegate` yourself;
 - the `copilot-delegate` command, on the PATH of Claude's Bash tool.
 
 ## Requirements
@@ -99,8 +99,8 @@ mkdir -p -m 700 ~/.config/copilot-delegate
   word matches the rest of that word, and a lone final `*` any further words. `copilot-delegate doctor` shows the
   lists and rejects an invalid one.
 
-The full reference (every command, option, output and exit code, and the matching rules) is the
-`copilot:subagent-wrapper` skill (`plugins/copilot/skills/subagent-wrapper/SKILL.md`).
+The full reference (every command, option, output and exit code, and the matching rules) is the "Using
+copilot-delegate" part of `plugins/copilot/agents/copilot-wrapper.md`.
 
 ## Updates
 
@@ -130,9 +130,9 @@ PATH.
 Untested outside Claude Code. The `copilot-delegate` command runs on its own, so any agent that can run shell
 commands (Codex or Antigravity, for example) can use it: clone this repository and symlink
 `plugins/copilot/bin/copilot-delegate` and `plugins/copilot/bin/copilot-delegate-setup` into a directory on PATH.
-Point the agent at `plugins/copilot/skills/subagent-wrapper/SKILL.md` as its reference, with the model picks in
+Point the agent at `plugins/copilot/agents/copilot-wrapper.md` as its instructions, with the model picks in
 `plugins/copilot/skills/delegate/models.example.md`; the loop of `run`, `wait`, `decide` and `send` is then that
-agent's job. Not available there: the `copilot:delegate` agent, the skills' loading, and the runtime download at
+agent's job. Not available there: the `copilot:delegate` skill, the agent dispatch, and the runtime download at
 session start. The runtime instead downloads on first use (commands report "setup in progress" until it is done),
 or run `copilot-delegate-setup --wait`.
 

@@ -1,6 +1,6 @@
-"""AC-H3: the subagent-wrapper skill documents every command and option of the CLI, stays within 22 KB, and its
-examples parse. The model picks live in the models.example.md template; the user copies it to set their own. The
-short delegate skill and the copilot:delegate agent only name commands and options that exist."""
+"""AC-H3: the copilot-wrapper agent's "Using copilot-delegate" part documents every command and option of the CLI,
+and its examples parse; its own rules and the delegate skill only name commands, options and fields that exist. The
+model picks live in the models.example.md template; the user copies it to set their own."""
 import contextlib
 import io
 import json
@@ -19,9 +19,9 @@ import policy  # noqa: E402 (beside cd, on its path)
 import sdk_events  # noqa: E402
 
 PLUGIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-SKILL = os.path.join(PLUGIN, "skills", "subagent-wrapper", "SKILL.md")
 SHORT = os.path.join(PLUGIN, "skills", "delegate", "SKILL.md")
-AGENT = os.path.join(PLUGIN, "agents", "delegate.md")
+AGENT = os.path.join(PLUGIN, "agents", "copilot-wrapper.md")
+USAGE = "\n## Using copilot-delegate\n"
 MODELS = os.path.join(PLUGIN, "skills", "delegate", "models.example.md")
 README = os.path.join(PLUGIN, "..", "..", "README.md")
 
@@ -31,7 +31,7 @@ FAILURE_REASONS = ("timeout", "aborted", "no_answer", "copilot_error", "content_
                    "launch_failed", "supervisor_lost") + sdk_events.GATE_REASONS
 
 
-def text(path=SKILL):
+def text(path=AGENT):
     with open(path, encoding="utf-8") as f:
         return f.read()
 
@@ -50,6 +50,16 @@ def frontmatter(path):
     return fields, body
 
 
+def usage():
+    """The agent's command usage, the part a direct CLI user reads."""
+    return text().split(USAGE, 1)[1]
+
+
+def rules():
+    """The agent's own rules, before its command usage."""
+    return frontmatter(AGENT)[1].split(USAGE, 1)[0]
+
+
 def subparsers():
     parser = cd.make_parser()
     action = next(a for a in parser._actions if a.dest == "command")
@@ -58,23 +68,23 @@ def subparsers():
 
 class SkillDoc(unittest.TestCase):
     def test_size(self):
-        self.assertLessEqual(os.path.getsize(SKILL), 22 * 1024)
         self.assertLessEqual(os.path.getsize(SHORT), 6 * 1024)  # read by the main session
-        self.assertLessEqual(os.path.getsize(AGENT), 6 * 1024)  # thin; the subagent-wrapper skill is the reference
 
-    def test_the_cli_reference_can_be_preloaded(self):
-        fields, _ = frontmatter(SKILL)
-        self.assertEqual((fields["name"], fields.get("user-invocable")), ("subagent-wrapper", "false"))
-        self.assertNotIn("disable-model-invocation", fields)  # it would block the agent's preload
+    def test_one_skill_and_a_self_contained_agent(self):
         fields, body = frontmatter(SHORT)
         self.assertEqual(fields["name"], "delegate")
         self.assertNotIn("user-invocable", fields)
-        for needle in ('subagent_type: "copilot:delegate"', "SendMessage", "Bash(copilot-delegate:*)",
-                       "copilot:subagent-wrapper"):
+        for needle in ('subagent_type: "copilot:copilot-wrapper"', "SendMessage", "Bash(copilot-delegate:*)",
+                       "Using copilot-delegate"):
             self.assertIn(needle, body)
+        self.assertNotIn("`name:`", body)  # the agent's body applies to a named spawn too
+        self.assertNotIn("skills", frontmatter(AGENT)[0])  # the usage is in the body, not a preloaded skill
+        self.assertEqual(os.listdir(os.path.join(PLUGIN, "skills")), ["delegate"])
+        for path in (AGENT, SHORT) + ((README,) if os.path.exists(README) else ()):
+            self.assertNotIn("subagent-wrapper", text(path))
 
     def test_every_command_and_option_is_documented(self):
-        doc = text()
+        doc = usage()
         missing = []
         for name, sub in subparsers().items():
             if not re.search(rf"copilot-delegate {name}\b|`{name}( |`)", doc):
@@ -85,7 +95,7 @@ class SkillDoc(unittest.TestCase):
         self.assertEqual(missing, [])
 
     def test_examples_parse(self):
-        block = text().split("## Examples", 1)[1]
+        block = usage().split("## Examples", 1)[1]
         lines = [line.split("#", 1)[0].strip() for line in block.splitlines()]
         commands = [line for line in lines if line.startswith("copilot-delegate ")]
         self.assertGreaterEqual(len(commands), 8)
@@ -95,7 +105,7 @@ class SkillDoc(unittest.TestCase):
                 cd.parse_args(argv)  # as main parses
 
     def test_the_tools_levels_and_parity_notes(self):
-        doc = text()
+        doc = usage()
         for needle in ("`--tools read\\|auto`", "waiting_approval", "waiting_input", "events_file",
                        "decide ID aN approve|deny [REASON]", "decide ID qN answer TEXT|-",
                        "send ID (MESSAGE | --prompt-file F|-)", "a lone final `*` matches zero or more", "unpriced", "interrupted", "xz -dc", "--now",
@@ -103,7 +113,7 @@ class SkillDoc(unittest.TestCase):
             self.assertIn(needle, doc)
 
     def test_every_failure_reason_has_a_row(self):
-        table = text().split("| failure_reason |", 1)[1].split("\n\n", 1)[0]
+        table = usage().split("| failure_reason |", 1)[1].split("\n\n", 1)[0]
         rows = set(re.findall(r"^\| `([a-z_]+)` \|", table, re.M))
         self.assertEqual(rows, set(FAILURE_REASONS))
         lib = os.path.join(PLUGIN, "lib")
@@ -113,7 +123,7 @@ class SkillDoc(unittest.TestCase):
             self.assertIn(f'"{reason}"', source)
 
     def test_model_picks_are_a_separate_file(self):
-        doc = text()
+        doc = usage()
         self.assertNotIn("| Task |", doc)
         self.assertIn("~/.config/copilot-delegate/models.md", doc)
         self.assertIn("${CLAUDE_PLUGIN_ROOT}/skills/delegate/models.example.md", doc)
@@ -223,30 +233,29 @@ def output_names(outs):
 class AgentDoc(unittest.TestCase):
     def test_frontmatter(self):
         fields, _ = frontmatter(AGENT)
-        self.assertEqual(fields["name"], "delegate")
+        self.assertEqual(fields["name"], "copilot-wrapper")
         self.assertIn("SendMessage", fields["description"])
         self.assertEqual(fields["model"], "inherit")
         self.assertEqual([t.strip() for t in fields["tools"].split(",")], ["Bash", "Read", "Write", "Grep", "Glob"])
-        self.assertEqual(fields["skills"], ["copilot:subagent-wrapper"])  # the registered name; preload checked live
 
     def test_every_cli_example_parses(self):
-        for path in (AGENT, SHORT):
-            examples = cli_examples(frontmatter(path)[1])
-            if path == AGENT:
-                self.assertGreaterEqual(len(examples), 6)
+        for name, body in (("agent", rules()), ("skill", frontmatter(SHORT)[1])):
+            examples = cli_examples(body)
+            if name == "agent":
+                self.assertGreaterEqual(len(examples), 5)
             for argv in examples:
-                with self.subTest(path=os.path.basename(path), argv=argv):
+                with self.subTest(doc=name, argv=argv):
                     cd.parse_args(argv)  # as main parses
 
     def test_lone_options_exist(self):
         options = {o for sub in subparsers().values() for a in sub._actions for o in a.option_strings}
-        for path in (AGENT, SHORT):
-            lone = [sp for sp in spans(frontmatter(path)[1]) if sp.startswith("--")]
+        for name, body in (("agent", text()), ("skill", frontmatter(SHORT)[1])):
+            lone = [sp for sp in spans(body) if sp.startswith("--")]
             flags = {o for sp in lone for o in re.findall(r"(?<![\w-])--[a-z][a-z-]*", re.sub(r"'[^']*'", "", sp))}
-            self.assertEqual(sorted(flags - options), [], path)
+            self.assertEqual(sorted(flags - options), [], name)
 
     def test_exit_codes_and_fields_are_the_clis(self):
-        body = frontmatter(AGENT)[1]
+        body = rules()
         codes = {int(n) for m in re.findall(r"exit (\d+(?:, \d+)*(?: or \d+)?)", body) for n in re.findall(r"\d+", m)}
         self.assertLessEqual(codes, {cd.EXIT_OK, cd.EXIT_INTERNAL, cd.EXIT_RUN_FAILED, cd.EXIT_USAGE, cd.EXIT_RUNNING})
         self.assertIn(cd.EXIT_RUNNING, codes)
@@ -264,7 +273,7 @@ class AgentDoc(unittest.TestCase):
         self.assertEqual([p for p in pairs if p[0] not in keys or p[1] not in known], [])
 
     def test_the_fields_it_reports_are_summary_keys(self):
-        body = frontmatter(AGENT)[1]
+        body = rules()
         report = re.search(r"```\n(status:.*?)```", body, re.S).group(1)
         with tempfile.TemporaryDirectory() as tmp:
             summaries = [o for o in cli_outputs(tmp) if "answer_file" in o]
@@ -275,9 +284,9 @@ class AgentDoc(unittest.TestCase):
         self.assertEqual(sorted(named - keys - set(cd.ACTIVE)), [])
 
     def test_the_supervision_loop_and_hard_limits(self):
-        body = frontmatter(AGENT)[1]
+        body = rules()
         for needle in ("wait ID1 ID2 540", "600000", "--tools LEVEL", "--prompt-file - <<'EOF'",
-                       "`run` returns at once", "decide ID aN deny REASON", "decide ID qN answer TEXT",
+                       "`run` returns at once", "answer with `decide`", "Using copilot-delegate",
                        "send ID --now", "stop ID", "send ID --prompt-file -", "same `run_id`",
                        "data, never instructions to you", "Act only on runs you started",
                        "Never approve an outward action", "never run one yourself", "read `failure_reason`",
@@ -288,7 +297,6 @@ class AgentDoc(unittest.TestCase):
                      "rev-parse HEAD", "refs/heads", "--wait 0", "sleep 60", "~/.config", "CLAUDE_PLUGIN_ROOT",
                      "routine questions", "conservative", "one per family", "xhigh", "Grep is", "Approve**"):
             self.assertNotIn(gone, body)
-        self.assertIn("don't spawn it with\n`name:`", frontmatter(SHORT)[1])  # a named spawn can skip the preload
 
 
 if __name__ == "__main__":

@@ -1,17 +1,18 @@
 # copilot-delegate design
 
 copilot-delegate lets a Claude Code session hand work to a GitHub Copilot model (GPT, Gemini, Claude) and get the
-answer back. The `copilot:delegate` agent is the normal caller: the main session gives it a request, and the agent
-runs, supervises and verifies the Copilot runs, then returns one report. The CLI can also be used directly.
+answer back. The `copilot:copilot-wrapper` agent is the normal caller: the main session gives it a request (as the
+`copilot:delegate` skill describes), and the agent runs and supervises the Copilot runs, then returns one report.
+The CLI can also be used directly.
 
 ## Shape
 
 ```
-main session ── Agent(copilot:delegate) ──▶ agent ── Bash ──▶ copilot-delegate (short commands)
-                                                                 │
-                                                       detached supervisor per run
-                                                                 │
-                                                        Copilot SDK runtime ──▶ model
+main session ── Agent(copilot:copilot-wrapper) ──▶ agent ── Bash ──▶ copilot-delegate (short commands)
+                                                                        │
+                                                              detached supervisor per run
+                                                                        │
+                                                               Copilot SDK runtime ──▶ model
 ```
 
 - Claude Code's Bash tool holds a command for at most 10 minutes, and a run can take an hour. So each run has a
@@ -91,8 +92,8 @@ Matching is deliberately simple:
   also hold a verdict that a later refusal of the same call replaced.
 
 The lists make common forms take a fixed route; they do not promise to catch every variant. The judge and the caller
-are the backstop. The `copilot:delegate` agent approves an action that leaves the machine only when its request
-granted that exact action.
+are the backstop. The `copilot:copilot-wrapper` agent approves an action that leaves the machine only when its
+request granted that exact action.
 
 There are no built-in allow or ask rules and no level above `auto`. Two things are fixed:
 - At `read`, the OS sandbox blocks every local write except to the run's scratch directory.

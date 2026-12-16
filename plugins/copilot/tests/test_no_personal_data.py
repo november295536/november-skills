@@ -96,8 +96,7 @@ class NoPersonalData(unittest.TestCase):
         self.assertEqual(bad, [])
 
     def test_docs_cite_no_local_paths(self):
-        docs = [("skills", "subagent-wrapper", "SKILL.md"), ("skills", "delegate", "SKILL.md"),
-                ("agents", "delegate.md")]
+        docs = [("skills", "delegate", "SKILL.md"), ("agents", "copilot-wrapper.md")]
         for doc in docs:
             with open(os.path.join(PLUGIN, *doc)) as f:
                 text = f.read()

@@ -49,10 +49,10 @@ Opus). Pushing and tagging wait for the owner.
   everything.
 
 ### 4. Agent and docs
-- Rewrite `agents/delegate.md` for the new surface: no deny lists, no outward-action execution by the agent (it
-  approves or denies them), and Read of answer and diff files.
-- Rewrite the `subagent-wrapper` reference skill, the `delegate` skill and the README for the new surface.
-  test_skill_doc stays strict: every command and option must appear in the `subagent-wrapper` skill.
+- Rewrite the agent (now `agents/copilot-wrapper.md`) for the new surface: no deny lists, no outward-action
+  execution by the agent (it approves or denies them), and Read of answer and diff files.
+- Rewrite the agent's command usage, the `delegate` skill and the README for the new surface. test_skill_doc stays
+  strict: every command and option must appear in the agent's "Using copilot-delegate" part.
 - Put `design.md` and this plan in `docs/` at the repo root.
 
 ### 5. Clean the repo
