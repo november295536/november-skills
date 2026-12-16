@@ -20,13 +20,21 @@ Agent({subagent_type: "copilot:delegate", description: "GPT review", prompt: "Go
 Each run works at one tool level: `read` runs in the macOS sandbox and changes no files; `auto` can edit, build and
 test in your tree, or in a clone that returns a patch.
 
+The plugin's parts:
+- the `copilot:delegate` agent, which does the work above;
+- the `delegate` skill: hand a task to the `copilot:delegate` agent from your session;
+- the `delegate-cli` skill: the full command reference. The agent loads it itself; load it only to run
+  `copilot-delegate` directly;
+- the `copilot-delegate` command, on the PATH of Claude's Bash tool.
+
 ## Requirements
 
 - macOS.
 - Python 3.11–3.15 on PATH (`python3.15` … `python3.11` or `python3`).
-- GitHub Copilot CLI (`copilot`), logged in once with `copilot login`.
+- The GitHub Copilot CLI (`copilot`), only to sign in once with `copilot login`. copilot-delegate reuses that login.
 
-The engine installs itself on first use into `~/.cache/copilot-delegate/engine/`.
+copilot-delegate downloads its own Copilot runtime on first use, into `~/.cache/copilot-delegate/engine/`; you
+don't install or update it.
 
 ## Install
 
@@ -81,7 +89,7 @@ mkdir -p -m 700 ~/.config/copilot-delegate
   lists and rejects an invalid one.
 
 The full reference (every command, option, output and exit code, and the matching rules) is the
-`copilot:delegate-cli` skill (`plugins/copilot/skills/delegate-cli/SKILL.md`), which Claude loads itself.
+`copilot:delegate-cli` skill (`plugins/copilot/skills/delegate-cli/SKILL.md`).
 
 ## Updates
 
@@ -92,11 +100,11 @@ start.
 
 ## Troubleshooting
 
-- **`doctor` exits 1**: its `problems` list says what is wrong (the engine, the login, the account, the sandbox);
+- **`doctor` exits 1**: its `problems` list says what is wrong (the Copilot runtime, the login, the account, the sandbox);
   fix that and run it again. An invalid `config.json` exits 3 and names the problem.
 - **`account_mismatch`**: Copilot is logged in as another account. Run `copilot login` with the account in
   `config.json`, or change `account`.
-- **Setup in progress**: the engine is still installing on first use. `copilot-delegate-setup --wait` waits for it;
+- **Setup in progress**: the Copilot runtime is still downloading on first use. `copilot-delegate-setup --wait` waits for it;
   then repeat the command.
 - **A run waits for a decision**: `copilot-delegate status ID` shows the approval or question;
   `copilot-delegate decide` answers it. Left alone, an approval is denied and a question is left to Copilot after

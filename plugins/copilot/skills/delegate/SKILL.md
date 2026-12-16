@@ -5,9 +5,11 @@ description: Hand a task to a GitHub Copilot model (GPT, Gemini, Grok, Claude) f
 
 # delegate — run a task on a Copilot model
 
-Hand the task to the **`copilot:delegate` agent**. It writes the brief, picks the model, runs and supervises Copilot,
-decides the tool calls and questions, checks the result and returns a short report; none of the run reaches your
-context.
+Use this skill to hand a task to the `copilot:delegate` agent from your session. The `copilot:delegate-cli` skill is
+the full command reference; the agent loads it itself, so load it only to run `copilot-delegate` directly.
+
+The agent writes the brief, picks the model, runs and supervises Copilot, decides the tool calls and questions,
+checks the result and returns a short report; none of the run reaches your context.
 
 ```
 Agent({
@@ -54,14 +56,9 @@ opinion before acting on it.
 
 Continue the same agent with `SendMessage({to: <agent id>, message: "..."})`: "dig deeper on #3", "also check X",
 "apply the patch". Use the agent id the spawn returned; don't spawn it with
-`name:` (a named spawn can skip the agent's preloaded CLI reference).
+`name:`.
 
 ## Permissions
 
 In the default permission mode, allow `Bash(copilot-delegate:*)` so the agent's calls do not prompt you. Commands
 that must always reach the agent go in the `ask` list of `~/.config/copilot-delegate/config.json` (README).
-
-## Direct use
-
-To run `copilot-delegate` yourself, load the `copilot:delegate-cli` skill: every command, option, output and exit
-code, and the models reference.

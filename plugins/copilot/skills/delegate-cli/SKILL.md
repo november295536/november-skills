@@ -1,6 +1,6 @@
 ---
 name: delegate-cli
-description: Reference for the copilot-delegate CLI (commands, options, outputs, exit codes, permissions, decisions, the end report, models). Load it to run copilot-delegate directly instead of through the copilot:delegate agent, which preloads it.
+description: Reference for the copilot-delegate CLI (commands, options, outputs, exit codes, permissions, decisions, the end report, models). The copilot:delegate agent loads it itself; load it only to run copilot-delegate directly.
 user-invocable: false
 ---
 
@@ -10,8 +10,9 @@ user-invocable: false
 You choose the model, the tool level and the limits per run, decide the calls and questions it passes to you, and
 check the result. For several opinions, start several runs.
 
-**Requirements:** macOS; Python 3.11–3.15. The engine installs itself in the background on first use;
-`copilot-delegate doctor` checks it and shows the Copilot account in use.
+**Requirements:** macOS; Python 3.11–3.15; a `copilot login` (the GitHub Copilot CLI is needed only for that).
+copilot-delegate downloads its own Copilot runtime in the background on first use; `copilot-delegate doctor` checks
+it and shows the Copilot account in use.
 
 ## Commands
 
@@ -27,7 +28,7 @@ copilot-delegate send ID (MESSAGE | --prompt-file F|-) [--now] [--request-id R]
 copilot-delegate stop ID                      # stops Copilot and everything it started
 copilot-delegate models [--refresh]           # the models the account can use
 copilot-delegate gc [--older-than DAYS] [--purge-after DAYS|never]
-copilot-delegate doctor                       # engine, account, sandbox, permission lists
+copilot-delegate doctor                       # runtime, account, sandbox, permission lists
 ```
 
 A run keeps going after the command that started it: `run` → other work → `wait`. When it ends, the processes
@@ -43,7 +44,7 @@ object. Errors are JSON with `error` and `kind` (`usage`, `internal`, `setup`, `
 | `decide` | `{run_id, approval_id, verdict, state}` or `{run_id, question_id, answered, state}` | 0; 3 refused (already decided, expired, unknown id, wrong kind); 1 no reply |
 | `send` | `run_id`, `request_id`, `delivery` (`queued`, `interrupted` or `new turn`), `state` | 0; 3 usage or invalid config; 1 see below |
 | `stop` | `{run_id, state}` | 0 stopped; 124 still stopping; 3 usage or invalid config |
-| `models` | `{models, cached_at, source, cached}` | 0; 1 setup; 2 engine error |
+| `models` | `{models, cached_at, source, cached}` | 0; 1 setup; 2 runtime error |
 | `gc` | `{removed, pruned, warnings, freed_bytes}` | 0; 3 usage or invalid config |
 | `doctor` | the setup, the account and the lists | 0 ok; 1 a problem; 3 invalid config |
 
@@ -53,7 +54,7 @@ An unknown model or an unsupported effort does not fail `run`: the run ends `fai
 `send` exits 1 when:
 - the run did not reply in time: repeat the same `send` with `--request-id` and the printed `request_id`, so the
   message is delivered at most once (the only case for `--request-id`);
-- the engine setup is in progress or failed (`kind: setup`);
+- the Copilot runtime is still downloading, or its setup failed (`kind: setup`);
 - a `--now` interrupt was refused: check `status ID` before trying again;
 - the previous turn is still finishing: wait a few seconds, then send again.
 
