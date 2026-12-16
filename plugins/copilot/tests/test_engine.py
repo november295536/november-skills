@@ -973,9 +973,9 @@ class Config(Env):
         self.set_lists(ask=["git push"], allow=["npm run test:*"])
         self.assertEqual(self.doctor()["permissions"], {"deny": [], "ask": ["git push"], "allow": ["npm run test:*"]})
         self.set_lists(allow=[""])
-        out = self.doctor()
-        self.assertIsNone(out["permissions"])
-        self.assertTrue(any(p.startswith(f"{cd.config_path()}: `permissions.allow`") for p in out["problems"]), out)
+        code, out = self.cli("doctor")
+        self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), out)
+        self.assertTrue(out["error"].startswith(f"{cd.config_path()}: `permissions.allow`"), out)
 
     def test_invalid_permissions_fail_before_engine_setup(self):
         # no engine is installed here: a check after setup would answer "setup needed" instead
@@ -988,7 +988,12 @@ class Config(Env):
                     code, out = self.cli(*argv)
                     self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), (argv, out))
                     self.assertTrue(out["error"].startswith(f"{cd.config_path()}: `permissions"), out)
-                self.assertTrue(any("`permissions" in p for p in self.doctor()["problems"]))
+                # doctor too, before reading the manifest or checking the engine
+                with mock.patch.object(cd, "plugin_version", side_effect=AssertionError("manifest read")), \
+                        mock.patch.object(cd, "doctor_engine", side_effect=AssertionError("engine checked")):
+                    code, out = self.cli("doctor")
+                self.assertEqual((code, out["kind"]), (cd.EXIT_USAGE, "usage"), out)
+                self.assertTrue(out["error"].startswith(f"{cd.config_path()}: `permissions"), out)
 
     def test_invalid_config(self):
         with open(cd.config_path(), "w") as f:

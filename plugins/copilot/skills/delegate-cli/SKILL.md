@@ -75,11 +75,12 @@ Copilot cannot drive its own run (`copilot-delegate approve` etc. are refused at
 Every call goes through one chain at both levels:
 1. **Your permission lists**, `permissions` in `~/.config/copilot-delegate/config.json`, all empty by default:
    `{"permissions": {"deny": [], "ask": ["git push", "gh pr merge"], "allow": ["npm run test:*"]}}`. `deny` refuses,
-   `ask` comes to you without the judge, `allow` runs at once. They match shell commands: a line is split on `&&`,
-   `||`, `;`, `|`, `&` and newlines, and an entry, itself one command, matches the leading words of a command (a
-   trailing `*` matches the rest of that word). Deny wins over ask, ask over allow; `allow` runs a line only when
-   every command in it matches and it has no `$(…)`. Variables, `sh -c`, `eval` and scripts are not looked into, so
-   the lists catch common forms, not every variant. `doctor` shows them; an invalid list fails `run` with exit 3.
+   `ask` comes to you (the runtime may still assess it; that assessment is ignored), `allow` runs at once. They match
+   shell commands: a line is split on `&&`, `||`, `;`, `|`, `&` and newlines, and an entry, itself one command,
+   matches the leading words of a command (a trailing `*` matches the rest of that word). Deny wins over ask, ask
+   over allow; `allow` runs a line only when every command in it matches and it has no `$(…)`. Variables, `sh -c`,
+   `eval` and scripts are not looked into, so the lists catch common forms, not every variant. `doctor` shows them;
+   an invalid list fails `run`, `resume` and `doctor` with exit 3.
 2. **Copilot's judge** decides everything the lists do not match, every tool included. It is told to send anything
    that acts outside the machine, and anything it is unsure of, to you.
 3. **You** decide what the judge passes on (`waiting_approval`).

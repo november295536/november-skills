@@ -81,6 +81,8 @@ Matching is deliberately simple:
 - A call the lists do not decide always reaches the judge: the hook asks for every such call, so no tool is left to
   the runtime's own defaults. An `ask` match still lets the runtime run its assessment; the caller decides and the
   assessment is ignored.
+- summary.json keeps one decision per call, its final verdict; a refusal is final. The event log is append-only and can
+  also hold a verdict that a later refusal of the same call replaced.
 
 The lists make common forms take a fixed route; they do not promise to catch every variant. The judge and the caller
 are the backstop. The `copilot:delegate` agent approves an action that leaves the machine only when its request

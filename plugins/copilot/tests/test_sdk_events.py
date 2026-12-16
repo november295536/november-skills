@@ -300,6 +300,9 @@ class SummaryRows(unittest.TestCase):
         a = se.analyse_sdk([rec("c1", "list", "approve"), rec("c2", "judge", "approve"), rec("c1", "fixed", "deny")])
         self.assertEqual([(d["tool_call_id"], d["stage"], d["verdict"]) for d in a["auto_decisions"]],
                          [("c2", "judge", "approve"), ("c1", "fixed", "deny")])
+        # a refusal is final: a later approval of the same call does not replace it
+        a = se.analyse_sdk([rec("c1", "fixed", "deny"), rec("c1", "caller", "approve")])
+        self.assertEqual([(d["stage"], d["verdict"]) for d in a["auto_decisions"]], [("fixed", "deny")])
 
     def test_subagent_idle_abort_and_error_do_not_change_the_run(self):
         evs = events("runtime_crash")

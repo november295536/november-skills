@@ -73,7 +73,7 @@ def check_permissions(value):
                 raise ValueError(f"`permissions.{name}` entry {e!r} does not split into shell words") from None
             # lines are split before matching, so an entry spanning two commands could never match
             split = split_line(e)
-            if "\\\n" in e or split is None or split[0] != [words]:
+            if "\n" in e or split is None or split[0] != [words]:
                 raise ValueError(f"`permissions.{name}` entry {e!r} must be one command, with no &&, ||, ;, |, & "
                                  "or line break")
         out[name] = list(entries)
@@ -510,7 +510,7 @@ class Questions:
         return q
 
 
-REUSE_CLASSES = ("shell", "read-path", "write-path")
+REUSE_CLASSES = ("shell", "read-path", "write-path", "url")
 
 
 # --- the level's tool options (plan §1 Policy mapping) ---
@@ -667,6 +667,8 @@ class Policy:
                 return "read-path", self._real_paths(_paths_of(args)), tool
             if tool in WRITE_TOOLS:
                 return "write-path", self._real_paths(_write_paths(tool, args)), tool
+            if tool == "web_fetch":  # the typed url request that follows reuses the verdict
+                return "url", _get(args, "url") or "", tool
             return f"tool:{tool}", json.dumps(args, sort_keys=True, default=str), tool
         if kind == "write":
             names = [_get(request, "file_name", "fileName")]
@@ -827,9 +829,10 @@ class Policy:
                "verdict": "deny" if d.verdict == "deny" else "approve", "reason": d.reason, "judge": d.judge,
                "agent_id": agent_id}
         with self.lock:
-            # one record per call, its final verdict: a later refusal (a sandbox bypass) replaces an approval
+            # one record per call, its final verdict: a later refusal (a sandbox bypass) replaces an approval, and
+            # a refusal is final
             prev = self.recorded.get(tool_call_id) if tool_call_id else None
-            if prev is not None and prev["verdict"] == rec["verdict"]:
+            if prev is not None and (prev["verdict"] == "deny" or prev["verdict"] == rec["verdict"]):
                 return
             if prev is not None:
                 self.decisions.remove(prev)
@@ -928,7 +931,20 @@ def _target_text(tool, args):
     return json.dumps(args, sort_keys=True, default=str)
 
 
+DETAIL_CAP = 4096  # characters of one string the caller is shown
+
+
+def _capped(x):
+    if isinstance(x, str):
+        return x if len(x) <= DETAIL_CAP else x[:DETAIL_CAP] + f"… [truncated: {len(x)} characters]"
+    if isinstance(x, dict):
+        return {k: _capped(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_capped(v) for v in x]
+    return x
+
+
 def _detail(request):
     diff = _get(request, "diff")
-    return {"intention": _get(request, "intention"), "diff": diff[:4096] if isinstance(diff, str) else None,
-            "url": _get(request, "url"), "tool_args": _get(request, "tool_args", "toolArgs")}
+    return {"intention": _get(request, "intention"), "diff": diff[:DETAIL_CAP] if isinstance(diff, str) else None,
+            "url": _get(request, "url"), "tool_args": _capped(_get(request, "tool_args", "toolArgs"))}

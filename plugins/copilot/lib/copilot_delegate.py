@@ -229,12 +229,31 @@ def inside(path, roots):
     return any(path == r or path.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
 
 
+def case_insensitive(path):
+    """Whether the volume of the existing directory `path` ignores case (macOS by default): its case alias is it."""
+    alias = path.swapcase()
+    try:
+        return alias != path and os.path.samefile(path, alias)
+    except OSError:
+        return False
+
+
+def _path_key(path, fold):
+    path = os.path.normcase(path)
+    return path.casefold() if fold else path
+
+
 def runtime_path(roots):
     """The plugin's bin/ first, then the caller's PATH without relative entries and entries inside `roots`, where
-    the model could place a binary: the run's tmp always, the read roots at `read` only."""
-    real_roots = [os.path.realpath(r) for r in roots]
+    the model could place a binary: the run's tmp always, the read roots at `read` only. A case alias of a root on a
+    case-insensitive volume is that root."""
+    real_roots = [(os.path.realpath(r), case_insensitive(os.path.realpath(r))) for r in roots]
+
+    def in_a_root(e):
+        real = os.path.realpath(e)
+        return any(inside(_path_key(real, fold), [_path_key(r, fold)]) for r, fold in real_roots)
     keep = [e for e in os.environ.get("PATH", "").split(os.pathsep)
-            if e and os.path.isabs(e) and not inside(os.path.realpath(e), real_roots)]
+            if e and os.path.isabs(e) and not in_a_root(e)]
     return os.pathsep.join([os.path.join(engine_setup.PLUGIN, "bin"), *keep])
 
 
@@ -2058,14 +2077,10 @@ def doctor_engine(problems):
 
 
 def cmd_doctor(args):
+    permissions = permissions_setting()  # a bad config fails before any other diagnostics, as in run
     problems, warnings = [], []
     out = {"ok": False, "python": {"executable": sys.executable, "version": platform.python_version()},
-           "plugin_version": plugin_version()}
-    try:  # before the engine check, which may start its setup
-        out["permissions"] = permissions_setting()
-    except UsageError as e:
-        out["permissions"] = None
-        problems.append(str(e))
+           "plugin_version": plugin_version(), "permissions": permissions}
     eng, versions, current_eng, usable = doctor_engine(problems)
     out["engine"] = eng
     out["sdk"], out["cli"] = versions or ({"pinned": None, "installed": None}, {"pinned": None, "path": None})

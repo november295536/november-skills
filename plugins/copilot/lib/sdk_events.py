@@ -236,12 +236,13 @@ def analyse_sdk(events, removed_tools=()):
         elif t == DECISION:
             entry = {k: d.get(k) for k in ("tool_call_id", "tool", "target", "stage", "list", "verdict", "reason",
                                            "judge")}
-            # one entry per call: a later record of the same call is its final verdict
+            # one entry per call: a later record of the same call is its final verdict, but a refusal is final
             same = [x for x in a["auto_decisions"] if entry["tool_call_id"] and x["tool_call_id"] ==
                     entry["tool_call_id"]]
-            for x in same:
-                a["auto_decisions"].remove(x)
-            a["auto_decisions"].append(entry)
+            if not any(x["verdict"] == "deny" for x in same):
+                for x in same:
+                    a["auto_decisions"].remove(x)
+                a["auto_decisions"].append(entry)
             if d.get("verdict") == "deny":
                 _deny(a["denied"], denied_ids, d.get("tool_call_id"), d.get("tool"), d.get("target"), d.get("reason"),
                       True)

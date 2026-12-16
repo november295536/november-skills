@@ -177,7 +177,8 @@ class Validation(unittest.TestCase):
                             ({"deny": ["rm -rf /;"]}, "must be one command"), ({"deny": ["a | b"]}, "one command"),
                             ({"deny": ["a & b"]}, "one command"), ({"deny": ["sleep 1 &"]}, "one command"),
                             ({"deny": ["a || b"]}, "one command"), ({"deny": ["a\nb"]}, "one command"),
-                            ({"allow": ["git \\\nstatus"]}, "one command")):
+                            ({"allow": ["git \\\nstatus"]}, "one command"),
+                            ({"allow": ["git status\n"]}, "one command"), ({"allow": ["\ngit status"]}, "one command")):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError) as e:
                     P.check_permissions(value)
@@ -719,6 +720,25 @@ class DecisionLog(unittest.TestCase):
         self.assertEqual(asyncio.run(run())["kind"], "reject")
         self.assertEqual((p.decisions[-1]["stage"], p.decisions[-1]["list"]), ("caller", "ask"))
 
+    def test_a_refusal_is_final_for_its_call(self):
+        # two requests of one call: the shell waits for the caller while a write is refused at read
+        recs = []
+        p = pol("read", approval_timeout=30, on_decision=recs.append)
+
+        async def run():
+            shell = asyncio.create_task(p.on_permission({"kind": "shell", "full_command_text": "python3 s.py",
+                                                         "tool_call_id": "t1"}))
+            while not p.approvals.pending():
+                await asyncio.sleep(0.01)
+            write = await p.on_permission({"kind": "write", "file_name": "out.txt", "tool_call_id": "t1"})
+            p.approvals.resolve("a1", "approve")
+            return write, await shell
+        write, shell = asyncio.run(run())
+        self.assertEqual((write["kind"], shell["kind"]), ("reject", "approve-once"))
+        self.assertEqual([(r["stage"], r["verdict"]) for r in p.decisions], [("fixed", "deny")])
+        self.assertEqual([(r["stage"], r["verdict"]) for r in recs], [("fixed", "deny")])
+        self.assertEqual(len(p.denied), 1)
+
     def test_one_record_per_call(self):
         recs = []
         p = pol("read", permissions=LISTS, on_decision=recs.append)
@@ -730,6 +750,35 @@ class DecisionLog(unittest.TestCase):
         self.assertIsNone(hook(p, "bash", {"command": "git status"}, toolCallId="t2"))
         perm(p, {"kind": "read", "path": "a.txt", "tool_call_id": "t2"}, JUDGE_OK)
         self.assertEqual([(r["tool_call_id"], r["stage"]) for r in p.decisions], [("t1", "fixed"), ("t2", "list")])
+
+
+class WebFetchReuse(unittest.TestCase):
+    def test_the_typed_url_request_reuses_the_hooks_verdict(self):
+        holder = []
+        p = pol("read", approval_timeout=30,
+                on_approval=lambda k, a: k == "add" and holder[0].approvals.resolve(a.id, "approve"))
+        holder.append(p)
+        args = {"url": "https://example.com"}
+        self.assertEqual(verdict_of(hook(p, "web_fetch", args, toolCallId="t1")), "ask")
+        self.assertEqual(perm(p, {"kind": "hook", "tool_name": "web_fetch", "tool_args": args, "tool_call_id": "t1"}),
+                         "approve-once")
+        self.assertEqual(perm(p, {"kind": "url", "url": "https://example.com", "tool_call_id": "t1"}), "approve-once")
+        self.assertEqual(list(p.approvals.items), ["a1"])  # no second prompt
+        self.assertEqual(perm(p, {"kind": "url", "url": "https://other.example", "tool_call_id": "t1"}),
+                         "approve-once")  # another url is asked afresh
+        self.assertEqual(list(p.approvals.items), ["a1", "a2"])
+
+
+class CallerDetail(unittest.TestCase):
+    def test_long_tool_arguments_are_capped(self):
+        text = "x" * 20000
+        d = P._detail({"kind": "hook", "tool_name": "create", "tool_args": {"path": "n.py", "file_text": text,
+                                                                            "list": [text]}})
+        shown = d["tool_args"]
+        self.assertEqual(shown["path"], "n.py")
+        self.assertEqual(shown["file_text"], "x" * P.DETAIL_CAP + "… [truncated: 20000 characters]")
+        self.assertEqual(shown["list"], [shown["file_text"]])
+        self.assertEqual(P._detail({"tool_args": "*** Begin Patch"})["tool_args"], "*** Begin Patch")
 
 
 class LevelTools(unittest.TestCase):

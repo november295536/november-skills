@@ -295,6 +295,21 @@ class BuildRuntimeEnv(Env):
                                                          os.path.join(root, "bin"), root, os.path.join(link, "bin"),
                                                          "/bin", os.path.join(self.tmp, "repo-other")])
 
+    def test_path_drops_case_aliases_of_a_root_on_a_case_insensitive_volume(self):
+        root = os.path.join(self.tmp, "repo")
+        os.makedirs(os.path.join(root, "bin"))
+        if not cd.case_insensitive(os.path.realpath(root)):
+            self.skipTest("this volume is case-sensitive")
+        alias = os.path.join(self.tmp, "REPO", "Bin")
+        os.environ["PATH"] = os.pathsep.join(["/usr/bin", alias, os.path.join(self.tmp.upper(), "repo", "bin")])
+        env = cd.build_runtime_env(os.path.join(self.tmp, "home"), os.path.join(self.tmp, "run-tmp"), roots=[root])
+        self.assertEqual(env["PATH"].split(os.pathsep), [os.path.join(cd.engine_setup.PLUGIN, "bin"), "/usr/bin"])
+        # an entry that only starts with the root's name is still kept
+        os.makedirs(os.path.join(self.tmp, "repo-other"))
+        os.environ["PATH"] = os.path.join(self.tmp, "REPO-other")
+        env = cd.build_runtime_env(os.path.join(self.tmp, "home"), os.path.join(self.tmp, "run-tmp"), roots=[root])
+        self.assertEqual(env["PATH"].split(os.pathsep)[1:], [os.path.join(self.tmp, "REPO-other")])
+
     def test_the_callers_values_never_replace_the_runs(self):
         os.environ.update(COPILOT_HOME="/elsewhere", PAGER="less", COPILOT_BASH_PATH="/bin/zsh", AWS_PROFILE="p",
                           NODE_DISABLE_COMPILE_CACHE="0", COPILOT_DELEGATE_RUN="forged", GH_TOKEN="dummy")
