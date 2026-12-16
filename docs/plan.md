@@ -51,8 +51,8 @@ Opus). Pushing and tagging wait for the owner.
 ### 4. Agent and docs
 - Rewrite `agents/delegate.md` for the new surface: no deny lists, no outward-action execution by the agent (it
   approves or denies them), and Read of answer and diff files.
-- Rewrite the `delegate-cli` reference, the `delegate` skill and the README for the new surface. test_skill_doc stays
-  strict: every command and option must appear in `delegate-cli`.
+- Rewrite the `copilot-delegate` reference skill, the `delegate` skill and the README for the new surface.
+  test_skill_doc stays strict: every command and option must appear in the `copilot-delegate` skill.
 - Put `design.md` and this plan in `docs/` at the repo root.
 
 ### 5. Clean the repo

@@ -5,8 +5,8 @@ description: Hand a task to a GitHub Copilot model (GPT, Gemini, Grok, Claude) f
 
 # delegate — run a task on a Copilot model
 
-Use this skill to hand a task to the `copilot:delegate` agent from your session. The `copilot:delegate-cli` skill is
-the full command reference; the agent loads it itself, so load it only to run `copilot-delegate` directly.
+Use this skill to hand a task to the `copilot:delegate` agent from your session. The `copilot:copilot-delegate`
+skill is the full command reference; the agent loads it itself, so load it only to run `copilot-delegate` directly.
 
 The agent does the whole run and returns a short report; you never see the run itself, so put everything it needs
 in the prompt.
