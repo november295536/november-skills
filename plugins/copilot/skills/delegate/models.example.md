@@ -34,3 +34,5 @@ evaluation yet). GPT-6.2 code-review picks rest on the previous generation's Mac
 Review timings (2026-10-01 to 2026-12-01): `gpt-6.2-astra` median ~5 min, p90 ~8 min; `claude-opus-5.5` median ~9
 min, p90 ~25 min; `gemini-4-neon --effort high` ~7–9 min; `gemini-4-carbon` median ~14 min, p90 ~28 min. Wait 30
 minutes before stopping a Neon run and 45–60 for Carbon.
+
+Effort: `xhigh` suits reviews and long outputs; `max` can return an empty answer (seen with `claude-opus-5.5`).

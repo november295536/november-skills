@@ -5,8 +5,7 @@ description: Hand a task to a GitHub Copilot model (GPT, Gemini, Grok, Claude) f
 
 # delegate — run a task on a Copilot model
 
-Use this skill to hand a task to the `copilot:copilot-wrapper` agent from your session. To run `copilot-delegate`
-directly instead, read the "Using copilot-delegate" part of `${CLAUDE_PLUGIN_ROOT}/agents/copilot-wrapper.md`.
+Use this skill to hand a task to the `copilot:copilot-wrapper` agent from your session.
 
 The agent does the whole run and returns a short report; you never see the run itself, so put everything it needs
 in the prompt.
@@ -23,7 +22,9 @@ Agent({
 
 - **cwd**: where it works (default: the current directory).
 - **Level**: `read` (sandboxed, changes no files) or `auto` (can edit, build and test). Without one, the agent picks.
-- **Models**: without them, the agent picks from the user's models.md.
+- **Models**: without them, the agent picks from the user's models.md, else the plugin's template.
+- **Where**, only if you care (with `auto`): in place in your tree (the report gives `undo_cmd`) or in a clone (the
+  report gives a patch). Otherwise the agent decides.
 - **Outward actions**: each action outside this machine that the task covers (push, PR or comment, publish, deploy,
   cloud changes, messages to others), with its target. Everything else is denied, and the report lists each denial.
 
@@ -44,6 +45,8 @@ notes: <assumptions, what is missing for partial or failed>
 - `failed` because of the setup (the account, the Copilot runtime, `config.json`, the sandbox): tell the user and
   point them to the README's Troubleshooting section. Don't spawn the agent again.
 - `partial`: the report says what is missing; send a follow-up to the same agent to finish it.
+- `denied:` holds an outward action the task needs: ask the user; with their consent, send a follow-up that names
+  the action and its target.
 
 An implementation in your tree gives `undo_cmd`; one in a clone returns a patch (`diff_file`, `apply_cmd`). To apply
 it, send the agent "apply the patch", or run `apply_cmd` yourself. `undo_cmd`, or `apply_cmd` with `apply -R`,
@@ -52,7 +55,8 @@ reverses it. Several patches from follow-ups apply in the order given.
 ## Follow-ups
 
 Continue the same agent with `SendMessage({to: <agent id or name>, message: "..."})`; "apply the patch" makes it
-run `apply_cmd`.
+run `apply_cmd`. To reopen a run from the report's `runs:` ids, send it to the same agent, or dispatch a new
+`copilot:copilot-wrapper` and ask it to continue run ID; both work.
 
 ## Permissions
 

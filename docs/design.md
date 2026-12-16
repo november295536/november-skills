@@ -150,6 +150,8 @@ summary.json's decisions.
   `events.jsonl` while the turn runs and `events.jsonl.xz` after it ends.
 - `gc` prunes a conversation's turns together. A pruned run keeps its summary, answer, messages, diff, brief, the
   model's files under `home/session-state/<uuid>/` and the compressed events; only one `gc` runs at a time.
+- `$COPILOT_DELEGATE_STATE` moves the state directory; `$COPILOT_DELEGATE_PURGE_AFTER` sets the default of `gc
+  --purge-after`.
 - Settings and model picks: `~/.config/copilot-delegate/` (`config.json`, `models.md`).
 - Repo: the plugin is `plugins/copilot/` (installed by users). Design and plans live in `docs/` at the repo root,
   which is not installed.

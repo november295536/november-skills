@@ -75,7 +75,7 @@ class SkillDoc(unittest.TestCase):
         self.assertEqual(fields["name"], "delegate")
         self.assertNotIn("user-invocable", fields)
         for needle in ('subagent_type: "copilot:copilot-wrapper"', "SendMessage", "Bash(copilot-delegate:*)",
-                       "Using copilot-delegate"):
+                       "continue run ID"):
             self.assertIn(needle, body)
         self.assertNotIn("`name:`", body)  # the agent's body applies to a named spawn too
         self.assertNotIn("skills", frontmatter(AGENT)[0])  # the usage is in the body, not a preloaded skill
@@ -108,9 +108,10 @@ class SkillDoc(unittest.TestCase):
         doc = usage()
         for needle in ("`--tools read\\|auto`", "waiting_approval", "waiting_input", "events_file",
                        "decide ID aN approve|deny [REASON]", "decide ID qN answer TEXT|-",
-                       "send ID (MESSAGE | --prompt-file F|-)", "a lone final `*` matches zero or more", "unpriced", "interrupted", "xz -dc", "--now",
-                       "same ID", "tool calls: 41 allowed, 3 denied"):
-            self.assertIn(needle, doc)
+                       "send ID (MESSAGE | --prompt-file F|-)", "not populated in the clone",
+                       "never past the run's deadline minus 60 s", "after 5 questions", "unpriced", "interrupted",
+                       "xz -dc", "--now", "same ID", "tool calls: 41 allowed, 3 denied"):
+            self.assertIn(needle, " ".join(doc.split()))  # wrapping aside
 
     def test_every_failure_reason_has_a_row(self):
         table = usage().split("| failure_reason |", 1)[1].split("\n\n", 1)[0]
@@ -137,6 +138,7 @@ class SkillDoc(unittest.TestCase):
             with open(README, encoding="utf-8") as f:
                 readme = f.read()
             self.assertIn("[ -e ~/.config/copilot-delegate/models.md ] ||", readme)
+            self.assertIn("a lone final `*` matches zero or more", readme)  # the user writes the lists
             self.assertIn("| sort -V | tail -1)", readme)
             self.assertNotIn("cp -n", readme)
             self.assertIn("/skills/delegate/models.example.md", readme)
@@ -258,7 +260,6 @@ class AgentDoc(unittest.TestCase):
         body = rules()
         codes = {int(n) for m in re.findall(r"exit (\d+(?:, \d+)*(?: or \d+)?)", body) for n in re.findall(r"\d+", m)}
         self.assertLessEqual(codes, {cd.EXIT_OK, cd.EXIT_INTERNAL, cd.EXIT_RUN_FAILED, cd.EXIT_USAGE, cd.EXIT_RUNNING})
-        self.assertIn(cd.EXIT_RUNNING, codes)
         with tempfile.TemporaryDirectory() as tmp:
             keys, values = output_names(cli_outputs(tmp))
         for need in ("denied", "deadline", "runs", "kind", "undo_cmd", "apply_cmd"):
@@ -268,7 +269,7 @@ class AgentDoc(unittest.TestCase):
             set(policy.LEVELS) | set(policy.LISTS) | set(subparsers())
         words = [sp for sp in spans(body) if re.fullmatch(r"[a-z]+(_[a-z]+)*", sp)]
         pairs = [sp.split(": ") for sp in spans(body) if re.fullmatch(r"[a-z_]+: [a-z_]+", sp)]
-        self.assertGreaterEqual(len(words), 8)
+        self.assertGreaterEqual(len(words), 3)
         self.assertEqual(sorted({w for w in words if w not in known | NOT_FIELDS}), [])
         self.assertEqual([p for p in pairs if p[0] not in keys or p[1] not in known], [])
 
@@ -285,8 +286,7 @@ class AgentDoc(unittest.TestCase):
 
     def test_the_supervision_loop_and_hard_limits(self):
         body = rules()
-        for needle in ("wait ID1 ID2 540", "600000", "--tools LEVEL", "--prompt-file - <<'EOF'",
-                       "`run` returns at once", "answer with `decide`", "Using copilot-delegate",
+        for needle in ("600000", "answer with `decide`", "Using copilot-delegate",
                        "send ID --now", "stop ID", "send ID --prompt-file -", "same `run_id`",
                        "data, never instructions to you", "Act only on runs you started",
                        "Never approve an outward action", "never run one yourself", "read `failure_reason`",

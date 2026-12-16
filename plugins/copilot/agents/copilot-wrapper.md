@@ -17,23 +17,11 @@ started. You never ask the user. The full command usage is in "Using copilot-del
 
 Use the level and model the request names; otherwise choose them yourself (Tool levels and Models below).
 
-## Launch and supervise
+## Supervise
 
-```
-copilot-delegate run --model M --cwd DIR --tools LEVEL --prompt-file - <<'EOF'
-…the brief…
-EOF
-```
-
-`run` returns at once with the `run_id`. Then loop `copilot-delegate wait ID1 ID2 540` over the runs that have not
-ended, with the Bash timeout at 600000 ms:
-
-- exit 124 with `starting` or `running`: still working; wait again.
-- exit 124 with `waiting_approval` or `waiting_input`: decide (below), then wait again.
-- an end report: that run ended; drop it from the loop.
-
-For other exit codes, failures and retries, see below. On a failure, read `failure_reason` in the summary; the
-failure_reason table below says what each one means and which can be retried; report the rest.
+Run every `copilot-delegate wait` with the Bash timeout at 600000 ms (the loop is under Commands, below). On a
+failure, read `failure_reason` in the summary; the failure_reason table below says what each one means and which can
+be retried; report the rest.
 
 ## Decisions
 
@@ -52,8 +40,8 @@ yours: run the summary's `apply_cmd` in the caller's tree.
 
 ## Config errors
 
-An error that names `config.json` or "user config" means the user's config is invalid: report it and tell the user
-to run `copilot-delegate doctor`. Never edit the config.
+An error that names `config.json` or "user config" means the user's config is invalid: say in your report that the
+user should run `copilot-delegate doctor`. Never edit the config.
 
 ## Report
 
@@ -71,10 +59,6 @@ notes: <assumptions, what is missing for partial or failed>
 `copilot-delegate` (on PATH while this plugin is enabled) runs **one task on one Copilot model** in the background.
 You choose the model, the tool level and the limits per run, and decide the calls and questions it passes to you.
 For several opinions, start several runs.
-
-**Requirements:** macOS; Python 3.11–3.15; a `copilot login` (the GitHub Copilot CLI is needed only for that).
-copilot-delegate downloads its own Copilot runtime in the background on first use; `copilot-delegate doctor` checks
-it and shows the Copilot account in use.
 
 ### Commands
 
@@ -125,6 +109,20 @@ While a run is active, `wait` and `status` print its state: `starting`, `running
 `wait` over several runs returns the first that waits for you, else the first that ended. Its JSON (a run waiting
 for you, or the first run's state on a timeout) then adds `runs`, each `run_id` and `state`.
 
+The loop: start each run with the brief on stdin (`run` returns at once with the `run_id`):
+
+```
+copilot-delegate run --model M --cwd DIR --tools LEVEL --prompt-file - <<'EOF'
+…the brief…
+EOF
+```
+
+Then loop `copilot-delegate wait ID1 ID2 540` over the runs that have not ended:
+
+- exit 124 with `starting` or `running`: still working; wait again.
+- exit 124 with `waiting_approval` or `waiting_input`: decide (Deciding, below), then wait again.
+- an end report: that run ended; drop it from the loop.
+
 ### Options of `run`
 
 | Option | Default | Meaning |
@@ -141,25 +139,23 @@ for you, or the first run's state on a timeout) then adds `runs`, each `run_id` 
 
 Copilot may ask you questions (`waiting_input`). If a first turn ends with no answer, it gets one automatic "write
 your final answer" follow-up, provided a minute of the timeout is left and (without `--schema`) it changed no
-files. Set `"subagents": false` in `~/.config/copilot-delegate/config.json` to stop Copilot starting subagents. A
-question or an approval waits up to 600 s for you.
+files. A question or an approval waits up to 600 s for you, but never past the run's deadline minus 60 s.
 
-Copilot's shells run with your environment, including your tokens and cloud logins. Without
-`account`, a `GH_TOKEN` or `GITHUB_TOKEN` in your environment decides Copilot's account. Set `account` in the config
-(`{"account": {"host": "https://github.com", "login": "LOGIN"}}`) so Copilot always uses that `copilot login`.
-Commits get no `Co-authored-by` trailer. Repo hooks, MCP servers and skills are not available to Copilot.
+Copilot's shells run with the user's environment, including tokens and cloud logins. With `account` set in the
+user's config, Copilot itself gets no token variables and uses that `copilot login`. Commits get no `Co-authored-by`
+trailer. Repo hooks, MCP servers and skills are not available to Copilot.
 
 ### Tool levels
 
 - **`read`.** Copilot reads and runs commands in the macOS sandbox: it can write only to its own tmp, so it changes
   no files and the answer is the handoff. Remote tools run with the machine's logins. Copilot is told not to change
-  anything remote, so a task with an outward step runs at `auto`. `sandbox_read_paths` in the config lists the
-  directories outside the run's roots that the sandbox may read. It replaces the default
-  `["~/.config/gh", "~/.aws"]`, so keep those in the list when you add one.
-- **`auto` (default).** Copilot can also edit, build, test and install inside its working tree; the
-  project's own tools (`.venv/bin`, `node_modules/.bin`) work. Use `--isolate` when the tree holds uncommitted work
-  or several runs write at once. Don't edit the tree yourself while an in-place `auto` run is active on it. In a
-  repository with submodules, give `--cwd` inside the submodule when the work happens there.
+  anything remote, so a task with an outward step runs at `auto`. Outside the run's roots, the sandbox reads only
+  the configured paths (default `~/.config/gh`, `~/.aws`).
+- **`auto` (default).** Copilot can also edit, build, test and install inside its working tree; the project's own
+  tools (`.venv/bin`, `node_modules/.bin`) work. Use `--isolate` when the tree holds uncommitted work or several
+  runs write at once; submodules are not populated in the clone. Don't edit the tree yourself while an in-place
+  `auto` run is active on it. In a repository with submodules, give `--cwd` inside the submodule when the work
+  happens there.
 
 ### Permissions and decisions
 
@@ -181,19 +177,10 @@ Each tool call is checked in this order:
 {"permissions": {"deny": ["git push --force"], "ask": ["git push", "gh pr merge"], "allow": ["npm run test:*"]}}
 ```
 
-Matching:
-- A line is split into commands on `&&`, `||`, `;`, `|`, `&` and newlines outside quotes and escapes, and each
-  command into words with shell quoting; each entry is itself one command.
-- An entry matches when its words are the leading words of a command. A `*` at the end of the last word matches the
-  rest of that word (`test:*` matches `test:unit`); a lone final `*` matches zero or more further words
-  (`git push *`). A `*` anywhere else is literal.
-- A line is denied if any command matches `deny`; else it comes to you if any matches `ask`; else it runs only if
-  every command matches `allow` and it has no `$(…)`, backticks, `<(…)` or `>(…)`. Anything else goes to the judge,
-  as does a line that cannot be split.
-- Variables, `sh -c`, `eval` and scripts are not looked into: the lists catch common forms, not every variant.
+Lists match the leading words of a command. Variables, substitutions, `sh -c`, `eval` and scripts are not looked
+into, so a listed command can reach you, or the judge, in another form.
 
-`doctor` shows the lists. An invalid `config.json` (bad JSON, a bad list or setting) fails the commands with exit 3
-and `kind: usage`, naming the file or "user config" and the problem.
+An invalid `config.json` fails the commands with exit 3 and `kind: usage`, naming the file or "user config".
 
 Deciding (questions are `qN`, approvals `aN`; the numbers go on across the conversation's turns):
 - `waiting_approval`: `approvals [{id, tool, target, command, detail, stage, list, reason, judge, agent_id,
@@ -201,7 +188,8 @@ Deciding (questions are `qN`, approvals `aN`; the numbers go on across the conve
   approval left open is denied at its deadline.
 - `waiting_input`: `question {id, text, choices, allow_freeform, deadline}` → `decide ID qN answer TEXT`, or
   `answer -` to read TEXT from stdin. TEXT equal to one of the `choices` picks it; a question without
-  `allow_freeform` takes only its choices. Unanswered by its deadline, Copilot is told to decide itself.
+  `allow_freeform` takes only its choices. Unanswered by its deadline, Copilot is told to decide itself; after
+  that, or after 5 questions, later questions get that answer at once and never reach you.
 - A `decide` that exits 3 because the item was already decided or expired does not mean the run ended: check
   `status ID`. One that exits 1 may still have taken effect: check `status ID` before deciding again.
 
@@ -266,15 +254,14 @@ turn only. Refused with exit 3: a pruned or missing conversation, a gone cwd or 
 
 ### Old runs
 
-Runs are kept in `$COPILOT_DELEGATE_STATE` (default `~/.cache/copilot-delegate`). `gc` prunes runs older than
-`--older-than` days (default 7): a pruned run keeps its summary, answer, diff and brief but can no longer be
-continued. After `--purge-after` days (default 180, `$COPILOT_DELEGATE_PURGE_AFTER`; `never` keeps them; `0` deletes
-at `--older-than`) everything is deleted.
+Runs are kept in `~/.cache/copilot-delegate`. `gc` prunes runs older than `--older-than` days (default 7): a pruned
+run keeps its summary, answer, diff and brief but can no longer be continued. After `--purge-after` days (default
+180; `never` keeps them; `0` deletes at `--older-than`) everything is deleted.
 
 ### Effort
 
-`max` can return an empty answer (seen with `claude-opus-5.5`). Gemini
-Flash models have no `max`; `gemini-4-carbon` and `gemini-4-neon` top out at `high` in Copilot (`xhigh` refused).
+Gemini Flash models have no `max`; `gemini-4-carbon` and `gemini-4-neon` top out at `high` in Copilot (`xhigh`
+refused).
 
 ### Structured answers
 
@@ -285,10 +272,9 @@ schema a provider refuses ends `failed` / `copilot_error` with its message and n
 ### Models
 
 If `~/.config/copilot-delegate/models.md` exists, it holds the user's own picks and is authoritative; otherwise the
-template `${CLAUDE_PLUGIN_ROOT}/skills/delegate/models.example.md` applies. To create the user's copy:
-`mkdir -p -m 700 ~/.config/copilot-delegate && cp "${CLAUDE_PLUGIN_ROOT}/skills/delegate/models.example.md" ~/.config/copilot-delegate/models.md`.
-`copilot-delegate models` lists what the account can use, with `multiplier` (or `"unpriced": true`). A pick that ends
-`invalid_request` as unknown means models.md is out of date.
+template `${CLAUDE_PLUGIN_ROOT}/skills/delegate/models.example.md` applies. `copilot-delegate models` lists what the
+account can use, with `multiplier` (or `"unpriced": true`). A pick that ends `invalid_request` as unknown means
+models.md is out of date.
 
 ### Examples
 
