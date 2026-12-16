@@ -1197,7 +1197,7 @@ def end_report(summary, conv):
     head = f"run_id: {conv}   state: {summary['state']}"
     if summary.get("failure_reason"):
         head += f"   failure_reason: {summary['failure_reason']}"
-    # Summaries written by older versions lack both fields; zeros would read as a run that did nothing.
+    # Absent from runs of older versions and runs that never started; zeros would read as a run that did nothing.
     usage = "not recorded" if u is None else (f"{kilo(u.get('input_tokens'))} in "
                                               f"({kilo(u.get('cached_tokens'))} cached) · "
                                               f"{kilo(u.get('output_tokens'))} out")
