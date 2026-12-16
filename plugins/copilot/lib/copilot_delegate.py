@@ -988,6 +988,12 @@ def start_run(opts, brief, sdk, resume=None, held=None):
         if sup.wait(timeout=LAUNCH_TIMEOUT):  # the launcher forks the real supervisor and exits 0 at once
             raise RuntimeError(f"the supervisor failed to start; see {run_dir}/supervisor.log")
         wait_ready(run_dir)
+        if resume and resume.get("request"):  # only once the turn runs: a retry after a failed launch tries again
+            request = resume["request"]
+            reply = {"accepted": True, "turn": meta["conversation_seq"] + 1}
+            control.prepare(run_dir)
+            control.write_atomic(control.receipt_path(run_dir, request["request_id"]),
+                                 {"request_hash": control.request_hash(request), "reply": reply})
     except BaseException as e:
         if launched:  # a supervisor not yet ready honours the stop
             open(os.path.join(run_dir, "abandoned"), "w").close()
@@ -1132,12 +1138,6 @@ def prepare_run(opts, brief, run_id, run_dir, created, sdk, resume=None):
             "conversation_id": resume["conversation_id"] if resume else run_id,
             "conversation_seq": resume["conversation_seq"] if resume else 0,
             "first_ids": resume["first_ids"] if resume else None}
-    if resume and resume.get("request"):  # a retry of this send finds it delivered here
-        request = resume["request"]
-        control.prepare(run_dir)
-        reply = {"accepted": True, "turn": meta["conversation_seq"] + 1}
-        control.write_atomic(control.receipt_path(run_dir, request["request_id"]),
-                             {"request_hash": control.request_hash(request), "reply": reply})
     write_json_atomic(os.path.join(run_dir, "run.json"), meta)
     return meta
 

@@ -232,6 +232,17 @@ class Commands(SdkEnv):
         code, res = self.send(rid, "--request-id", "c1", text="Another.")
         self.assertEqual((code, res["kind"]), (3, "usage"), res)
 
+    def test_a_retry_after_a_failed_launch_tries_again(self):
+        rid, _ = self.ended_run()
+        real = cd.wait_ready
+        with mock.patch.object(cd, "wait_ready", side_effect=RuntimeError("the supervisor failed to start")):
+            code, res = self.send(rid, "--request-id", "c1")
+        self.assertEqual(code, 1, res)
+        with mock.patch.object(cd, "wait_ready", side_effect=real):
+            code, res = self.send(rid, "--request-id", "c1")
+        self.assertEqual((code, res["delivery"], res["state"]), (0, "new turn", "running"), res)
+        self.assertEqual(self.cli("wait", rid, "60")[1]["state"], "done")
+
     def test_a_send_to_a_closing_turn_waits_for_it_then_continues(self):
         rid, rdir = self.ended_run()
         control.prepare(rdir)
