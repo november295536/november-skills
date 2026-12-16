@@ -25,8 +25,13 @@ Opus). Pushing and tagging wait for the owner.
   account recording.
 
 ### 2. New behaviour
-- Approval chain: rules → judge → caller. Known outward actions always go to the caller (reuse the existing
-  remote-write classification). One fixed decision timeout, long enough for a supervising agent.
+- Approval chain: the user's `permissions` lists (deny/ask/allow, empty by default) → judge → caller, as in
+  `design.md`. Remove the built-in rules: the outward-action classification (name matching, text backstop,
+  remote-write tables, per-tool read allowlists), the shell read rules and the auto rule list, together with their
+  tests and the differential test. Keep the sandbox-bypass refusal, the judge instructions (outward or unsure → caller)
+  and the read sandbox. One fixed decision timeout, long enough for a supervising agent.
+- Keep the non-rule fixes made during the phase 2 reviews: the token files dropped on every launch failure, the
+  supervisor liveness check, the stop label, the GC lock tests and the shared stop timeout.
 - Questions are always on. Subagents follow the `subagents` setting (default on).
 - Environment: inherit by default. With `account` set, strip the four token variables from the runtime and restore
   the caller's full environment in the shells through the `COPILOT_BASH_PATH` wrapper.

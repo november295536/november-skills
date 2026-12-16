@@ -47,24 +47,48 @@ An ID names a conversation, like a Claude Code agent id: `send` to an ended run 
 - `auto` (default): Copilot can also edit files, build, test and install inside its working tree.
 - `--isolate`: work in a clone and return a patch; the caller's checkout is untouched.
 
-Settings (`~/.config/copilot-delegate/config.json`), not flags: `subagents` (default on), `account` (see Environment).
+Settings (`~/.config/copilot-delegate/config.json`), not flags: `subagents` (default on), `account` (see Environment),
+`permissions` (see Approvals).
 
 ## Approvals
 
 Every tool call Copilot makes goes through one chain:
 
-1. **Rules** approve simple, certain cases: known read-only commands and reads inside the run's roots.
-2. **The judge** (Copilot's built-in assessor) decides anything slightly complex.
-3. **The caller** decides what the judge cannot, through `wait` → `status` → `decide`.
+1. **The user's lists** in `config.json` `permissions`, all empty by default:
+   - `deny`: refused, no one is asked;
+   - `ask`: skips the judge and goes to the caller;
+   - `allow`: approved.
 
-A command line that names a tool or action able to act outside the machine (git's remote verbs, cloud, cluster,
-container and deploy CLIs, package managers, HTTP and remote-shell clients, and words such as publish, deploy and
-release) skips the judge and goes to the caller, at both levels, unless it is one plain command on a short allowlist
-of reads. The `copilot:delegate` agent approves an outward action only when its request granted that exact action.
-Outward actions hidden inside script files are left to the judge, which is told to pass them to the caller; this
-part is best-effort.
+   Precedence is deny > ask > allow, as in Claude Code.
+2. **The judge** (Copilot's built-in assessor) decides everything the lists do not match. Its instructions say that
+   anything that acts outside this machine, and anything it is unsure of, goes to the caller.
+3. **The caller** decides what the judge passes on, through `wait` → `status` → `decide`.
 
-There are no policy files, no allow or deny lists, and no level above `auto`.
+```json
+{"permissions": {"deny": [], "ask": ["git push", "gh pr merge"], "allow": ["npm run test:*"]}}
+```
+
+Matching is deliberately simple:
+- A command line is split into commands on `&&`, `||`, `;`, `|` and newlines, and each command into words with shell
+  quoting.
+- An entry matches when its words are the leading words of a command. A trailing `*` on the last word matches any
+  suffix, so `test:*` matches `test:unit`.
+- Variables are not expanded, and `sh -c`, `eval` and script files are not looked into.
+- A line that cannot be split matches nothing, so it goes to the judge.
+- For a whole line: deny if any command matches `deny`; else caller if any matches `ask`; else approved only if every
+  command matches `allow`; otherwise the judge.
+
+The lists make common forms take a fixed route; they do not promise to catch every variant. The judge and the caller
+are the backstop. The `copilot:delegate` agent approves an action that leaves the machine only when its request
+granted that exact action.
+
+There are no built-in allow or ask rules and no level above `auto`. Two things are fixed:
+- At `read`, the OS sandbox blocks every local write except to the run's scratch directory.
+- A request to run outside the sandbox is refused.
+
+A test run on 2026-12-16 compared the two set-ups on the same review task with gpt-6.2-sol at `auto`: the built-in
+rules, against everything going to the judge. With no rules the judge approved 24 of 25 calls and passed one
+out-of-scope read to the caller. Wall time (94 s and 90 s) and premium requests (1.0 each) were the same.
 
 ## Environment
 
@@ -94,7 +118,7 @@ details: …/summary.json
 <the answer>
 ```
 
-`tool calls` counts every tool call Copilot made, by its final verdict from any stage (rule, judge or caller).
+`tool calls` counts every tool call Copilot made, by its final verdict from any stage (list, judge or caller).
 `summary.json` keeps the full record: every decision, warnings, files changed, premium requests and token counts.
 
 ## Files
