@@ -138,10 +138,9 @@ def _first_hit(entries, words):
 
 def _self_control(cmds):
     for words in cmds:
-        for k in (0, 1):  # the command itself, or the script an interpreter runs
-            head = words[k].rsplit("/", 1)[-1].casefold() if k < len(words) else ""  # COPILOT-DELEGATE runs too
-            if head in SELF_HEADS and len(words) > k + 1 and words[k + 1].casefold() in SELF_VERBS:
-                return f"{head} {words[k + 1]}"
+        head = words[0].rsplit("/", 1)[-1].casefold()  # a case-insensitive volume runs COPILOT-DELEGATE too
+        if head in SELF_HEADS and len(words) > 1 and words[1].casefold() in SELF_VERBS:
+            return f"{head} {words[1]}"
     return None
 
 

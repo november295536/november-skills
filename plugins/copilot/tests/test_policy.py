@@ -150,11 +150,13 @@ class Precedence(unittest.TestCase):
     def test_the_runs_own_control_commands_are_refused(self):
         p = pol("auto", permissions={"allow": ["copilot-delegate"]})
         for text in ("copilot-delegate approve a1", "/x/bin/copilot-delegate decide r a1 approve",
-                     "ls && python3 /x/copilot_delegate.py answer --text y", "COPILOT-DELEGATE deny a1"):
+                     "ls && /x/copilot_delegate.py answer --text y", "COPILOT-DELEGATE deny a1"):
             with self.subTest(text=text):
                 d = p.decide_shell(text)
                 self.assertEqual((d.verdict, d.stage), ("deny", "fixed"))
         self.assertEqual(shell(p, "copilot-delegate status r"), ("approve", "allow"))
+        # no wrapper scanning: what an interpreter or a shell runs is the judge's
+        self.assertEqual(shell(pol("auto"), "python3 /x/copilot_delegate.py approve a1"), ("judge", None))
 
 
 class Validation(unittest.TestCase):
