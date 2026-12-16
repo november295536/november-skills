@@ -88,12 +88,15 @@ the first line, then `usage:`, `tool calls:`, `details:` with the path of its su
 - `kind: setup`, "in progress": run `copilot-delegate-setup --wait` with the Bash timeout at the time left (at
   most 600000 ms), recompute the time left, and repeat the command once if a whole second remains;
 - `kind: setup`, "setup failed", or `copilot-delegate-setup --wait` exits 1: report `failed` with the `log` path;
+- `send` that printed a `request_id` (the run did not reply in time): repeat it once with `--request-id` and that id,
+  so the message is not delivered twice;
 - any other exit 1: retry once, then report `failed`.
 
-Before every retry, recompute the time left: none left, no retry; otherwise it is the new `--timeout` in whole
-seconds. A relaunch prints a new `run_id`: add it to the list; `send` keeps the same `run_id`. Do not stop a run
-early (models.md has durations). Use `status ID` (progress and recent events) only to diagnose a stall. At the deadline, `stop ID` the runs still active and
-report `partial`.
+Before every retry, recompute the time left: none left, no retry; otherwise it is the new `--timeout` of a `run` in
+whole seconds (`send` takes no `--timeout`: a new turn keeps the run's). A relaunch prints a new `run_id`: add it to
+the list; `send` keeps the same `run_id`. Do not stop a run early (models.md has durations). Use `status ID`
+(progress and recent events) only to diagnose a stall. At the deadline, `stop ID` the runs still active and report
+`partial`.
 
 ## 6. Decide calls and questions
 

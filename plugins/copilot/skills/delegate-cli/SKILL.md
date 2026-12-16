@@ -104,7 +104,8 @@ If the runtime refuses the judge, a warning says so and what the lists leave com
   - `waiting_approval`:
     `approvals [{id, tool, target, command, detail, stage, list, reason, judge, agent_id, deadline}]` →
     `decide ID AID approve` or `decide ID AID deny "reason"` (the reason is Copilot's feedback). Ask the user when
-    unsure, before the deadline; unanswered calls are denied. A question id is `qN`, an approval id `aN`.
+    unsure, before the deadline; unanswered calls are denied. A question id is `qN`, an approval id `aN`; the
+    numbers go on across the conversation's turns.
 
 ## Writing the brief
 
