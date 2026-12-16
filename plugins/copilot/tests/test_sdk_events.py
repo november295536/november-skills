@@ -513,10 +513,7 @@ class SummaryRows(unittest.TestCase):
         only_abort = [e for e in events("aborted") if e["type"] != "session.idle"]
         self.assertTrue(se.analyse_sdk(only_abort)["aborted"])
 
-    def test_interrupt_without_and_with_a_prompt(self):
-        a = analysed("interrupted")
-        self.assertTrue(a["interrupted"])
-        self.assertEqual(state("interrupted"), ("aborted", "interrupted"))
+    def test_an_interrupt_continues_with_its_message(self):
         a = analysed("interrupt_continue")
         self.assertTrue(a["interrupted"])
         self.assertFalse(a["aborted"])
@@ -666,7 +663,7 @@ class Tail(unittest.TestCase):
         self.assertEqual(se.tail(evs, len(evs) + 5)["next"], len(evs) + 5)
 
     def test_kinds_for_own_records_and_subagents(self):
-        kinds = {x["kind"] for name in ("subagents", "questions", "interrupted", "followup", "runtime_crash",
+        kinds = {x["kind"] for name in ("subagents", "questions", "interrupt_continue", "followup", "runtime_crash",
                                         "invalid_model", "aborted") for x in se.tail(events(name))["events"]}
         self.assertLessEqual({"subagent", "subagent_message", "question", "approval", "control", "followup",
                               "error", "abort"}, kinds)

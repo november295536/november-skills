@@ -274,20 +274,6 @@ def aborted(s):
     s.sample("abort", 1)
 
 
-def interrupted(s):
-    s.start()
-    s.sample("baseline", 0)
-    s.send(lorem(6))
-    turn = s.turn_start()
-    s.message(lorem(4, 1))
-    s.own("copilot_delegate.control", request_id="req-1", type="interrupt", mode=None,
-          at="2026-01-01T00:00:01.000Z", dropped=False, accepted=True, continues=False)
-    s.sample("abort", 1)
-    s.ev("abort", reason="user_initiated")
-    s.turn_end(turn)
-    s.idle(aborted=True)
-
-
 def interrupt_continue(s):
     s.start()
     s.sample("baseline", 0)
@@ -492,7 +478,7 @@ def lost_after_idle(s):
 
 
 SCENARIOS = {f.__name__: f for f in (
-    normal, subagents, denied, model_fallback, aborted, interrupted, interrupt_continue, content_filtered,
+    normal, subagents, denied, model_fallback, aborted, interrupt_continue, content_filtered,
     content_filter_notice, content_quoted, invalid_model, gate_account, effort_unsupported, runtime_crash, followup,
     disabled_tools, empty_answer, usage_high_water, usage_no_baseline, steerable, two_turns, questions,
     lost_after_idle)}

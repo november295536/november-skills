@@ -168,7 +168,7 @@ def _deny(denied, by_id, call_id, tool, target, reason, ours):
 def analyse_sdk(events, removed_tools=()):
     """Facts from an SDK-engine event stream. `removed_tools`: what the run's level removed, reported as
     `disabled_tools` when the runtime does not list them itself."""
-    a = {"has_result": False, "aborted": False, "interrupted": False, "interrupt_ends": False, "messages": [],
+    a = {"has_result": False, "aborted": False, "interrupted": False, "messages": [],
          "answer": "", "models": [], "tool_calls": 0, "commands": [], "denied": [], "auto_decisions": [],
          "subagents": {}, "disabled_tools": None, "errors": [], "invalid_request": False, "gate_failure": None,
          "content_filtered": False, "premium_total": None, "followup": None, "followup_skipped": None,
@@ -300,7 +300,7 @@ def analyse_sdk(events, removed_tools=()):
                 continue  # a replayed acceptance of a sent or dropped request: a retry, not news
             _merge(a["control"], "request_id", d, ("request_id", "type", "mode", "at", "dropped"))
             if d.get("type") == "interrupt" and d.get("accepted", True):
-                interrupts.append((i, bool(d.get("continues"))))
+                interrupts.append(i)
             # An accepted message is owed a result until it is sent (a later SEND) or dropped.
             if d.get("dropped"):
                 queued.pop(rid, None)
@@ -324,7 +324,6 @@ def analyse_sdk(events, removed_tools=()):
     after = [ab for i, ab in ends if i > last_msg]
     a["aborted"] = bool(after) and after[-1]
     a["interrupted"] = bool(interrupts)
-    a["interrupt_ends"] = bool(interrupts) and not interrupts[-1][1] and interrupts[-1][0] > last_msg
     # The final answer's own model call decides (phase 4b): a flagged intermediate call the model recovered from
     # does not fail the turn.
     final = [flag for i, flag in usage_flags if i > last_msg]
@@ -359,8 +358,6 @@ def decide_state_sdk(a, files_changed, stopped=False, timed_out=False, lost=Fals
         return "failed", a["gate_failure"]
     if a["invalid_request"]:
         return "failed", "invalid_request"
-    if a["interrupt_ends"]:
-        return "aborted", "interrupted"
     if lost and not a["has_result"]:
         return "failed", "supervisor_lost"
     if a["aborted"]:
