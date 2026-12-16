@@ -13,9 +13,28 @@ Breaking changes:
   `all`. The levels are `read` and `auto`, and `auto` is the default (it was `all`). Commands you want to run
   without a check go in `permissions.allow`.
 - The CLI engine is gone, with `--engine`. Every run uses the Copilot SDK runtime that setup downloads.
-- The old commands are gone: `answer`, `approve` and `deny` (now `decide`), `interrupt` (now `send --now`),
-  `resume` and `--session` (now `send` to an ended run), `result` and `tail` (now `status`). `tf-readonly` is gone
-  too.
+- The old commands are gone:
+  - `answer`, `approve` and `deny`: now `decide ID QID approve|deny|answer`;
+  - `interrupt` with a message: now `send ID --now "message"`; without one: now `stop`;
+  - `resume`: now `send` to an ended run;
+  - `result`: now `status`, which prints the end report of an ended run;
+  - `tail`: none; `status` of a live run shows its latest 20 events, not a stream to follow;
+  - `tf-readonly`: none.
+- Changed commands: `send` queues after the current turn by default (it steered into it), and `--mode` is gone
+  (`--now` interrupts); `status` needs an ID; `wait` takes one or more IDs and waits 540 s by default (it was 100).
+- `run` options gone, with their replacement where there is one:
+  - `--allow-shell`, `--deny-shell`: the `permissions` lists in the config;
+  - `--subagents`: the `subagents` config key;
+  - `--session`: `send` to an ended run;
+  - `--wait`: `copilot-delegate wait`;
+  - `--ask`, `--ask-timeout`, `--approval-timeout`: questions are always on, and a question or an approval waits
+    up to 600 s;
+  - `--env`: none needed; Copilot's shells get your environment;
+  - `--no-followup`: none; the automatic follow-up comes only when a first turn ends with no answer;
+  - `--no-instructions`, `--instructions-dir`, `--system-file`: none; the repository's own instructions load;
+  - `--sandbox`, `--deny-path`: none; `read` is always sandboxed, `auto` never;
+  - `--long-context`: none.
+- `doctor` options gone: `--set-account` and `--host` (set `account` in the config instead) and `--adopt-state`.
 - The `delegate` skill no longer runs Copilot in your session: it hands the task to the `copilot:copilot-wrapper`
   agent.
 - Runs written by the CLI engine or an older run format are read-only: `gc` leaves them alone and names them in a
@@ -29,8 +48,9 @@ New:
   the agent; `doctor` shows the lists and rejects an invalid one.
 - Nine commands: `run`, `wait`, `status`, `decide`, `send`, `stop`, `models`, `gc` and `doctor`. An ID names a
   conversation: `send` to an ended run starts its next turn under the same ID, with the run's options.
-- `wait` and `status` print an end report for an ended run: state, usage, tool calls, the patch, the summary's path
-  and the answer. Everything else prints one JSON object.
+- `wait` and `status` print an end report for an ended run: state, usage, tool calls, the patch for an `--isolate`
+  run (`patch: none` when it changed nothing), the summary's path and the answer. Everything else prints one JSON
+  object.
 - The `copilot:delegate` skill hands a task to the `copilot:copilot-wrapper` agent, which writes the brief, picks
   the model, supervises the runs, decides the calls and questions that reach it, and returns one short report.
   Follow-ups go to the same agent. Its file also holds the full command usage.
