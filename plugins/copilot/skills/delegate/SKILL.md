@@ -8,8 +8,8 @@ description: Hand a task to a GitHub Copilot model (GPT, Gemini, Grok, Claude) f
 Use this skill to hand a task to the `copilot:delegate` agent from your session. The `copilot:delegate-cli` skill is
 the full command reference; the agent loads it itself, so load it only to run `copilot-delegate` directly.
 
-The agent writes the brief, picks the model, runs and supervises Copilot, decides the tool calls and questions,
-checks the result and returns a short report; none of the run reaches your context.
+The agent does the whole run and returns a short report; you never see the run itself, so put everything it needs
+in the prompt.
 
 ```
 Agent({
@@ -36,6 +36,9 @@ The agent sees only your prompt. State:
 On an ambiguous request the agent takes the reasonable reading and states it; it never asks back. One agent per
 request; a multi-vendor review is one request, unrelated tasks get one agent each.
 
+A review takes 5–60 minutes, depending on the model. Wait for the agent's report; don't spawn a second agent for the
+same request.
+
 ## The report
 
 ```
@@ -48,8 +51,14 @@ assumptions: <if any>
 files: answer_file, diff_file
 ```
 
-An implementation works in your tree and gives `undo_cmd`; when your tree has uncommitted changes it works in a
-clone and hands back a patch (`diff_file`, `apply_cmd`), applied only when you ask. Weigh the result as a second
+- `failed` because of the setup (the account, the Copilot runtime, `config.json`, the sandbox): tell the user and
+  point them to the README's Troubleshooting section. Don't spawn the agent again.
+- `partial`: the report says what is missing; send a follow-up to the same agent to finish it.
+
+An implementation works in your tree and gives `undo_cmd`. When your tree has uncommitted changes, it works in a
+clone and returns a patch (`diff_file`, `apply_cmd`). To apply it, send the agent "apply the patch" (it runs
+`apply_cmd` and returns the undo command), or run `apply_cmd` yourself. Run `undo_cmd`, or `apply_cmd` with
+`apply -R`, to reverse it. Several patches from follow-ups apply in the order given. Weigh the result as a second
 opinion before acting on it.
 
 ## Follow-ups
@@ -60,5 +69,6 @@ Continue the same agent with `SendMessage({to: <agent id>, message: "..."})`: "d
 
 ## Permissions
 
-In the default permission mode, allow `Bash(copilot-delegate:*)` so the agent's calls do not prompt you. Commands
-that must always reach the agent go in the `ask` list of `~/.config/copilot-delegate/config.json` (README).
+If the user is prompted for the agent's calls, point them to the README's Install section (allow rules such as
+`Bash(copilot-delegate:*)`). Commands that must always be reviewed belong in the `ask` list of
+`~/.config/copilot-delegate/config.json` (README, Settings). Suggest it; don't edit it.

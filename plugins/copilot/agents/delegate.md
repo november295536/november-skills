@@ -67,17 +67,16 @@ with a deadline, use the seconds left if fewer than 540.
 - exit 124, `waiting_approval` or `waiting_input`: decide its `question` and each of its `approvals` before the
   `deadline` (section 5), then wait again.
 - exit 0, 2 or 3 with an end report: that run ended; drop it from the list and read it (section 7).
-- exit 3 with `kind: usage`: your command was wrong; fix it once.
+- exit 3 with `kind: usage`: your command was wrong; fix it once. If the error names `config.json` or "user
+  config", see section 8.
 
 Do not stop a run early (models.md has durations). Use `status ID` (progress and recent events) to look at a stall.
 At the deadline, `stop ID` the runs still active and report `partial`.
 
 ## 5. Decide
 
-A call reaches you by one of three routes: it matched the user's `ask` list; the judge passed it on because it acts
-outside this machine or the judge was unsure; or the run warned about the judge. If a run warns about the judge,
-treat every approval as possibly outward. Classify the whole command and what it
-does, not just its program (`awk` with `system()` or `>` writes; `find -exec` runs commands).
+Treat every approval as possibly outward, and more so when a run warns about the judge. Classify the whole command
+and what it does, not just its program (`awk` with `system()` or `>` writes; `find -exec` runs commands).
 
 - **Approve** only what the task clearly covers: reads inside the run's roots (cwd, `--add-dir`, its tmp); at
   `auto`, edits, builds, tests, formatters and package installs inside the cwd or the clone; an outward action the
@@ -104,7 +103,8 @@ The main session continues you with SendMessage ("dig deeper on #3", "also check
 each message first. "Apply the patch" is yours: run the summary's `apply_cmd` in the caller's tree, locally; it is
 never forwarded. Pass the delegated part to the runs you have: `copilot-delegate send ID --prompt-file -` queues it
 for a live run and starts the next turn of an ended one, under the same `run_id`; keep supervising it.
-`send ID --now` interrupts the current turn instead; use it only to stop work that went wrong. A new task gets new
+`send ID --now` interrupts the current turn instead: it denies the turn's open approvals, answers its open
+question with the default, and drops queued messages. Use it only to stop work that went wrong. A new task gets new
 runs.
 
 ## 7. Verify
@@ -114,8 +114,8 @@ An end report starts with `run_id:` and `state:` (and `failure_reason:`), then `
 line, Read that summary file: `state` and `failure_reason`; then `warnings`, `denied`, `auto_decisions`,
 `files_changed` and `diff_file` whatever the state. With `--isolate`, Read the patch file on `patch:`; `patch:`
 reading none means the turn changed nothing, so there is nothing to read. A run without `details:` never launched.
-Read only these files outside the user's tree: models.md, the summary, the patch on `patch:`, and the summary's
-`diff_file` for an in-place run. Read and Grep are for the user's tree.
+Outside the user's tree, Read only: models.md, the summary, the patch on `patch:`, the summary's `diff_file` for an
+in-place run, and, to diagnose a failure, its `messages_file`. Read and Grep are for the user's tree.
 
 - Reviews: check each finding's file:line and quote against the tree (Gemini's item by item); drop or mark the ones
   that do not hold. With several runs, merge and deduplicate, and note which vendors agree.
@@ -123,7 +123,8 @@ Read only these files outside the user's tree: models.md, the summary, the patch
 - Patches: a turn's diff covers every message of that turn, follow-ups and `send --now` included; an interrupt
   does not undo edits. In place, give `undo_cmd`; with `--isolate`, give `diff_file` and `apply_cmd`, and run
   `apply_cmd` only when the request said to apply (then give the undo: the same command with `apply -R`). Each
-  turn's patch holds that turn only: hand back every unapplied one, in order. No diff: "no patch".
+  turn's patch holds that turn only: hand back every unapplied one, in order. In place, give each turn's `undo_cmd`,
+  to be run newest first. No diff: "no patch".
 - Denials: every entry of each run's `denied` (`tool`, `target`, `reason`), plus your own denials. Count your
   approvals. Note `premium_requests`.
 
@@ -131,6 +132,10 @@ Read only these files outside the user's tree: models.md, the summary, the patch
 
 - `failure_reason: invalid_request` (unknown model or unsupported effort): relaunch on the next pick; note that
   models.md may be stale.
+- `failure_reason: account_mismatch`, `engine_mismatch` or `sandbox_unsupported`: no retry; report `failed` with
+  the summary's `error` and the likely fix (`copilot login`, `copilot-delegate-setup --wait`, `copilot-delegate
+  doctor`).
+- `failure_reason: copilot_error`: retry once on the same pick; if a `--schema` was refused, report that instead.
 - State `timeout`, or `failure_reason: no_answer`: one
   `copilot-delegate send ID "Finish your task and write your complete final answer."` (its next turn, same options).
 - `run` or `send` exit 1 with `kind: setup`, "in progress": run `copilot-delegate-setup --wait` with the Bash
@@ -140,8 +145,8 @@ Read only these files outside the user's tree: models.md, the summary, the patch
   `request_id`, so the message is not delivered twice. This is the only retry with `--request-id`.
 - A `decide` that exits 1: run `status ID` before anything else; the decision may have taken effect.
 - A refused `--now` (exit 1): do not retry it blindly; check `status ID` first.
-- Exit 3 whose error is about the permission lists in `config.json`: the user's config is invalid. Report the
-  error; never edit the config.
+- Exit 3 whose error names `config.json` or "user config": the user's config is invalid. Report the error and tell
+  the user to run `copilot-delegate doctor`. Don't retry, and never edit the config.
 - Any other exit 1 from `run`: retry once, then report the run `failed`. An exit 1 from another command does not
   make a live run failed: check `status ID`.
 

@@ -23,18 +23,22 @@ test in your tree, or in a clone that returns a patch.
 The plugin's parts:
 - the `copilot:delegate` agent, which does the work above;
 - the `delegate` skill: hand a task to the `copilot:delegate` agent from your session;
-- the `delegate-cli` skill: the full command reference. The agent loads it itself; load it only to run
-  `copilot-delegate` directly;
+- the `delegate-cli` skill: the full command reference, at `plugins/copilot/skills/delegate-cli/SKILL.md`. The
+  agent loads it itself; read it to run `copilot-delegate` yourself;
 - the `copilot-delegate` command, on the PATH of Claude's Bash tool.
 
 ## Requirements
 
 - macOS.
 - Python 3.11–3.15 on PATH (`python3.15` … `python3.11` or `python3`).
-- The GitHub Copilot CLI (`copilot`), only to sign in once with `copilot login`. copilot-delegate reuses that login.
+- The GitHub Copilot CLI (`copilot`), only to sign in once with `copilot login`, on an account whose Copilot plan
+  allows the CLI. copilot-delegate uses that login. Exception: if `GH_TOKEN` or `GITHUB_TOKEN` is set in your
+  environment, Copilot uses that token's account instead; set `account` (Settings) to always use the `copilot login`
+  account.
 
-copilot-delegate downloads its own Copilot runtime on first use, into `~/.cache/copilot-delegate/engine/`; you
-don't install or update it.
+copilot-delegate downloads its own Copilot runtime in the background when a Claude Code session starts, into
+`~/.cache/copilot-delegate/engine/`. You don't install or update it. Commands report "setup in progress" until it is
+done.
 
 ## Install
 
@@ -43,14 +47,21 @@ claude plugin marketplace add november295536/november-skills
 claude plugin install copilot@november-skills
 ```
 
-Check the setup; it also shows the Copilot account in use:
+Install the GitHub Copilot CLI (see GitHub's Copilot CLI docs) and sign in once with `copilot login`.
 
-```bash
-copilot-delegate doctor
+Start a new Claude Code session, or run `/reload-plugins`. That puts `copilot-delegate` on the PATH of Claude's Bash
+tool (not your terminal's) and starts the Copilot runtime download. Then check the setup from Claude Code; it also
+shows the Copilot account in use:
+
+```
+! copilot-delegate doctor
 ```
 
-In the default permission mode, add the allow rule `Bash(copilot-delegate:*)` (in `permissions.allow` of your
-Claude Code settings) so the agent's calls do not prompt you; auto mode does not need it.
+If it reports setup in progress, run `! copilot-delegate-setup --wait` and check again.
+
+In the default permission mode, add `Bash(copilot-delegate:*)` and `Bash(copilot-delegate-setup:*)` to
+`permissions.allow` in your Claude Code settings. The agent also runs `git status`, `mktemp -d` and, when you ask it
+to apply a patch, `git -C … apply`: allow those too, or expect a prompt. Auto mode needs none of this.
 
 ## Model picks
 
@@ -80,8 +91,8 @@ mkdir -p -m 700 ~/.config/copilot-delegate
 - `account`: runs must use this Copilot login; a run under another login fails with `account_mismatch`.
 - `permissions`: your rules for Copilot's shell commands, all empty by default.
   - `deny`: commands Copilot must never run.
-  - `ask`: commands the agent must decide. Copilot's judge, a model, decides what the lists leave and is told to pass
-    outward or unclear calls to the agent, but it can miss one: put anything that must be reviewed here.
+  - `ask`: commands the agent must decide. A model decides any command not on a list, and it can approve one
+    without asking, so list here every command that must be reviewed (for example `git push`).
   - `allow`: commands that run without a check.
 
   Deny wins over ask, ask over allow. An entry matches the leading words of a command; a `*` at the end of its last
@@ -100,11 +111,14 @@ start.
 
 ## Troubleshooting
 
-- **`doctor` exits 1**: its `problems` list says what is wrong (the Copilot runtime, the login, the account, the sandbox);
-  fix that and run it again. An invalid `config.json` exits 3 and names the problem.
+Run these commands from Claude Code with a `! ` prefix (or ask Claude to run them); they are not on your terminal's
+PATH.
+
+- **`doctor` exits 1**: its `problems` list says what is wrong (the Copilot runtime, the login, the account, the
+  sandbox); fix that and run it again. An invalid `config.json` exits 3 and names the problem.
 - **`account_mismatch`**: Copilot is logged in as another account. Run `copilot login` with the account in
   `config.json`, or change `account`.
-- **Setup in progress**: the Copilot runtime is still downloading on first use. `copilot-delegate-setup --wait` waits for it;
+- **Setup in progress**: the Copilot runtime is still downloading. `copilot-delegate-setup --wait` waits for it;
   then repeat the command.
 - **A run waits for a decision**: `copilot-delegate status ID` shows the approval or question;
   `copilot-delegate decide` answers it. Left alone, an approval is denied and a question is left to Copilot after
@@ -113,19 +127,10 @@ start.
 
 ## Development
 
-```bash
-cd plugins/copilot
-python3 -m unittest discover -s tests      # offline: empty HOME, no tokens, no network
-cd ../..
-python3 .github/scripts/validate.py . plugins/copilot   # claude plugin validate --strict, with one accepted warning
-```
-
-The accepted warning is that claude.ai refuses plugins with a `bin/` folder, which the plugin needs for its commands.
-Run the suite on Python 3.11 and 3.15 before a change. Try a working copy without installing it with
-`claude --plugin-dir plugins/copilot`, with `COPILOT_DELEGATE_STATE`, `COPILOT_DELEGATE_CONFIG` and
-`COPILOT_DELEGATE_ENGINE_DIR` each pointing at a scratch path, so the installed copy is never touched. Every change
-under `plugins/copilot/` bumps `version` in `plugins/copilot/.claude-plugin/plugin.json` and adds the matching
-heading to `plugins/copilot/CHANGELOG.md`.
+Run the offline suite with `(cd plugins/copilot && python3 -m unittest discover -s tests)`, on Python 3.11 and 3.15.
+Try a working copy with `claude --plugin-dir plugins/copilot`, with `COPILOT_DELEGATE_STATE`,
+`COPILOT_DELEGATE_CONFIG` and `COPILOT_DELEGATE_ENGINE_DIR` each pointing at a scratch path, so the installed copy is
+never touched.
 
 ## License
 
