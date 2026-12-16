@@ -6,6 +6,7 @@ from sdk_helpers import SdkEnv
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -217,6 +218,52 @@ class Commands(SdkEnv):
         code, res = self.send(rid, "--request-id", "s1")
         self.assertEqual((code, res["run_id"], res["turn"]), (0, rid, 2), res)
         self.assertEqual(self.cli("wait", rid, "60")[1]["state"], "done")
+
+    def test_a_retry_with_the_request_id_finds_the_turn_it_started(self):
+        rid, _ = self.ended_run()
+        code, res = self.send(rid, "--request-id", "c1")
+        self.assertEqual((code, res["turn"], res["delivery"]), (0, 2, "new turn"), res)
+        self.assertEqual(self.cli("wait", rid, "60")[1]["state"], "done")
+        code, res = self.send(rid, "--request-id", "c1")
+        self.assertEqual((code, res["turn"], res["delivery"], res["state"]), (0, 2, "new turn", "done"), res)
+        self.assertEqual(self.cli("status", rid)[1]["turn"], 2)  # no third turn
+        code, res = self.send(rid, "--request-id", "c1", text="Another.")
+        self.assertEqual((code, res["kind"]), (3, "usage"), res)
+
+    def test_a_send_to_a_closing_turn_waits_for_it_then_continues(self):
+        rid, rdir = self.ended_run()
+        control.prepare(rdir)
+        control.write_atomic(os.path.join(control.inbox(rdir), control.CLOSED), {})
+        real, until = cd.current_state, time.monotonic() + 1
+
+        def closing(d):  # the turn's summary is not written yet for a second
+            st = real(d)
+            return dict(st, state="running") if d == rdir and time.monotonic() < until else st
+
+        with mock.patch.object(cd, "current_state", side_effect=closing):
+            code, res = self.send(rid)
+        self.assertEqual((code, res["turn"]), (0, 2), res)
+        self.assertEqual(self.cli("wait", rid, "60")[1]["state"], "done")
+
+    def test_a_turn_that_never_settles_is_reported(self):
+        rid, rdir = self.ended_run()
+        control.prepare(rdir)
+        control.write_atomic(os.path.join(control.inbox(rdir), control.CLOSED), {})
+        real = cd.current_state
+        with mock.patch.object(cd, "SETTLE_SECONDS", 0.5), mock.patch.object(
+                cd, "current_state", side_effect=lambda d: dict(real(d), state="running") if d == rdir else real(d)):
+            code, res = self.send(rid)
+        self.assertEqual((code, res["kind"]), (1, "internal"), res)
+        self.assertIn("still closing", res["error"])
+
+    def test_a_file_in_runs_is_skipped(self):
+        rid, _ = self.ended_run()
+        open(os.path.join(cd.runs_dir(), ".DS_Store"), "w").close()
+        self.assertEqual(self.cli("status", rid)[1]["state"], "done")
+        code, res = self.send(rid)
+        self.assertEqual((code, res["turn"]), (0, 2), res)
+        self.assertEqual(self.cli("wait", rid, "60")[1]["state"], "done")
+        self.assertEqual(self.cli("gc")[0], 0)
 
     def test_a_failed_send_keeps_its_error(self):
         rid, rdir = self.ended_run()

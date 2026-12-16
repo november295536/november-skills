@@ -699,11 +699,18 @@ def run_path(run_id):
     return path
 
 
+def run_dirs():
+    """Every run directory in runs/; other entries (a .DS_Store) are skipped."""
+    d = runs_dir()
+    names = sorted(os.listdir(d)) if os.path.isdir(d) else []
+    return [os.path.join(d, n) for n in names if os.path.isdir(os.path.join(d, n))]
+
+
 def concurrent_writers(top, own_run):
     """Other in-place, writing runs active on the same repository. A run with a summary has ended and is not read."""
     found = []
-    for rid in os.listdir(runs_dir()):
-        rdir = os.path.join(runs_dir(), rid)
+    for rdir in run_dirs():
+        rid = os.path.basename(rdir)
         if os.path.exists(os.path.join(rdir, "summary.json")):
             continue
         meta = read_json(os.path.join(rdir, "run.json")) or {}
@@ -814,8 +821,7 @@ def conversation_runs(uuid):
     """(run dir, run.json) of every run of a conversation: the run that started it and its resumes. A run.json names
     its conversation from its complete write on."""
     runs = []
-    for rid in sorted(os.listdir(runs_dir())):
-        rdir = os.path.join(runs_dir(), rid)
+    for rdir in run_dirs():
         m = read_json(os.path.join(rdir, "run.json")) or {}
         if m.get("session_uuid") == uuid:
             runs.append((rdir, m))
@@ -920,7 +926,7 @@ def effective_read_paths(home=None):
         raise UsageError(f"user config: {e}") from None
 
 
-def continue_conversation(run_id, message, permissions):
+def continue_conversation(run_id, message, permissions, request=None):
     """The conversation's next turn, with the run's options; only the message differs. Its latest turn is looked up
     again under the gc lock: gc may have removed the conversation meanwhile."""
     held = flock(gc_lock_path())
@@ -934,7 +940,7 @@ def continue_conversation(run_id, message, permissions):
             return sdk
         if opts["tools"] == "read":
             sdk["read_paths"] = effective_read_paths()
-        return start_run(opts, message, sdk, source, held)
+        return start_run(opts, message, sdk, dict(source, request=request), held)
     finally:
         os.close(held)
 
@@ -1008,8 +1014,11 @@ def start_run(opts, brief, sdk, resume=None, held=None):
         if held is not None:
             fcntl.flock(held, fcntl.LOCK_UN)
 
-    emit({"run_id": meta["conversation_id"], "run_dir": run_dir, "session_uuid": meta["session_uuid"],
-          "turn": meta["conversation_seq"] + 1, "state": "running", "warnings": meta["warnings"]})
+    out = {"run_id": meta["conversation_id"], "run_dir": run_dir, "session_uuid": meta["session_uuid"],
+           "turn": meta["conversation_seq"] + 1, "state": "running", "warnings": meta["warnings"]}
+    if resume and resume.get("request"):
+        out.update(request_id=resume["request"]["request_id"], delivery="new turn")
+    emit(out)
     return EXIT_OK
 
 
@@ -1123,6 +1132,12 @@ def prepare_run(opts, brief, run_id, run_dir, created, sdk, resume=None):
             "conversation_id": resume["conversation_id"] if resume else run_id,
             "conversation_seq": resume["conversation_seq"] if resume else 0,
             "first_ids": resume["first_ids"] if resume else None}
+    if resume and resume.get("request"):  # a retry of this send finds it delivered here
+        request = resume["request"]
+        control.prepare(run_dir)
+        reply = {"accepted": True, "turn": meta["conversation_seq"] + 1}
+        control.write_atomic(control.receipt_path(run_dir, request["request_id"]),
+                             {"request_hash": control.request_hash(request), "reply": reply})
     write_json_atomic(os.path.join(run_dir, "run.json"), meta)
     return meta
 
@@ -1347,6 +1362,35 @@ def control_exit(out, reply):
     return EXIT_INTERNAL if reason == "error" else EXIT_USAGE
 
 
+SETTLE_SECONDS = 30  # a closing turn writes its summary within this
+
+
+def settled(rdir):
+    """Whether the turn, its inbox closed, ends within SETTLE_SECONDS."""
+    deadline = time.monotonic() + SETTLE_SECONDS
+    while current_state(rdir)["state"] in ACTIVE:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
+    return True
+
+
+def delivered(rdir, request):
+    """(turn, reply) of the conversation's turn that holds this request's receipt, newest turn first, or None. A
+    refusal at a turn's close is no delivery: the next turn took the message."""
+    meta = read_json(os.path.join(rdir, "run.json")) or {}
+    runs = conversation_runs(meta["session_uuid"]) if meta.get("session_uuid") else [(rdir, meta)]
+    turns = [r for r, _ in sorted(runs, key=lambda r: r[1].get("conversation_seq", 0), reverse=True)]
+    try:
+        for turn in turns:
+            reply = control.receipt(turn, request["request_id"], control.request_hash(request))
+            if reply is not None and reply.get("reason") != control.RUN_ENDED:
+                return turn, reply
+    except control.Mismatch:
+        raise UsageError(f"request id {request['request_id']} was used for another request") from None
+    return None
+
+
 def cmd_send(args):
     """Queued while the run is live (`--now` interrupts its turn), else a new turn of the same conversation."""
     permissions = permissions_setting()  # a bad config fails before any other work
@@ -1359,10 +1403,22 @@ def cmd_send(args):
         raise UsageError("the message is empty")
     payload = {"type": "interrupt", "mode": None, "prompt": message} if args.now else \
         {"type": "send", "mode": "enqueue", "prompt": message}
+    rid = args.request_id if args.request_id is not None else uuid.uuid4().hex
+    if not control.REQUEST_ID.fullmatch(rid):
+        raise UsageError("--request-id takes 1 to 64 of A-Z a-z 0-9 . _ -")
+    request = dict(payload, request_id=rid)
     for _ in range(3):  # a turn another `send` starts meanwhile takes the message
         rdir, conv = latest_turn(args.run)
+        found = delivered(rdir, request)
+        if found:
+            turn, reply = found
+            out = {"run_id": conv, "request_id": rid, "accepted": bool(reply.get("accepted", True)),
+                   "delivery": "new turn" if "turn" in reply else "interrupted" if args.now else "queued",
+                   "state": current_state(turn)["state"]}
+            out.update({k: reply[k] for k in ("turn", "queued") if k in reply})
+            return control_exit(out, reply)
         try:
-            rid, reply, state = control_command(rdir, payload, args.request_id)
+            rid, reply, state = control_command(rdir, payload, rid)
         except NoReply as e:
             emit({"run_id": conv, "request_id": e.rid, "state": e.state, "kind": "internal",
                   "error": f"the run's supervisor did not reply within {control_timeout():g} s; retry with "
@@ -1372,8 +1428,13 @@ def cmd_send(args):
             reply = None
         if reply is None or reply.get("reason") == control.RUN_ENDED:  # it ended first: the next turn takes it
             try:
-                return continue_conversation(args.run, message, permissions)
-            except TurnActive:
+                return continue_conversation(args.run, message, permissions, request)
+            except TurnActive as e:
+                if control.closed(e.args[0]) and not settled(e.args[0]):
+                    emit({"run_id": conv, "request_id": rid, "state": current_state(e.args[0])["state"],
+                          "kind": "internal", "error": f"the run's last turn is still closing after "
+                                                       f"{SETTLE_SECONDS:g} s; send again"})
+                    return EXIT_INTERNAL
                 continue
         out = {"run_id": conv, "request_id": rid, "accepted": bool(reply.get("accepted", True)),
                "delivery": "interrupted" if args.now else "queued", "queued": reply.get("queued"), "state": state}
@@ -1543,8 +1604,7 @@ def purge_after_days(value, name, older_days):
 
 def gc_records():
     """Every run in runs/ as classify_runs takes it (state unknown until settled, unless it has ended)."""
-    return [gc_record(os.path.join(runs_dir(), rid))
-            for rid in (sorted(os.listdir(runs_dir())) if os.path.isdir(runs_dir()) else [])]
+    return [gc_record(rdir) for rdir in run_dirs()]
 
 
 def gc_record(rdir):
