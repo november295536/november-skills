@@ -134,7 +134,9 @@ details: …/summary.json
 ```
 
 `usage` sums `assistant.usage` over every agent, subagents included; `in` counts cached tokens too.
-`tool calls` counts every tool call Copilot made, by its final verdict from any stage (list, judge or caller).
+`tool calls` counts every tool call Copilot made, once per tool call id, by its final verdict from any stage (list,
+judge or caller): denied if any of its records is a denial. A record without a call id is not counted; it stays in
+summary.json's decisions.
 `summary.json` keeps the full record: every decision, warnings, files changed, premium requests and token counts
 (`usage`, `tool_call_verdicts`). There is one per turn, covering that turn only, with its `turn` number and
 `conversation_id`; the report shows the latest turn.

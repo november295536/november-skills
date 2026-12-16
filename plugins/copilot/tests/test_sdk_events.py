@@ -102,10 +102,12 @@ class ToolCallCounts(unittest.TestCase):
                                                             "error": {"code": "denied", "message": "nope"}}}]
         self.assertEqual(se.analyse_sdk(ev)["calls"], {"allowed": 1, "denied": 1})
 
-    def test_an_id_less_record_nothing_covers_counts_once(self):
+    def test_an_id_less_record_is_not_counted_but_kept(self):
         ev = [{"type": se.DECISION, "data": {"tool": "bash", "target": "rm x", "verdict": "deny",
                                              "tool_call_id": None}}]
-        self.assertEqual(se.analyse_sdk(ev)["calls"], {"allowed": 0, "denied": 1})
+        a = se.analyse_sdk(ev)
+        self.assertEqual(a["calls"], {"allowed": 0, "denied": 0})
+        self.assertEqual([d["target"] for d in a["auto_decisions"]], ["rm x"])
 
 
 class Module(unittest.TestCase):
