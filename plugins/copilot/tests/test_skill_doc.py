@@ -87,7 +87,7 @@ class SkillDoc(unittest.TestCase):
         for line in commands:
             argv = shlex.split(re.sub(r"<[^>]+>", "x1", line.replace("$m", "m1").replace("$e", "high")))[1:]
             with self.subTest(line=line):
-                cd.make_parser().parse_args(argv)
+                cd.parse_args(argv)  # as main parses
 
     def test_the_tools_levels_and_parity_notes(self):
         doc = text()
@@ -219,7 +219,7 @@ class AgentDoc(unittest.TestCase):
                 self.assertGreaterEqual(len(examples), 12)
             for argv in examples:
                 with self.subTest(path=os.path.basename(path), argv=argv):
-                    cd.make_parser().parse_args(argv)
+                    cd.parse_args(argv)  # as main parses
 
     def test_lone_options_exist(self):
         options = {o for sub in subparsers().values() for a in sub._actions for o in a.option_strings}
