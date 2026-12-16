@@ -23,7 +23,7 @@ test in your tree, or in a clone that returns a patch.
 The plugin's parts:
 - the `copilot:delegate` agent, which does the work above;
 - the `delegate` skill: hand a task to the `copilot:delegate` agent from your session;
-- the `copilot-delegate` skill: the full command reference, at `plugins/copilot/skills/copilot-delegate/SKILL.md`. The
+- the `subagent-wrapper` skill: the full command reference, at `plugins/copilot/skills/subagent-wrapper/SKILL.md`. The
   agent loads it itself; read it to run `copilot-delegate` yourself;
 - the `copilot-delegate` command, on the PATH of Claude's Bash tool.
 
@@ -100,7 +100,7 @@ mkdir -p -m 700 ~/.config/copilot-delegate
   lists and rejects an invalid one.
 
 The full reference (every command, option, output and exit code, and the matching rules) is the
-`copilot:copilot-delegate` skill (`plugins/copilot/skills/copilot-delegate/SKILL.md`).
+`copilot:subagent-wrapper` skill (`plugins/copilot/skills/subagent-wrapper/SKILL.md`).
 
 ## Updates
 
@@ -130,7 +130,7 @@ PATH.
 Untested outside Claude Code. The `copilot-delegate` command runs on its own, so any agent that can run shell
 commands (Codex or Antigravity, for example) can use it: clone this repository and symlink
 `plugins/copilot/bin/copilot-delegate` and `plugins/copilot/bin/copilot-delegate-setup` into a directory on PATH.
-Point the agent at `plugins/copilot/skills/copilot-delegate/SKILL.md` as its reference, with the model picks in
+Point the agent at `plugins/copilot/skills/subagent-wrapper/SKILL.md` as its reference, with the model picks in
 `plugins/copilot/skills/delegate/models.example.md`; the loop of `run`, `wait`, `decide` and `send` is then that
 agent's job. Not available there: the `copilot:delegate` agent, the skills' loading, and the runtime download at
 session start. The runtime instead downloads on first use (commands report "setup in progress" until it is done),

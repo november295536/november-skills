@@ -1,10 +1,10 @@
 ---
-name: copilot-delegate
-description: Reference for the copilot-delegate CLI (commands, options, outputs, exit codes, permissions, decisions, the end report, models). The copilot:delegate agent loads it itself; load it only to run copilot-delegate directly.
+name: subagent-wrapper
+description: The copilot-delegate command reference (commands, options, outputs, exit codes, permissions, decisions, the end report, models) that the copilot:delegate agent preloads. Load it only to run copilot-delegate directly.
 user-invocable: false
 ---
 
-# copilot-delegate — the command reference
+# subagent-wrapper — the copilot-delegate command reference for the copilot:delegate agent
 
 `copilot-delegate` (on PATH while this plugin is enabled) runs **one task on one Copilot model** in the background.
 You choose the model, the tool level and the limits per run, decide the calls and questions it passes to you. For

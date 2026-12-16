@@ -1,4 +1,4 @@
-"""AC-H3: the copilot-delegate skill documents every command and option of the CLI, stays within 22 KB, and its
+"""AC-H3: the subagent-wrapper skill documents every command and option of the CLI, stays within 22 KB, and its
 examples parse. The model picks live in the models.example.md template; the user copies it to set their own. The
 short delegate skill and the copilot:delegate agent only name commands and options that exist."""
 import contextlib
@@ -19,7 +19,7 @@ import policy  # noqa: E402 (beside cd, on its path)
 import sdk_events  # noqa: E402
 
 PLUGIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-SKILL = os.path.join(PLUGIN, "skills", "copilot-delegate", "SKILL.md")
+SKILL = os.path.join(PLUGIN, "skills", "subagent-wrapper", "SKILL.md")
 SHORT = os.path.join(PLUGIN, "skills", "delegate", "SKILL.md")
 AGENT = os.path.join(PLUGIN, "agents", "delegate.md")
 MODELS = os.path.join(PLUGIN, "skills", "delegate", "models.example.md")
@@ -60,17 +60,17 @@ class SkillDoc(unittest.TestCase):
     def test_size(self):
         self.assertLessEqual(os.path.getsize(SKILL), 22 * 1024)
         self.assertLessEqual(os.path.getsize(SHORT), 6 * 1024)  # read by the main session
-        self.assertLessEqual(os.path.getsize(AGENT), 6 * 1024)  # thin; the copilot-delegate skill is the reference
+        self.assertLessEqual(os.path.getsize(AGENT), 6 * 1024)  # thin; the subagent-wrapper skill is the reference
 
     def test_the_cli_reference_can_be_preloaded(self):
         fields, _ = frontmatter(SKILL)
-        self.assertEqual((fields["name"], fields.get("user-invocable")), ("copilot-delegate", "false"))
+        self.assertEqual((fields["name"], fields.get("user-invocable")), ("subagent-wrapper", "false"))
         self.assertNotIn("disable-model-invocation", fields)  # it would block the agent's preload
         fields, body = frontmatter(SHORT)
         self.assertEqual(fields["name"], "delegate")
         self.assertNotIn("user-invocable", fields)
         for needle in ('subagent_type: "copilot:delegate"', "SendMessage", "Bash(copilot-delegate:*)",
-                       "copilot:copilot-delegate"):
+                       "copilot:subagent-wrapper"):
             self.assertIn(needle, body)
 
     def test_every_command_and_option_is_documented(self):
@@ -227,7 +227,7 @@ class AgentDoc(unittest.TestCase):
         self.assertIn("SendMessage", fields["description"])
         self.assertEqual(fields["model"], "inherit")
         self.assertEqual([t.strip() for t in fields["tools"].split(",")], ["Bash", "Read", "Write", "Grep", "Glob"])
-        self.assertEqual(fields["skills"], ["copilot:copilot-delegate"])  # the registered name; preload checked live
+        self.assertEqual(fields["skills"], ["copilot:subagent-wrapper"])  # the registered name; preload checked live
 
     def test_every_cli_example_parses(self):
         for path in (AGENT, SHORT):
