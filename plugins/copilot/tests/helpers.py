@@ -166,9 +166,9 @@ class Env(unittest.TestCase):
     @staticmethod
     def read_report(text):
         head = dict(re.findall(r"(\w+): (\S+)", text.split("\n", 1)[0]))
-        details = re.search(r"^details: (.+)$", text, re.M).group(1)
-        summary = cd.read_json(details) or {"state": head["state"], "failure_reason": head.get("failure_reason"),
-                                            "run_dir": os.path.dirname(details)}
+        details = re.search(r"^details: (.+)$", text, re.M)
+        summary = (cd.read_json(details.group(1)) if details else None) or {
+            "state": head["state"], "failure_reason": head.get("failure_reason")}
         return dict(summary, run_id=head["run_id"], report=text)
 
     def brief(self, text="Do the task."):

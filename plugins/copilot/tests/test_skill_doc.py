@@ -152,7 +152,7 @@ def captured(fn, *args):
 
 def cli_outputs(tmp):
     """Real outputs: SDK summaries finalized from fixtures (also a timed-out one), `wait` timing out on two runs,
-    `status` of a run waiting for the caller, a usage error and the setup-in-progress error."""
+    `status` of a run waiting for the caller, a `send` with no reply, a usage error and the setup-in-progress error."""
     dirs, outs = [], []
     for i, (name, timed_out) in enumerate([("normal.jsonl", False), ("denied.jsonl", False),
                                            ("empty_answer.jsonl", False), ("invalid_model.jsonl", False),
@@ -173,6 +173,11 @@ def cli_outputs(tmp):
     with mock.patch.object(cd, "latest_turn", return_value=(dirs[0], "r0")), \
             mock.patch.object(cd, "current_state", return_value=st):
         outs += captured(cd.cmd_status, mock.Mock(run="r0"))[1]
+    send = mock.Mock(run="r0", message="m", prompt_file=None, now=False, request_id=None)
+    with mock.patch.object(cd, "latest_turn", return_value=(dirs[0], "r0")), \
+            mock.patch.object(cd, "delivered", return_value=None), \
+            mock.patch.object(cd, "control_command", side_effect=cd.NoReply("x1", "running")):
+        outs += captured(cd.cmd_send, send)[1]  # the supervisor did not reply
     outs += captured(cd.main, ["wait"])[1]
     with mock.patch.object(cd.engine_setup, "ensure_started", return_value="started"):
         try:

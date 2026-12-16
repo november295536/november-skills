@@ -64,6 +64,7 @@ class Runs(Env):
         os.makedirs(rdir)
         os.utime(rdir, (old, old))
         self.assertEqual([self.cli("status", rid)[1].get("failure_reason") for _ in range(2)], ["launch_failed"] * 2)
+        self.assertNotIn("details:", self.cli("status", rid)[1]["report"])  # no summary.json to point at
         self.assertEqual((os.listdir(rdir), os.path.getmtime(rdir)), ([], old))
         self.assertEqual(self.cli("gc")[1]["removed"], [rid])
 

@@ -1203,8 +1203,10 @@ def end_report(summary, conv):
              f"tool calls: {c.get('allowed', 0)} allowed, {c.get('denied', 0)} denied"]
     if summary.get("isolated"):
         lines.append(f"patch: {summary.get('diff_file') or 'none'}")
-    lines += [f"details: {os.path.join(summary['run_dir'], 'summary.json')}", "---",
-              read_text(summary.get("answer_file") or "").rstrip("\n")]
+    details = os.path.join(summary["run_dir"], "summary.json")
+    if os.path.exists(details):  # a run that never launched has none
+        lines.append(f"details: {details}")
+    lines += ["---", read_text(summary.get("answer_file") or "").rstrip("\n")]
     return "\n".join(lines) + "\n"
 
 
@@ -1460,7 +1462,7 @@ def cmd_decide(args):
     if verdict == "answer" and text is None:
         raise UsageError("answer needs TEXT, or - to read it from stdin")
     if text == "-":
-        text = read_message("-")
+        text = read_message("-").rstrip("\r\n")  # a heredoc or echo ends with a newline the choices lack
     rdir, conv = latest_turn(args.run)
     if verdict == "answer":
         if not text.strip():
@@ -2482,10 +2484,11 @@ def parse_args(argv):
     parser = make_parser()
     args, extra = parser.parse_known_args(argv)
     # Before Python 3.12 an optional positional takes its empty match ahead of the options, so `send ID --now MSG`
-    # leaves MSG over.
-    if getattr(args, "command", None) == "send" and args.message is None and len(extra) == 1 \
-            and not extra[0].startswith("-"):
-        args.message, extra = extra[0], []
+    # (or `--now -- -MSG`) leaves MSG over.
+    if getattr(args, "command", None) == "send" and args.message is None:
+        rest = extra[1:] if extra[:1] == ["--"] else extra
+        if len(rest) == 1 and (rest is not extra or not rest[0].startswith("-")):
+            args.message, extra = rest[0], []
     if extra:
         parser.error("unrecognized arguments: " + " ".join(extra))
     return args

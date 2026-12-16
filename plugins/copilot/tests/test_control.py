@@ -162,6 +162,8 @@ class Commands(SdkEnv):
                      ["send", "r1", "Go on.", "--now"]):
             args = cd.parse_args(argv)
             self.assertEqual((args.run, args.message, args.now), ("r1", "Go on.", True), argv)
+        args = cd.parse_args(["send", "r1", "--now", "--", "-Go on."])
+        self.assertEqual((args.run, args.message, args.now), ("r1", "-Go on.", True))
 
     def test_usage_errors_exit_3(self):
         code, out = self.run_and_wait()

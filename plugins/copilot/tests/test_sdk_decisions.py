@@ -157,6 +157,16 @@ class Questions(DecisionEnv):
         with open(s["answer_file"]) as f:
             self.assertEqual(f.read(), "picked green, with\na note")
 
+    def test_a_choice_from_stdin_ends_with_a_newline(self):
+        import io
+        from unittest import mock
+        out = self.start("--tools", "auto", turn=[ask(allowFreeform=False), {"message": "picked {answer}"}])
+        with mock.patch("sys.stdin", io.StringIO("blue\n")):
+            code, r = self.cli("decide", out["run_id"], "q1", "answer", "-")
+        self.assertEqual((code, r["question_id"]), (0, "q1"), r)
+        code, s = self.finish(out["run_id"])
+        self.assertEqual(s["questions"][0]["answer"], "blue")
+
     def test_ask_timeout_then_later_questions_at_once(self):
         out = self.start("--tools", "auto",
                          decision=1, turn=[ask(), ask("Second?"), {"message": "got {answer}"}])
